@@ -16,6 +16,7 @@ from src.evaluation.report import (
     _format_row,
     build_report,
 )
+from src.training import comparison
 
 
 @pytest.fixture
@@ -127,9 +128,7 @@ class TestBuildReport:
         client.get_experiment_by_name.return_value = mock.MagicMock(
             experiment_id="exp-1"
         )
-        client.search_runs.return_value = [
-            _fake_run("r1", "arm-a", {}, {"rmse": 1.0})
-        ]
+        client.search_runs.return_value = [_fake_run("r1", "arm-a", {}, {"rmse": 1.0})]
 
         build_report(sample_config, series="B", exp_id="EXP-010")
 
@@ -166,8 +165,151 @@ class TestBuildReport:
 
         assert "not found" in table
 
-    def test_dm_reserved_raises_naming_ws7(self, sample_config):
-        """Negative: --dm is reserved for WS7 and raises naming it (D12)."""
-        with pytest.raises(NotImplementedError, match="WS7"):
+    def test_dm_no_longer_raises_renders_table(self, sample_config, caplog):
+        """Positive: --dm delegates to build_dm_report."""
+        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
+            client = mock_mlflow.MlflowClient.return_value
+            client.get_experiment_by_name.return_value = mock.MagicMock(
+                experiment_id="exp-1"
+            )
+            client.search_runs.return_value = [
+                _fake_run("r-cand", "candidate-a", {}, {}),
+            ]
+
+            with mock.patch.object(comparison, "load_predictions") as mock_load:
+                mock_load.return_value = mock.MagicMock()
+                with mock.patch.object(comparison, "compare_runs") as mock_cmp:
+                    mock_cmp.return_value = [
+                        comparison.DMRow(
+                            candidate_id="r-cand",
+                            reference_id="r-ref",
+                            split="test",
+                            loss="abs",
+                            statistic=1.5,
+                            p_value=0.03,
+                            verdict="candidate better",
+                        )
+                    ]
+                    with mock.patch.object(comparison, "log_dm_result"):
+                        table = build_report(
+                            sample_config,
+                            dm=True,
+                            reference="r-ref",
+                        )
+
+        mock_cmp.assert_called_once()
+        assert "candidate" in table
+        assert "r-cand" in table
+        assert "r-ref" in table
+        assert "0.0300" in table
+        assert "candidate better" in table
+        assert "_F8:" in table
+
+    def test_dm_no_reference_raises_naming_d14(self, sample_config):
+        """Negative: no --reference and no config value → error naming D14."""
+        sample_config.evaluation.dm_reference_run_id = None
+        with pytest.raises(ValueError, match="D14"):
             build_report(sample_config, dm=True)
 
+    def test_dm_config_reference_used(self, sample_config):
+        """Positive: config dm_reference_run_id is used when --reference is absent."""
+        sample_config.evaluation.dm_reference_run_id = "r-cfg-ref"
+        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
+            client = mock_mlflow.MlflowClient.return_value
+            client.get_experiment_by_name.return_value = mock.MagicMock(
+                experiment_id="exp-1"
+            )
+            client.search_runs.return_value = [
+                _fake_run("r-cand", "candidate-a", {}, {}),
+            ]
+
+            with mock.patch.object(comparison, "load_predictions"):
+                with mock.patch.object(comparison, "compare_runs") as mock_cmp:
+                    mock_cmp.return_value = []
+                    with mock.patch.object(comparison, "log_dm_result"):
+                        build_report(
+                            sample_config,
+                            dm=True,
+                        )
+        assert mock_cmp.call_args[0][2] == "r-cfg-ref"
+
+    def test_dm_reference_missing_predictions_raises(self, sample_config):
+        """Negative: reference without predictions → whole command raises (§3 guard)."""
+        sample_config.evaluation.dm_reference_run_id = "r-ref-no-pred"
+        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
+            client = mock_mlflow.MlflowClient.return_value
+            client.get_experiment_by_name.return_value = mock.MagicMock(
+                experiment_id="exp-1"
+            )
+            client.search_runs.return_value = [
+                _fake_run("r-cand", "candidate-a", {}, {}),
+            ]
+
+            with mock.patch.object(
+                comparison, "load_predictions", side_effect=ValueError("no artifact")
+            ):
+                with pytest.raises(ValueError, match="predictions_test.parquet"):
+                    build_report(sample_config, dm=True)
+
+    def test_dm_candidate_missing_predictions_artifact_missing_row(self, sample_config):
+        """Candidate without predictions → row 'artifact missing', exit 0."""
+        sample_config.evaluation.dm_reference_run_id = "r-ref"
+        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
+            client = mock_mlflow.MlflowClient.return_value
+            client.get_experiment_by_name.return_value = mock.MagicMock(
+                experiment_id="exp-1"
+            )
+            client.search_runs.return_value = [
+                _fake_run("r-cand-no-pred", "cand-no-pred", {}, {}),
+            ]
+
+            def _load_side_effect(cfg, run_id, split):
+                if run_id == "r-ref":
+                    return mock.MagicMock()
+                raise ValueError("no artifact")
+
+            with mock.patch.object(
+                comparison, "load_predictions", side_effect=_load_side_effect
+            ):
+                with mock.patch.object(comparison, "compare_runs") as mock_cmp:
+                    mock_cmp.return_value = [
+                        comparison.DMRow(
+                            candidate_id="r-cand-no-pred",
+                            reference_id="r-ref",
+                            split="test",
+                            loss="abs",
+                            statistic=None,
+                            p_value=None,
+                            verdict="artifact missing",
+                        )
+                    ]
+                    with mock.patch.object(comparison, "log_dm_result"):
+                        table = build_report(sample_config, dm=True)
+
+        mock_cmp.assert_called_once()
+        assert "artifact missing" in table
+
+    def test_dm_candidate_equals_reference_refused(self, sample_config):
+        """Negative: candidate == reference is refused."""
+        sample_config.evaluation.dm_reference_run_id = "r-same"
+        with pytest.raises(ValueError, match="same as the reference"):
+            build_report(sample_config, dm=True, run_id="r-same")
+
+    def test_dm_test_false_note_plus_regular_table(self, sample_config, caplog):
+        """Negative: dm_test: false → WARNING + regular table + note."""
+        sample_config.evaluation.dm_test = False
+        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
+            client = mock_mlflow.MlflowClient.return_value
+            client.get_experiment_by_name.return_value = mock.MagicMock(
+                experiment_id="exp-1"
+            )
+            client.search_runs.return_value = [
+                _fake_run("r1", "arm-a", {}, {"rmse": 1.0}),
+            ]
+
+            with caplog.at_level("WARNING"):
+                table = build_report(sample_config, dm=True)
+
+        assert "DM disabled by evaluation.dm_test" in table
+        assert "arm-a" in table
+        assert "DM requested but evaluation.dm_test is false" in caplog.text

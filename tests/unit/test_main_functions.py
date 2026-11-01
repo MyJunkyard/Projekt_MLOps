@@ -9,7 +9,6 @@ from unittest import mock
 
 import numpy as np
 import pandas as pd
-import pytest
 
 import src.evaluation.main as evaluate_mod
 import src.features.main as featurise_mod
@@ -545,10 +544,9 @@ class TestCliDispatch:
         argv = mock_report.call_args.kwargs["argv"]
         assert "--series" in argv and "B" in argv
 
-    def test_report_dm_errors_naming_ws7(self):
-        """Negative: `report --dm` builds a call whose args trigger the WS7 error."""
+    def test_report_dm_forwards_dm_reference_split(self):
+        """Positive: `report --dm --reference X --split val` forwards flags."""
         import src.cli as cli
-        from src.evaluation import report as report_mod
 
         captured = {}
 
@@ -556,10 +554,12 @@ class TestCliDispatch:
             captured["argv"] = argv
 
         with mock.patch.object(cli, "report_main", side_effect=_capture):
-            with mock.patch("sys.argv", ["src", "report", "--dm"]):
+            with mock.patch(
+                "sys.argv",
+                ["src", "report", "--dm", "--reference", "abc123", "--split", "val"],
+            ):
                 cli.main()
-        # The dispatch forwards --dm; the report parser then rejects it naming WS7.
-        assert "--dm" in captured["argv"]
-        with mock.patch("src.config.load_config"):
-            with pytest.raises(NotImplementedError, match="WS7"):
-                report_mod.main(captured["argv"])
+        argv = captured["argv"]
+        assert "--dm" in argv
+        assert "--reference" in argv and "abc123" in argv
+        assert "--split" in argv and "val" in argv

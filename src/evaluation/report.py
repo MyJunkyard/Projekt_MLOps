@@ -11,11 +11,12 @@ filters; ``series`` / ``exp_id`` become an MLflow filter string on the
 D4). No filter at all → the whole experiment, capped (newest-first) so an
 accidental full dump stays readable.
 
-``--dm`` is accepted and **rejected** (D12): the Diebold–Mariano hook is one
-command family with this table, but DM needs the ``predictions_{split}.parquet``
-artifacts and the loss binding that arrive with WS7. Reserving the flag here —
-and failing loudly — stops a second ``compare-dm`` command being bolted on
-later. See ``docs/contracts.md`` §6.
+``--dm`` (WS7) compares one or more candidate runs to a DM reference run
+using ``predictions_{split}.parquet`` artifacts and the loss binding from
+``src.training.comparison``. A single candidate (``--run-id``) or a whole
+series (``--series``) may be compared against one reference
+(``--reference`` or ``evaluation.dm_reference_run_id``). See
+``docs/contracts.md`` §6.
 """
 
 import argparse
@@ -26,6 +27,7 @@ import mlflow
 
 from src.config import load_config
 from src.config.models import PipelineConfig
+from src.training import comparison
 
 MODULE_LOGGER_NAME = "src.evaluation.report"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -171,6 +173,8 @@ def build_report(
     series: str | None = None,
     exp_id: str | None = None,
     dm: bool | None = None,
+    reference: str | None = None,
+    split: str = "test",
 ) -> str:
     """Build the cross-run comparison table as a markdown string.
 
@@ -180,20 +184,28 @@ def build_report(
         run_id: Optional single run to report on (wins over the tag filters).
         series: Optional ``series`` tag value to filter on.
         exp_id: Optional ``exp_id`` tag value to filter on.
-        dm: Diebold–Mariano request. Reserved for WS7 — any truthy value raises.
+        dm: When truthy, build a Diebold–Mariano comparison table instead of
+            the regular run table.
+        reference: Optional MLflow run ID of the DM reference run. Falls back
+            to ``cfg.evaluation.dm_reference_run_id``.
+        split: Predictions split to compare — ``"test"`` or ``"val"``.
 
     Returns:
         The markdown table.
 
     Raises:
-        NotImplementedError: If ``dm`` is requested (WS7 owns the DM test).
+        ValueError: If DM is requested but no reference can be resolved
+            (names parent D14), or if the reference run lacks predictions
+            artifacts, or if ``dm_test`` is false (guards §3).
     """
     if dm:
-        raise NotImplementedError(
-            "--dm (Diebold–Mariano vs a reference run) arrives with WS7: it "
-            "needs the predictions_{split}.parquet artifacts and the loss "
-            "binding that WS7 introduces. Use `make report` for the run "
-            "comparison table in the meantime."
+        return build_dm_report(
+            cfg,
+            run_id=run_id,
+            series=series,
+            exp_id=exp_id,
+            reference=reference,
+            split=split,
         )
 
     mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
@@ -219,6 +231,155 @@ def build_report(
     return _render_markdown(rows, columns)
 
 
+def build_dm_report(
+    cfg: PipelineConfig,
+    run_id: str | None = None,
+    series: str | None = None,
+    exp_id: str | None = None,
+    reference: str | None = None,
+    split: str = "test",
+) -> str:
+    """Build a Diebold–Mariano comparison table as a markdown string.
+
+    Delegates to ``comparison.compare_runs`` for the per-candidate test and
+    ``log_dm_result`` for MLflow logging of each row.
+
+    Args:
+        cfg: The validated ``PipelineConfig``.
+        run_id: Optional single candidate run (wins over tag filters).
+        series: Optional ``series`` tag value to filter candidates on.
+        exp_id: Optional ``exp_id`` tag value to filter candidates on.
+        reference: Optional MLflow run ID of the DM reference run. Falls back
+            to ``cfg.evaluation.dm_reference_run_id``.
+        split: Predictions split to compare — ``"test"`` or ``"val"``.
+
+    Returns:
+        The markdown table, one row per candidate, with the F8 footnote.
+
+    Raises:
+        ValueError: If ``dm_test`` is false (returns regular table + note
+            instead), or if no reference can be resolved (names parent D14),
+            or if the reference run lacks predictions artifacts (names
+            `make evaluate RUN_ID=`).
+    """
+    if not cfg.evaluation.dm_test:
+        logger.warning(
+            "DM requested but evaluation.dm_test is false — rendering the "
+            "regular comparison table with a DM-disabled note."
+        )
+        table = build_report(
+            cfg,
+            run_id=run_id,
+            series=series,
+            exp_id=exp_id,
+            dm=False,
+        )
+        return table + "\n\n_DM disabled by evaluation.dm_test._"
+
+    # --- resolve the reference run (before touching MLflow) -------------
+    ref_id = reference or cfg.evaluation.dm_reference_run_id
+    if ref_id is None:
+        raise ValueError(
+            "--reference (or evaluation.dm_reference_run_id) is required for "
+            "the DM comparison — see parent D14: the reference run must be a "
+            "WS7-era run that has already been scored via `make evaluate "
+            "RUN_ID=<reference>`."
+        )
+
+    # --- select candidates (run_id wins; candidate == reference refused) --
+    if run_id is not None and run_id == ref_id:
+        raise ValueError(
+            f"Candidate run {run_id} is the same as the reference run "
+            f"{ref_id} — cannot compare a run to itself."
+        )
+
+    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
+    client = mlflow.MlflowClient()
+    experiment = client.get_experiment_by_name(cfg.mlflow.experiment_name)
+    if experiment is None:
+        return (
+            f"_Experiment {cfg.mlflow.experiment_name!r} not found — "
+            "run `make train` first._"
+        )
+
+    runs = _select_runs(
+        client,
+        experiment.experiment_id,
+        run_id=run_id,
+        series=series,
+        exp_id=exp_id,
+    )
+    candidate_ids = [run.info.run_id for run in runs]
+    if not candidate_ids:
+        return "_No candidate runs found for the given filter._"
+
+    # --- reference predictions (hard guard: missing → whole command fails) --
+    try:
+        comparison.load_predictions(cfg, ref_id, split)
+    except ValueError as exc:
+        raise ValueError(
+            f"Reference run {ref_id} has no predictions_{split}.parquet "
+            "artifact — score it first with `make evaluate RUN_ID="
+            f"{ref_id} --split {split}` (or the parent-D14 retrain if the "
+            "reference predates WS7)."
+        ) from exc
+
+    # --- derive loss from primary_metric (closed binding, local D9/D12) ----
+    primary = cfg.evaluation.primary_metric
+    if primary == "mae":
+        loss = "abs"
+    elif primary == "rmse":
+        loss = "sq"
+    else:
+        raise ValueError(
+            f"DM loss binding is closed: primary_metric {primary!r} is not "
+            f"'mae' (-> 'abs') or 'rmse' (-> 'sq') — see parent D12."
+        )
+
+    # --- run DM tests and log each row -----------------------------------
+    rows = comparison.compare_runs(
+        cfg,
+        candidate_ids,
+        ref_id,
+        split=split,
+        loss=loss,
+    )
+    for row in rows:
+        comparison.log_dm_result(cfg, row.candidate_id, ref_id, row)
+
+    # --- render -----------------------------------------------------------
+    dm_columns = [
+        "candidate",
+        "reference",
+        "split",
+        "loss",
+        "statistic",
+        "p_value",
+        "verdict",
+    ]
+    dm_rows = [
+        {
+            "candidate": r.candidate_id[:12],
+            "reference": r.reference_id[:12],
+            "split": r.split,
+            "loss": r.loss,
+            "statistic": (f"{r.statistic:.4f}" if r.statistic is not None else "—"),
+            "p_value": f"{r.p_value:.4f}" if r.p_value is not None else "—",
+            "verdict": r.verdict,
+        }
+        for r in rows
+    ]
+    table = _render_markdown(dm_rows, dm_columns)
+
+    # --- F8 footnote ------------------------------------------------------
+    table += (
+        '\n\n_F8: verdict column is paired with this footnote — “significant" '
+        "means a measurable difference on this split, not a ship-it signal. "
+        "Promotion stays `evaluate`-champion-alias only._"
+    )
+    return table
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build the argparse parser for the ``report`` subcommand."""
     parser = argparse.ArgumentParser(
@@ -240,7 +401,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--dm",
         action="store_true",
         default=None,
-        help="Reserved for WS7 (Diebold–Mariano). Errors if used.",
+        help="Compare runs to the DM reference run (WS7).",
+    )
+    parser.add_argument(
+        "--reference",
+        default=None,
+        help="MLflow run ID of the DM reference (overrides dm_reference_run_id).",
+    )
+    parser.add_argument(
+        "--split",
+        default="test",
+        choices=["test", "val"],
+        help="Predictions split to compare (default: test).",
     )
     return parser
 
@@ -256,10 +428,11 @@ def main(argv: list[str] | None = None) -> None:
         series=args.series,
         exp_id=args.exp_id,
         dm=args.dm,
+        reference=args.reference,
+        split=args.split,
     )
     print(table)
 
 
 if __name__ == "__main__":
     main()
-

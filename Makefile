@@ -16,7 +16,7 @@
 # commands.
 # =============================================================================
 
-.PHONY: ingest featurise train evaluate report serve test lint all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env
+.PHONY: ingest featurise train evaluate report report-dm serve test lint all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env
 
 # --- Pipeline steps (run locally, need MLflow running in Docker) ---
 
@@ -61,6 +61,14 @@ evaluate:
 report:
 	python -m src report $(if $(RUN_ID),--run-id $(RUN_ID)) \
 		$(if $(SERIES),--series $(SERIES)) $(if $(EXP_ID),--exp-id $(EXP_ID))
+
+# --- Cross-run DM comparison (WS7): candidate vs reference runs ---
+report-dm:
+	python -m src report --dm \
+		$(if $(CANDIDATE),--run-id $(CANDIDATE)) \
+		$(if $(REFERENCE),--reference $(REFERENCE)) \
+		$(if $(SERIES),--series $(SERIES)) $(if $(EXP_ID),--exp-id $(EXP_ID)) \
+		$(if $(SPLIT),--split $(SPLIT))
 
 # --- Docker management ---
 

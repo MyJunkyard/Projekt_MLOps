@@ -67,7 +67,18 @@ def build_parser() -> argparse.ArgumentParser:
         "--dm",
         action="store_true",
         default=None,
-        help="Reserved for WS7 (Diebold–Mariano). Errors if used.",
+        help="Compare runs to the DM reference run (WS7).",
+    )
+    report_parser.add_argument(
+        "--reference",
+        default=None,
+        help="MLflow run ID of the DM reference (overrides dm_reference_run_id).",
+    )
+    report_parser.add_argument(
+        "--split",
+        default="test",
+        choices=["test", "val"],
+        help="Predictions split to compare (default: test).",
     )
 
     return parser
@@ -96,10 +107,12 @@ def main() -> None:
     elif args.command == "report":
         report_main(
             argv=[
-                *( ["--run-id", args.run_id] if args.run_id else [] ),
+                *(["--run-id", args.run_id] if args.run_id else []),
                 *(["--series", args.series] if args.series else []),
                 *(["--exp-id", args.exp_id] if args.exp_id else []),
                 *(["--dm"] if args.dm else []),
+                *(["--reference", args.reference] if args.reference else []),
+                *(["--split", args.split] if args.split else []),
             ]
         )
     else:
