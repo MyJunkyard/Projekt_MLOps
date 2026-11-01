@@ -192,6 +192,90 @@ class TestTrainMain:
             "baseline-seasonal-naive",
         ]
 
+    @mock.patch("src.training.main.run_analysis")
+    @mock.patch("src.training.main.log_to_mlflow")
+    @mock.patch("src.training.main.train_baseline_seasonal_naive")
+    @mock.patch("src.training.main.train_baseline_persistence")
+    @mock.patch("src.training.main.compute_metrics")
+    @mock.patch("src.training.main.get_split_masks")
+    @mock.patch("src.training.main.load_model")
+    @mock.patch("src.training.main.load_superset_features")
+    @mock.patch("src.training.main.resolve_naive_period")
+    @mock.patch("src.training.main.load_config")
+    def test_main_threads_naive_period_to_metrics_and_baselines(
+        self,
+        mock_load_config,
+        mock_resolve_naive_period,
+        mock_load_superset_features,
+        mock_load_model,
+        mock_get_split_masks,
+        mock_compute_metrics,
+        mock_train_persistence,
+        mock_train_seasonal_naive,
+        mock_log,
+        mock_run_analysis,
+        tmp_path,
+        sample_config,
+    ):
+        """§4.4: resolve_naive_period is invoked with temporal resolution +
+        evaluation.naive_period, and the resolved lag + config metrics are
+        threaded to compute_metrics and both baselines."""
+        cfg = sample_config
+        cfg.evaluation.run_analysis_after_train = False
+        cfg.evaluation.naive_period = 28  # non-default, to prove config flows in
+
+        mock_load_config.return_value = cfg
+        mock_resolve_naive_period.return_value = 999  # sentinel lag
+
+        n_val = 12
+        X_splits = [np.zeros((8, 2)), np.zeros((n_val, 2)), np.zeros((8, 2))]
+        y_splits = [np.zeros(8), np.zeros(n_val), np.zeros(8)]
+        mock_load_superset_features.return_value = (
+            X_splits,
+            y_splits,
+            ["f1", "f2"],
+            object(),
+            pd.DataFrame(
+                {"timestamp": pd.date_range("2023-12-30", periods=28, freq="h")}
+            ),
+        )
+
+        mock_get_split_masks.return_value = (
+            np.array([True] * 8 + [False] * 12 + [False] * 8),
+            np.array([False] * 8 + [True] * 12 + [False] * 8),
+            np.array([False] * 8 + [False] * 12 + [True] * 8),
+        )
+
+        canned_model = mock.Mock()
+        canned_model.predict.return_value = np.zeros(n_val)
+        mock_load_model.return_value = (canned_model, mock.Mock())
+
+        mock_compute_metrics.return_value = {"rmse": 1.0, "mae": 0.5}
+        mock_train_persistence.return_value = (mock.Mock(), {"rmse": 1.0, "mae": 0.5})
+        mock_train_seasonal_naive.return_value = (
+            mock.Mock(),
+            {"rmse": 1.0, "mae": 0.5},
+        )
+        mock_log.return_value = "run-123"
+
+        train_mod.main()
+
+        # Config (temporal.resolution + evaluation.naive_period) reaches the resolver.
+        mock_resolve_naive_period.assert_called_once_with(
+            cfg.temporal.resolution, cfg.evaluation.naive_period
+        )
+
+        # XGBoost validation metrics: resolved lag + config metrics.
+        _, compute_kwargs = mock_compute_metrics.call_args
+        assert mock_compute_metrics.call_args[0][2] == cfg.evaluation.metrics
+        assert compute_kwargs["naive_period"] == 999
+
+        # Both baselines: metrics_list + naive_period threaded in.
+        for trained in (mock_train_persistence, mock_train_seasonal_naive):
+            _, kwargs = trained.call_args
+            assert kwargs["metrics_list"] == cfg.evaluation.metrics
+            assert kwargs["naive_period"] == 999
+
     @mock.patch("src.training.main.log_evaluation_results")
     @mock.patch("src.training.main.run_analysis")
     @mock.patch("src.training.main.log_to_mlflow")
@@ -217,6 +301,7 @@ class TestTrainMain:
         canned = AnalysisResult(
             metrics={"rmse": 1.0},
             artifact_paths=("val_residual_breakdown.csv",),
+            predictions=pd.DataFrame(),
         )
         mock_run_analysis.return_value = canned
 
@@ -286,6 +371,7 @@ class TestTrainMain:
         mock_run_analysis.return_value = AnalysisResult(
             metrics={"rmse": 1.0},
             artifact_paths=("val_residual_breakdown.csv",),
+            predictions=pd.DataFrame(),
         )
 
         train_mod.main()  # must not raise
@@ -365,6 +451,10 @@ class TestEvaluateMain:
 
     @mock.patch("src.evaluation.main.get_model_run_id", return_value=None)
     @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
+    @mock.patch(
+        "src.evaluation.main.log_predictions",
+        return_value="/tmp/predictions_test.parquet",
+    )
     @mock.patch("src.evaluation.main.log_evaluation_results")
     @mock.patch("src.evaluation.main.load_model_from_registry")
     @mock.patch("src.evaluation.main.load_config")
@@ -375,6 +465,7 @@ class TestEvaluateMain:
         mock_log_results,
         mock_reporting_run_id,
         mock_main_run_id,
+        mock_log_predictions,
         superset_dir,
         sample_config,
     ):
@@ -398,6 +489,7 @@ class TestEvaluateMain:
         canned = AnalysisResult(
             metrics={"rmse": 1.0, "mae": 0.5},
             artifact_paths=("test_residual_breakdown.csv",),
+            predictions=pd.DataFrame(),
         )
         with mock.patch(
             "src.evaluation.main.run_analysis", return_value=canned
@@ -409,11 +501,11 @@ class TestEvaluateMain:
         assert isinstance(args[2], pd.DataFrame) and len(args[2]) > 0
         assert args[3] == "test"  # split prefix drives the artifact names
         assert isinstance(args[4], list) and args[4]  # resolved feature cols
-        assert kwargs == {"output_dir": Path("reports")}
+        assert kwargs == {"output_dir": Path("reports"), "naive_period": 168}
         mock_log_results.assert_called_once_with(
             cfg,
             canned.metrics,
-            list(canned.artifact_paths),
+            list(canned.artifact_paths) + ["/tmp/predictions_test.parquet"],
             run_id=None,
         )
 
@@ -471,4 +563,3 @@ class TestCliDispatch:
         with mock.patch("src.config.load_config"):
             with pytest.raises(NotImplementedError, match="WS7"):
                 report_mod.main(captured["argv"])
-

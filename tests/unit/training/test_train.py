@@ -24,6 +24,7 @@ from src.training.loader import (
     get_git_commit_hash,
     load_model,
     load_superset_features,
+    resolve_naive_period,
 )
 from src.training.registry import log_feature_importances, log_to_mlflow
 
@@ -31,17 +32,17 @@ from src.training.registry import log_feature_importances, log_to_mlflow
 class TestLoadModel:
     def test_loads_dummy_regressor(self, sample_config):
         """Positive: instantiates model from fully-qualified name."""
-        model = load_model(sample_config.model)
+        model, _ = load_model(sample_config.model)
         assert model.__class__.__name__ == "DummyRegressor"
 
     def test_loads_xgboost_regressor(self, sample_config_stage2):
         """Positive: loads xgboost.XGBRegressor from config."""
-        model = load_model(sample_config_stage2.model)
+        model, _ = load_model(sample_config_stage2.model)
         assert model.__class__.__name__ == "XGBRegressor"
 
     def test_xgboost_params_passed(self, sample_config_stage2):
         """Positive: hyperparameters are passed to the constructor."""
-        model = load_model(sample_config_stage2.model)
+        model, _ = load_model(sample_config_stage2.model)
         assert model.n_estimators == 10
         assert model.max_depth == 3
         assert model.learning_rate == 0.1
@@ -57,6 +58,76 @@ class TestLoadModel:
         model_cfg = ModelConfig(type="sklearn.dummy.NoSuchClass", params={})
         with pytest.raises(AttributeError):
             load_model(model_cfg)
+
+    def test_early_stopping_params_popped(self, sample_config_stage2):
+        """Positive: early_stopping_rounds/eval_metric are popped from params
+        and returned in FitOptions; remaining params reach the constructor
+        (F1/F6). The input config's params dict is not mutated."""
+        import copy
+
+        params = copy.deepcopy(dict(sample_config_stage2.model.params))
+        params["early_stopping_rounds"] = 50
+        params["eval_metric"] = "mae"
+        model_cfg = ModelConfig(type=sample_config_stage2.model.type, params=params)
+        model, fit_options = load_model(model_cfg)
+        # Input config is NOT mutated (load_model copies before popping).
+        assert dict(model_cfg.params)["early_stopping_rounds"] == 50
+        assert dict(model_cfg.params)["eval_metric"] == "mae"
+        # Popped keys are returned in FitOptions.
+        assert fit_options.early_stopping_rounds == 50
+        assert fit_options.eval_metric == "mae"
+        # Constructor received remaining params (n_estimators still present).
+        assert model.n_estimators == 10
+        assert model.max_depth == 3
+        assert model.learning_rate == 0.1
+
+    def test_fit_options_defaults_when_no_es_params(self, sample_config):
+        """Positive: FitOptions defaults to None when no ES keys in params."""
+        model, fit_options = load_model(sample_config.model)
+        assert fit_options.early_stopping_rounds is None
+        assert fit_options.eval_metric is None
+
+
+class TestResolveNaivePeriod:
+    """``resolve_naive_period`` (§4.2): resolution-aware seasonal-naive lag.
+
+    No callers yet at this step; the function is pinned in isolation so the
+    resolution-aware default and its guards are reviewable before step 4
+    threads it into training.
+    """
+
+    def test_hourly_default_is_one_week(self):
+        """Positive: hourly resolution defaults to 168 native steps (1 week)."""
+        assert resolve_naive_period("hourly") == 168
+
+    def test_daily_default_is_one_week(self):
+        """Positive: daily resolution defaults to 7 native steps (1 week)."""
+        assert resolve_naive_period("daily") == 7
+
+    def test_weekly_default_is_one_week(self):
+        """Positive: weekly resolution defaults to 1 native step (1 week)."""
+        assert resolve_naive_period("weekly") == 1
+
+    def test_explicit_naive_period_wins_over_default(self):
+        """Positive: an explicitly supplied lag overrides the resolution default."""
+        assert resolve_naive_period("hourly", 24) == 24
+        assert resolve_naive_period("daily", 3) == 3
+        assert resolve_naive_period("weekly", 2) == 2
+
+    def test_unknown_resolution_raises_without_explicit_period(self):
+        """Negative: an unknown resolution with no explicit lag raises."""
+        with pytest.raises(ValueError, match="Unknown temporal.resolution"):
+            resolve_naive_period("quarterly")
+
+    def test_unknown_resolution_is_allowed_with_explicit_period(self):
+        """Positive: an unknown resolution is fine when a lag is given explicitly."""
+        assert resolve_naive_period("quarterly", 5) == 5
+
+    @pytest.mark.parametrize("bad", [0, -1, -168])
+    def test_non_positive_naive_period_raises(self, bad):
+        """Negative: a zero/negative lag raises (parent G9)."""
+        with pytest.raises(ValueError, match="naive_period must be a positive int"):
+            resolve_naive_period("hourly", bad)
 
 
 class TestResolveSelection:
@@ -89,8 +160,8 @@ class TestResolveSelection:
 class TestLoadSupersetFeatures:
     def test_returns_correct_shapes(self, superset_dir, sample_config):
         """Positive: X/y splits are row-aligned and cover the cleaned frame."""
-        X_splits, y_splits, feature_cols, subset_schema, clean = (
-            load_superset_features(sample_config)
+        X_splits, y_splits, feature_cols, subset_schema, clean = load_superset_features(
+            sample_config
         )
         for X, y in zip(X_splits, y_splits, strict=True):
             assert X.shape[0] == y.shape[0]
@@ -118,9 +189,7 @@ class TestGetGitCommitHash:
         assert isinstance(result, str)
         assert len(result) > 0
 
-    @mock.patch(
-        "src.common.hashing.subprocess.run", side_effect=FileNotFoundError
-    )
+    @mock.patch("src.common.hashing.subprocess.run", side_effect=FileNotFoundError)
     def test_returns_unknown_when_not_git(self, mock_run):
         """Negative: returns 'unknown' when git is unavailable."""
         assert get_git_commit_hash() == "unknown"
@@ -267,6 +336,78 @@ class TestTrainBaselinePersistence:
         assert "rmse" in metrics
         assert "mae" in metrics
 
+    def test_custom_metrics_list_is_honoured(self):
+        """Positive: metrics_list restricts the computed metric keys."""
+        X_train = np.random.rand(50, 1)
+        y_train = np.random.rand(50)
+        X_val = np.random.rand(10, 1)
+        y_val = np.random.rand(10)
+
+        _, metrics = train_baseline_persistence(
+            X_train, y_train, X_val, y_val, metrics_list=["mae", "r2"]
+        )
+        assert set(metrics) == {"mae", "r2"}
+
+    def test_naive_period_is_forwarded_to_rmae(self):
+        """Positive: naive_period is forwarded so rmae can be computed."""
+        X_train = np.random.rand(50, 1)
+        y_train = np.random.rand(50)
+        X_val = np.random.rand(20, 1)
+        y_val = np.random.rand(20)
+
+        _, metrics = train_baseline_persistence(
+            X_train,
+            y_train,
+            X_val,
+            y_val,
+            metrics_list=["rmae"],
+            naive_period=2,
+        )
+        assert "rmae" in metrics
+
+    def test_rmae_value_depends_on_naive_period_window(self):
+        """Functional: rMAE is not constant — the naive_period window shapes it.
+
+        Persistence predicts 0 for every row, so model MAE is fixed; the rMAE
+        denominator (seasonal-naive MAE of y_true over the window) changes with
+        naive_period, hence the rMAE value must change with naive_period.
+        """
+        y_val = np.arange(1.0, 11.0)  # [1 .. 10], 10 rows > naive_period
+        X_val = np.zeros_like(y_val)
+        X_train = np.zeros((5, 1))
+        y_train = np.zeros(5)  # persistence stores last value = 0.0
+
+        _, metrics_short = train_baseline_persistence(
+            X_train,
+            y_train,
+            X_val,
+            y_val,
+            metrics_list=["rmae"],
+            naive_period=2,
+        )
+        _, metrics_long = train_baseline_persistence(
+            X_train,
+            y_train,
+            X_val,
+            y_val,
+            metrics_list=["rmae"],
+            naive_period=4,
+        )
+        # model MAE is fixed; the naive-denominator window scales with naive_period.
+        assert metrics_short["rmae"] == pytest.approx(2.75)
+        assert metrics_long["rmae"] == pytest.approx(1.375)
+        assert metrics_short["rmae"] != metrics_long["rmae"]
+
+    def test_metrics_list_is_keyword_only(self):
+        """Negative: metrics_list must be passed as a keyword argument."""
+        X_train = np.random.rand(50, 1)
+        y_train = np.random.rand(50)
+        X_val = np.random.rand(10, 1)
+        y_val = np.random.rand(10)
+
+        with pytest.raises(TypeError):
+            train_baseline_persistence(X_train, y_train, X_val, y_val, ["mae"])
+
 
 class TestTrainBaselineSeasonalNaive:
     def test_returns_model_and_metrics(self):
@@ -280,6 +421,45 @@ class TestTrainBaselineSeasonalNaive:
         assert isinstance(model, SeasonalNaiveModel)
         assert "rmse" in metrics
         assert "mae" in metrics
+
+    def test_custom_metrics_list_is_honoured(self):
+        """Positive: metrics_list restricts the computed metric keys."""
+        X_train = np.random.rand(200, 1)
+        y_train = np.random.rand(200)
+        X_val = np.random.rand(10, 1)
+        y_val = np.random.rand(10)
+
+        _, metrics = train_baseline_seasonal_naive(
+            X_train, y_train, X_val, y_val, metrics_list=["mae", "r2"]
+        )
+        assert set(metrics) == {"mae", "r2"}
+
+    def test_naive_period_is_forwarded_to_rmae(self):
+        """Positive: naive_period is forwarded so rmae can be computed."""
+        X_train = np.random.rand(200, 1)
+        y_train = np.random.rand(200)
+        X_val = np.random.rand(20, 1)
+        y_val = np.random.rand(20)
+
+        _, metrics = train_baseline_seasonal_naive(
+            X_train,
+            y_train,
+            X_val,
+            y_val,
+            metrics_list=["rmae"],
+            naive_period=2,
+        )
+        assert "rmae" in metrics
+
+    def test_metrics_list_is_keyword_only(self):
+        """Negative: metrics_list must be passed as a keyword argument."""
+        X_train = np.random.rand(200, 1)
+        y_train = np.random.rand(200)
+        X_val = np.random.rand(10, 1)
+        y_val = np.random.rand(10)
+
+        with pytest.raises(TypeError):
+            train_baseline_seasonal_naive(X_train, y_train, X_val, y_val, ["mae"])
 
 
 class TestLogToMlflow:
@@ -315,9 +495,7 @@ class TestLogToMlflow:
         mock_mlflow.log_metric.assert_any_call("mae", 0.5)
         mock_mlflow.set_tag.assert_any_call("stage", "4")
 
-    @mock.patch(
-        "src.training.registry.compute_params_hash", return_value="abc123"
-    )
+    @mock.patch("src.training.registry.compute_params_hash", return_value="abc123")
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
     def test_logs_params_hash(
@@ -354,9 +532,7 @@ class TestLogToMlflowPromotion:
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
-    def test_promotes_when_flag_set(
-        self, mock_mlflow, mock_log_model, sample_config
-    ):
+    def test_promotes_when_flag_set(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: primary model version gets the champion alias."""
         mock_run = mock.MagicMock()
         mock_run.info.run_id = "run-promote"
@@ -367,12 +543,11 @@ class TestLogToMlflowPromotion:
             mock.MagicMock(), {"rmse": 1.0}, sample_config, promote_to_production=True
         )
 
-        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.\
-            assert_called_once_with(
-                name=sample_config.mlflow.model_name,
-                alias="champion",
-                version="3",
-            )
+        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_called_once_with(
+            name=sample_config.mlflow.model_name,
+            alias="champion",
+            version="3",
+        )
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -385,8 +560,7 @@ class TestLogToMlflowPromotion:
 
         log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
 
-        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.\
-            assert_not_called()
+        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_not_called()
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -401,12 +575,9 @@ class TestLogToMlflowPromotion:
         mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
         mock_log_model.return_value = mock.MagicMock(registered_model_version="5")
 
-        log_to_mlflow(
-            mock.MagicMock(), {"rmse": 1.0}, cfg, promote_to_production=True
-        )
+        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, cfg, promote_to_production=True)
 
-        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.\
-            assert_not_called()
+        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_not_called()
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -423,14 +594,11 @@ class TestLogToMlflowPromotion:
             mock.MagicMock(), {"rmse": 1.0}, sample_config, promote_to_production=True
         )
 
-        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.\
-            assert_not_called()
+        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_not_called()
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
-    def test_custom_alias_from_config(
-        self, mock_mlflow, mock_log_model, sample_config
-    ):
+    def test_custom_alias_from_config(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: alias name is taken from mlflow.champion_alias."""
         cfg = sample_config
         cfg.mlflow.champion_alias = "prod"
@@ -439,22 +607,17 @@ class TestLogToMlflowPromotion:
         mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
         mock_log_model.return_value = mock.MagicMock(registered_model_version="7")
 
-        log_to_mlflow(
-            mock.MagicMock(), {"rmse": 1.0}, cfg, promote_to_production=True
-        )
+        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, cfg, promote_to_production=True)
 
-        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.\
-            assert_called_once_with(
-                name=cfg.mlflow.model_name,
-                alias="prod",
-                version="7",
-            )
+        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_called_once_with(
+            name=cfg.mlflow.model_name,
+            alias="prod",
+            version="7",
+        )
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
-    def test_promotion_logged(
-        self, mock_mlflow, mock_log_model, sample_config, caplog
-    ):
+    def test_promotion_logged(self, mock_mlflow, mock_log_model, sample_config, caplog):
         """Positive: promotion emits an INFO log record."""
         mock_run = mock.MagicMock()
         mock_run.info.run_id = "run-log"
@@ -507,9 +670,7 @@ class TestLogToMlflowProvenance:
 
         log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
 
-        mock_mlflow.log_artifact.assert_any_call(
-            str(manifest), artifact_path="config"
-        )
+        mock_mlflow.log_artifact.assert_any_call(str(manifest), artifact_path="config")
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")

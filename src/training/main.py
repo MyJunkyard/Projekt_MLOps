@@ -11,6 +11,7 @@ training package that knows the run order. Moved verbatim from
 import logging
 
 import numpy as np
+import pandas as pd
 
 from src.common.logsetup import setup_logging
 from src.common.metrics import compute_metrics
@@ -22,7 +23,11 @@ from src.training.baselines import (
     train_baseline_persistence,
     train_baseline_seasonal_naive,
 )
-from src.training.loader import load_model, load_superset_features
+from src.training.loader import (
+    load_model,
+    load_superset_features,
+    resolve_naive_period,
+)
 from src.training.registry import log_to_mlflow
 
 # Stable module logger name (not __name__ — `python -m` sets __name__ to
@@ -42,6 +47,17 @@ def main():
     # unconfigured (effective WARNING, INFO logs silently dropped).
     setup_logging(cfg.logging, logger_name="src.training")
     logger.info("Stage: training")
+    # Resolution-aware seasonal-naive lag, resolved once and threaded to the
+    # XGBoost validation metrics and both baselines so rMAE shares a single
+    # config-driven value (§4.4).
+    naive_period = resolve_naive_period(
+        cfg.temporal.resolution, cfg.evaluation.naive_period
+    )
+    logger.info(
+        "Resolved naive_period=%s (resolution=%s)",
+        naive_period,
+        cfg.temporal.resolution,
+    )
     logger.info("Loading features from the superset")
     loaded = load_superset_features(cfg)
     X_splits, y_splits, feature_names, subset_schema, clean_frame = loaded
@@ -59,18 +75,63 @@ def main():
 
     # --- Train XGBoost ---
     logger.info("Loading model: %s", cfg.model.type)
-    model = load_model(cfg.model)
+    model, fit_options = load_model(cfg.model)
     logger.debug("Model: %s", model)
 
     logger.info("Training XGBoost")
-    model.fit(X_train, y_train)
+    fit_kwargs: dict = {}
+    if fit_options.early_stopping_rounds is not None:
+        fit_kwargs = {
+            "eval_set": [(X_val, y_val)],
+            "verbose": False,
+            "early_stopping_rounds": fit_options.early_stopping_rounds,
+            "eval_metric": fit_options.eval_metric,
+        }
+    model.fit(X_train, y_train, **fit_kwargs)
     logger.info("Training complete")
 
     logger.info("Evaluating on validation set")
     y_pred = np.asarray(model.predict(X_val))
-    metrics = compute_metrics(y_val, y_pred, cfg.evaluation.metrics)
+    metrics = compute_metrics(
+        y_val, y_pred, cfg.evaluation.metrics, naive_period=naive_period
+    )
     for name, value in metrics.items():
         logger.info("Validation %s: %.4f", name, value)
+
+    # Val-split predictions frame (D4): timestamp from df_val, y_true, y_pred.
+    # Use np.asarray to avoid pandas index alignment between df_val (default
+    # 0-based index after reset_index) and y_val (original index from clean),
+    # and to accept both pandas Series and numpy arrays for y_val.
+    _, val_mask, _ = get_split_masks(clean_frame, cfg.data)
+    df_val = clean_frame[val_mask].reset_index(drop=True)
+    predictions_val = pd.DataFrame(
+        {
+            "timestamp": np.asarray(df_val[cfg.data.date_col]),
+            "y_true": np.asarray(y_val),
+            "y_pred": y_pred,
+        }
+    )
+
+    # Learning curve from evals_result_ when early stopping was active.
+    learning_curve = None
+    if hasattr(model, "evals_result_"):
+        es_result = model.evals_result_  # type: ignore[attr-defined]
+        metric_name = fit_options.eval_metric or "validation_0"
+        if isinstance(es_result, dict) and metric_name in es_result:
+            learning_curve = {
+                metric_name: [
+                    {"iteration": i + 1, "mae": float(v)}
+                    for i, v in enumerate(es_result[metric_name])
+                ]
+            }
+
+    best_iteration = None
+    best_score = None
+    if fit_options.early_stopping_rounds is not None:
+        best_iteration = getattr(model, "best_iteration", None)
+        if best_iteration is None:
+            best_iteration = getattr(model, "n_estimators", None)
+        best_score = getattr(model, "best_score", None)
 
     logger.info("Logging XGBoost to MLflow")
     # Primary model: promoted to the champion alias. The *subset* schema is
@@ -86,6 +147,11 @@ def main():
         run_name="xgboost-v1",
         promote_to_production=True,
         row_counts=row_counts,
+        best_iteration=best_iteration,
+        best_score=best_score,
+        naive_period_resolved=naive_period,
+        predictions=predictions_val,
+        learning_curve=learning_curve,
     )
 
     # WS4 (D4): val-split residual analysis, gated on the config flag. The
@@ -103,19 +169,20 @@ def main():
                 cfg, {}, list(result.artifact_paths), run_id=primary_run_id
             )
         except Exception as exc:
-            logger.warning(
-                "Could not attach val-split analysis artifacts: %s", exc
-            )
-        logger.info(
-            "Val-split residual analysis attached to run %s", primary_run_id
-        )
+            logger.warning("Could not attach val-split analysis artifacts: %s", exc)
+        logger.info("Val-split residual analysis attached to run %s", primary_run_id)
 
     # --- Train baselines ---
     # Baselines are registered for comparison but NEVER promoted
     # (promote_to_production defaults to False).
     logger.info("Training baseline: persistence")
     persistence_model, persistence_metrics = train_baseline_persistence(
-        X_train, y_train, X_val, y_val
+        X_train,
+        y_train,
+        X_val,
+        y_val,
+        metrics_list=cfg.evaluation.metrics,
+        naive_period=naive_period,
     )
     for name, value in persistence_metrics.items():
         logger.info("Persistence baseline validation %s: %.4f", name, value)
@@ -131,7 +198,12 @@ def main():
 
     logger.info("Training baseline: seasonal naive")
     seasonal_model, seasonal_metrics = train_baseline_seasonal_naive(
-        X_train, y_train, X_val, y_val
+        X_train,
+        y_train,
+        X_val,
+        y_val,
+        metrics_list=cfg.evaluation.metrics,
+        naive_period=naive_period,
     )
     for name, value in seasonal_metrics.items():
         logger.info("Seasonal naive baseline validation %s: %.4f", name, value)

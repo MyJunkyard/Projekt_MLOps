@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 
 import mlflow
+import pandas as pd
 from mlflow.sklearn import log_model
 
 from src.common.hashing import compute_params_hash, get_git_commit_hash
@@ -83,8 +84,7 @@ def log_feature_importances(model, feature_names: list[str]) -> None:
         return
 
     importance_dict = {
-        name: float(imp)
-        for name, imp in zip(feature_names, importances, strict=False)
+        name: float(imp) for name, imp in zip(feature_names, importances, strict=False)
     }
 
     # Sort by importance descending
@@ -95,9 +95,7 @@ def log_feature_importances(model, feature_names: list[str]) -> None:
     # Log as JSON artifact
     import tempfile
 
-    with tempfile.NamedTemporaryFile(
-        mode="w", suffix=".json", delete=False
-    ) as f:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
         json.dump(importance_dict, f, indent=2)
         temp_path = f.name
 
@@ -114,6 +112,12 @@ def log_to_mlflow(
     promote_to_production: bool = False,
     feature_schema: FeatureSchema | None = None,
     row_counts: dict[str, int] | None = None,
+    *,
+    best_iteration: int | None = None,
+    best_score: float | None = None,
+    naive_period_resolved: int | None = None,
+    predictions: pd.DataFrame | None = None,
+    learning_curve: dict | None = None,
 ) -> str:
     """Log model, params, and metrics to MLflow.
 
@@ -246,9 +250,7 @@ def log_to_mlflow(
         # (D7): logging n_features/feature_groups on a baseline would claim an
         # input contract the model does not have.
         if feature_schema is not None:
-            _log_param_once(
-                "n_features", len(feature_schema.feature_names()), seen
-            )
+            _log_param_once("n_features", len(feature_schema.feature_names()), seen)
             feature_groups = sorted(
                 {spec.group for spec in feature_schema.columns.values()}
             )
@@ -259,6 +261,15 @@ def log_to_mlflow(
         if row_counts is not None:
             for split, count in row_counts.items():
                 _log_param_once(f"n_rows_{split}", int(count), seen)
+
+        # WS7 (4.5b): training-half params logged on every primary run.
+        # All default to None so baseline call sites are unchanged.
+        if best_iteration is not None:
+            _log_param_once("best_iteration", int(best_iteration), seen)
+        if best_score is not None:
+            _log_param_once("best_score", float(best_score), seen)
+        if naive_period_resolved is not None:
+            _log_param_once("naive_period_resolved", int(naive_period_resolved), seen)
 
         # Log params hash for quick run comparison
         params_hash = compute_params_hash()
@@ -338,6 +349,39 @@ def log_to_mlflow(
         for name, value in metrics.items():
             mlflow.log_metric(name, value)
 
+        # WS7 (4.5b): optional training-half artifacts.
+        # predictions -> predictions_val.parquet (temp file + log_artifact,
+        # same pattern as feature_schema). The temp file is named after the
+        # artifact so MLflow stores it under the right basename at run root.
+        if predictions is not None:
+            import os
+            import tempfile
+
+            fd, temp_path = tempfile.mkstemp(
+                suffix=".parquet", prefix="predictions_val_"
+            )
+            os.close(fd)
+            try:
+                predictions.to_parquet(temp_path, index=False)
+                mlflow.log_artifact(temp_path, artifact_path=".")
+            finally:
+                Path(temp_path).unlink(missing_ok=True)
+            logger.info("Logged val-split predictions as predictions_val.parquet")
+
+        # WS7 (4.5b): learning curve -> learning_curve.json.
+        if learning_curve is not None:
+            import os
+            import tempfile
+
+            fd, temp_path = tempfile.mkstemp(suffix=".json", prefix="learning_curve_")
+            os.close(fd)
+            try:
+                json.dump(learning_curve, open(temp_path, "w"), indent=2)
+                mlflow.log_artifact(temp_path, artifact_path=".")
+            finally:
+                Path(temp_path).unlink(missing_ok=True)
+            logger.info("Logged learning curve as learning_curve.json")
+
         # Log model artifact. Use cloudpickle serialization: MLflow 3.x
         # defaults to skops, which refuses to serialize XGBoost models and
         # the custom baseline classes unless they are explicitly whitelisted.
@@ -389,4 +433,3 @@ def log_to_mlflow(
         logger.info("MLflow run ID: %s", run_id)
 
     return run_id
-

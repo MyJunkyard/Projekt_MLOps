@@ -49,10 +49,16 @@ class AnalysisResult:
         artifact_paths: Paths of the files actually written under
             ``output_dir``, split-prefixed (D4-c). Empty when
             ``evaluation.generate_plots`` is false.
+        predictions: Frame with ``timestamp`` (from ``df``), ``y_true``,
+            ``y_pred`` — built unconditionally (even when
+            ``generate_plots`` is false) so the hermetic config still
+            yields the frame (D4). Not written to ``reports/``; the
+            caller owns artifact logging.
     """
 
     metrics: dict[str, float]
     artifact_paths: tuple[str, ...]
+    predictions: pd.DataFrame
 
 
 def run_analysis(
@@ -62,6 +68,8 @@ def run_analysis(
     split: str,  # "val" | "test" — drives the filename prefix
     feature_cols: list[str],  # the model's input columns (D4-b)
     output_dir: str | Path = "reports",
+    *,
+    naive_period: int | None = None,
 ) -> AnalysisResult:
     """Compute metrics + all residual plots + breakdown CSVs for one split.
 
@@ -108,17 +116,29 @@ def run_analysis(
     X = df[feature_cols]
     y_pred = np.asarray(model.predict(X), dtype=float)
 
-    metrics = compute_metrics(y_true, y_pred, cfg.evaluation.metrics)
+    metrics = compute_metrics(
+        y_true, y_pred, cfg.evaluation.metrics, naive_period=naive_period
+    )
+
+    # D4: predictions frame built unconditionally (before the plots gate)
+    # so the hermetic config still yields the frame. timestamp comes from df.
+    date_col = cfg.data.date_col
+    predictions = pd.DataFrame(
+        {
+            "timestamp": np.asarray(df[date_col]),
+            "y_true": y_true,
+            "y_pred": y_pred,
+        }
+    )
 
     # Plots off = no `reports/` writes at all (existing hermiticity contract
     # the tests rely on); metrics are still returned so evaluate/train can
     # log them regardless of the plot switch.
     if not cfg.evaluation.generate_plots:
-        logger.info(
-            "generate_plots is false; metrics only for the %s split", split
+        logger.info("generate_plots is false; metrics only for the %s split", split)
+        return AnalysisResult(
+            metrics=metrics, artifact_paths=(), predictions=predictions
         )
-        return AnalysisResult(metrics=metrics, artifact_paths=())
-
 
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -201,8 +221,9 @@ def run_analysis(
             sample_week,
         )
 
-    return AnalysisResult(metrics=metrics, artifact_paths=tuple(paths))
+    return AnalysisResult(
+        metrics=metrics, artifact_paths=tuple(paths), predictions=predictions
+    )
 
 
 __all__ = ["AnalysisResult", "run_analysis"]
-

@@ -24,6 +24,7 @@ from src.evaluation.reporting import (
     get_model_run_id,
     load_test_features,
     log_evaluation_results,
+    log_predictions,
     log_results_table,
     resolve_evaluate_columns,
 )
@@ -140,6 +141,7 @@ class TestPlotActualVsPredicted:
         plot_actual_vs_predicted(y_true, y_pred, str(out))
         # Verify the figure dimensions: 14x6 inches at 150 dpi = 2100x900 pixels
         from PIL import Image
+
         with Image.open(out) as img:
             width, height = img.size
         assert width == 2100, f"Expected width 2100, got {width}"
@@ -342,9 +344,7 @@ class TestGetModelRunId:
 
 
 class TestLogEvaluationResults:
-    @mock.patch(
-        "src.evaluation.reporting.get_model_run_id", return_value="train-run-1"
-    )
+    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value="train-run-1")
     @mock.patch("src.evaluation.reporting.mlflow")
     def test_logs_to_training_run(self, mock_mlflow, mock_run_id, sample_config):
         """Positive: metrics and artifacts go to the training run."""
@@ -357,9 +357,7 @@ class TestLogEvaluationResults:
         logged = [call[0][0] for call in mock_mlflow.log_artifact.call_args_list]
         assert logged == ["plot.png", "breakdown.csv"]
 
-    @mock.patch(
-        "src.evaluation.reporting.get_model_run_id", return_value=None
-    )
+    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
     @mock.patch("src.evaluation.reporting.mlflow")
     def test_falls_back_to_named_run(self, mock_mlflow, mock_run_id, sample_config):
         """Negative: unresolved training run falls back to a named run."""
@@ -369,9 +367,7 @@ class TestLogEvaluationResults:
         mock_mlflow.log_metric.assert_any_call("rmse", 1.0)
         mock_mlflow.log_artifact.assert_not_called()
 
-    @mock.patch(
-        "src.evaluation.reporting.get_model_run_id", return_value="train-run-1"
-    )
+    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value="train-run-1")
     @mock.patch("src.evaluation.reporting.mlflow")
     def test_empty_artifacts_ok(self, mock_mlflow, mock_run_id, sample_config):
         """Positive: empty artifact list logs metrics only."""
@@ -380,3 +376,73 @@ class TestLogEvaluationResults:
         mock_mlflow.start_run.assert_called_once_with(run_id="train-run-1")
         assert mock_mlflow.log_metric.call_count == 2
         mock_mlflow.log_artifact.assert_not_called()
+
+
+class TestLogPredictions:
+    """§4.7: log_predictions writes a temp parquet and returns its path."""
+
+    @mock.patch("src.evaluation.reporting.mlflow")
+    def test_writes_temp_parquet_and_returns_path(self, mock_mlflow, tmp_path):
+        """Positive: writes a parquet to a temp file and returns its path."""
+        import os
+
+        predictions = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=3, freq="h", tz="UTC"),
+                "y_true": [40.0, 50.0, 60.0],
+                "y_pred": [41.0, 49.0, 61.0],
+            }
+        )
+
+        path = log_predictions(predictions, artifact_name="predictions_test.parquet")
+
+        # The file existed at return time (logged by caller, not here).
+        assert os.path.exists(path)
+        assert path.endswith(".parquet")
+        assert "predictions_test" in os.path.basename(path)
+
+        # mlflow.log_artifact is NOT called by log_predictions itself;
+        # the caller hands the path to log_evaluation_results.
+        mock_mlflow.log_artifact.assert_not_called()
+
+        # Clean up the temp file.
+        os.unlink(path)
+        assert not os.path.exists(path)
+
+    @mock.patch("src.evaluation.reporting.mlflow")
+    def test_default_artifact_name(self, mock_mlflow, tmp_path):
+        """Positive: default artifact name is predictions_test.parquet."""
+        import os
+
+        predictions = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=2, freq="h"),
+                "y_true": [1.0, 2.0],
+                "y_pred": [1.1, 2.1],
+            }
+        )
+
+        path = log_predictions(predictions)
+
+        assert "predictions_test" in os.path.basename(path)
+        os.unlink(path)
+
+    @mock.patch("src.evaluation.reporting.mlflow")
+    def test_log_predictions_roundtrip(self, mock_mlflow, tmp_path):
+        """Positive: the temp parquet can be read back with the same data."""
+        import os
+
+        predictions = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=3, freq="h"),
+                "y_true": [10.0, 20.0, 30.0],
+                "y_pred": [11.0, 19.0, 31.0],
+            }
+        )
+
+        path = log_predictions(predictions, artifact_name="preds.parquet")
+        try:
+            loaded = pd.read_parquet(path)
+            pd.testing.assert_frame_equal(loaded, predictions)
+        finally:
+            os.unlink(path)

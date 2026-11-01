@@ -5,6 +5,8 @@ Moved verbatim from ``evaluate.py`` (Workstream 0 module restructure).
 """
 
 import logging
+import os
+import tempfile
 
 import mlflow
 import numpy as np
@@ -137,6 +139,36 @@ def _log_metrics_and_artifacts(
         logger.debug("Artifact logged: %s", path)
 
 
+def log_predictions(
+    predictions: pd.DataFrame, artifact_name: str = "predictions_test.parquet"
+) -> str:
+    """Write a predictions DataFrame to a temp parquet and return its path.
+
+    Mirrors the artifact-path flow used by ``log_evaluation_results``: the
+    frame is written to a temporary parquet file whose path is returned so
+    the caller can append it to an artifact list and hand it to
+    ``log_evaluation_results`` (which performs the actual ``mlflow.log_artifact``
+    call). The caller is responsible for unlinking the temp file after the
+    artifacts have been logged.
+
+    Args:
+        predictions: Frame with ``timestamp``, ``y_true``, ``y_pred`` columns
+            (as produced by ``run_analysis``).
+        artifact_name: Name under which the artifact will be logged (e.g.
+            ``predictions_test.parquet``).
+
+    Returns:
+        The path of the temporary parquet file (not yet logged; the caller
+        hands it to ``log_evaluation_results`` and then unlinks it).
+    """
+    fd, tmp = tempfile.mkstemp(suffix=".parquet", prefix=artifact_name + "_")
+    os.close(fd)
+    predictions.to_parquet(tmp, index=False)
+    logger.debug("Predictions written to temp parquet: %s", tmp)
+    return tmp
+    return tmp
+
+
 def resolve_evaluate_columns(
     cfg: PipelineConfig, schema: FeatureSchema, run_id: str | None = None
 ) -> tuple[list[str], FeatureSchema]:
@@ -188,8 +220,7 @@ def resolve_evaluate_columns(
     else:
         feature_cols = resolve_selection(schema, cfg.features.select)
         logger.warning(
-            "No feature schema on run %s; falling back to config "
-            "features.select (%s)",
+            "No feature schema on run %s; falling back to config features.select (%s)",
             run_id,
             selection_summary(cfg.features.select, feature_cols),
         )
@@ -241,9 +272,7 @@ def load_test_features(
     y_test = frame[target_col].values
     X_test = frame[feature_cols].values
 
-    logger.info(
-        "Test set: %s rows, %d features", f"{len(frame):,}", len(feature_cols)
-    )
+    logger.info("Test set: %s rows, %d features", f"{len(frame):,}", len(feature_cols))
     return X_test, y_test
 
 

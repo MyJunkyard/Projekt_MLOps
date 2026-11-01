@@ -29,10 +29,7 @@ def _run_ctx(mock_mlflow, run_id="run-1", registered=None):
 
 def _logged_params(mock_mlflow) -> dict:
     """Collect every ``log_param(key, value)`` call into a dict (last wins)."""
-    return {
-        call.args[0]: call.args[1]
-        for call in mock_mlflow.log_param.call_args_list
-    }
+    return {call.args[0]: call.args[1] for call in mock_mlflow.log_param.call_args_list}
 
 
 def _subset_schema() -> FeatureSchema:
@@ -251,7 +248,6 @@ class TestSupersetManifest:
         )
 
 
-
 class TestRowCounts:
     """Per-split row counts are params, only when supplied (D6)."""
 
@@ -369,3 +365,129 @@ class TestGroupParams:
         # But the config echo is still there.
         assert "superset_groups" in params
 
+
+class TestTrainingHalfLogging:
+    """Optional training-half params and artifacts on ``log_to_mlflow``.
+
+    ``best_iteration``, ``best_score``, ``naive_period_resolved`` are logged
+    as params; ``predictions`` and ``learning_curve`` as artifacts.
+    All new kwargs default to ``None`` so baseline call sites are unchanged.
+    """
+
+    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.training.registry.mlflow")
+    def test_training_half_params_logged(
+        self, mock_mlflow, mock_log_model, sample_config
+    ):
+        """Positive: best_iteration/best_score/naive_period_resolved logged."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+
+        import pandas as pd
+
+        preds = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=3, freq="h", tz="UTC"),
+                "y_true": [1.0, 2.0, 3.0],
+                "y_pred": [1.1, 2.1, 3.1],
+            }
+        )
+
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            best_iteration=42,
+            best_score=0.5,
+            naive_period_resolved=168,
+            predictions=preds,
+            learning_curve={"val_0": [{"iteration": 1, "mae": 0.5}]},
+        )
+
+        params = _logged_params(mock_mlflow)
+        assert params["best_iteration"] == 42
+        assert params["best_score"] == 0.5
+        assert params["naive_period_resolved"] == 168
+
+        artifact_paths = [
+            str(call.args[0]) for call in mock_mlflow.log_artifact.call_args_list
+        ]
+        assert any(
+            "predictions_val_" in p and p.endswith(".parquet") for p in artifact_paths
+        )
+        assert any(
+            "learning_curve_" in p and p.endswith(".json") for p in artifact_paths
+        )
+
+    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.training.registry.mlflow")
+    def test_training_half_defaults_none_baseline_unchanged(
+        self, mock_mlflow, mock_log_model, sample_config
+    ):
+        """Negative: all new kwargs None → no new params/artifacts (baselines)."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+
+        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+
+        params = _logged_params(mock_mlflow)
+        assert "best_iteration" not in params
+        assert "best_score" not in params
+        assert "naive_period_resolved" not in params
+        artifact_paths = [
+            str(call.args[0]) for call in mock_mlflow.log_artifact.call_args_list
+        ]
+        assert not any(
+            "predictions_val_" in p and p.endswith(".parquet") for p in artifact_paths
+        )
+        assert not any(
+            "learning_curve_" in p and p.endswith(".json") for p in artifact_paths
+        )
+
+    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.training.registry.mlflow")
+    def test_predictions_logged_as_val_parquet(
+        self, mock_mlflow, mock_log_model, sample_config
+    ):
+        """Positive: predictions logged as predictions_val.parquet at run root."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+
+        import pandas as pd
+
+        preds = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=2, freq="h", tz="UTC"),
+                "y_true": [1.0, 2.0],
+                "y_pred": [1.1, 2.1],
+            }
+        )
+
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            predictions=preds,
+        )
+
+        paths = [str(call.args[0]) for call in mock_mlflow.log_artifact.call_args_list]
+        assert any("predictions_val_" in p and p.endswith(".parquet") for p in paths)
+
+    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.training.registry.mlflow")
+    def test_learning_curve_logged_as_json(
+        self, mock_mlflow, mock_log_model, sample_config
+    ):
+        """Positive: learning curve logged as learning_curve.json at run root."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            learning_curve={"val_0": [{"iteration": 1, "mae": 0.5}]},
+        )
+
+        paths = [str(call.args[0]) for call in mock_mlflow.log_artifact.call_args_list]
+        assert any("learning_curve_" in p and p.endswith(".json") for p in paths)

@@ -63,7 +63,7 @@ class TestTrainEvaluateFlow:
         """Positive: load superset, train model, evaluate on test split."""
         sample_config.features.select = FeatureSelection(columns=CALENDAR_COLUMNS)
         X_train, y_train, X_val, y_val, _, _ = _splits(sample_config)
-        model = load_model(sample_config.model)
+        model, _ = load_model(sample_config.model)
         model.fit(X_train, y_train)
 
         # Model is fitted and can predict
@@ -124,7 +124,7 @@ class TestTrainEvaluateFlow:
 
         sample_config.features.select = FeatureSelection(columns=CALENDAR_COLUMNS)
         X_train, y_train, X_val, y_val, _, _ = _splits(sample_config)
-        model = load_model(sample_config.model)
+        model, _ = load_model(sample_config.model)
         model.fit(X_train, y_train)
         y_pred = model.predict(X_val)
 
@@ -147,7 +147,7 @@ class TestXGBoostVsBaselines:
         )
         X_train, y_train, X_val, y_val, _, _ = _splits(sample_config_stage2)
 
-        model = load_model(sample_config_stage2.model)
+        model, _ = load_model(sample_config_stage2.model)
         model.fit(X_train, y_train)
 
         # Model is fitted and can predict
@@ -204,7 +204,7 @@ class TestXGBoostVsBaselines:
             columns=CALENDAR_COLUMNS
         )
         X_train, y_train, X_val, y_val, _, _ = _splits(sample_config_stage2)
-        model = load_model(sample_config_stage2.model)
+        model, _ = load_model(sample_config_stage2.model)
         model.fit(X_train, y_train)
         y_pred = model.predict(X_val)
 

@@ -9,6 +9,8 @@ invalidates model artifacts from old runs — re-run ``make train`` in the
 same commit as this move.
 """
 
+from collections.abc import Sequence
+
 import numpy as np
 import numpy.typing as npt
 
@@ -115,7 +117,13 @@ class SeasonalNaiveModel:
 
 
 def train_baseline_persistence(
-    X_train: np.ndarray, y_train: np.ndarray, X_val: np.ndarray, y_val: np.ndarray
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    *,
+    metrics_list: Sequence[str] = ("rmse", "mae"),
+    naive_period: int | None = None,
 ) -> tuple:
     """Train a persistence baseline model.
 
@@ -127,6 +135,12 @@ def train_baseline_persistence(
         y_train: Training target values.
         X_val: Validation features (unused).
         y_val: Validation target values.
+        metrics_list: Metric names to compute, forwarded to
+            ``compute_metrics``. Defaults to ``("rmse", "mae")`` to
+            preserve today's behaviour.
+        naive_period: Season length in native steps, forwarded to
+            ``compute_metrics`` (required by ``rmae``/``mase``).
+            Defaults to ``None``.
 
     Returns:
         A tuple ``(model, metrics)`` where model is a fitted
@@ -135,12 +149,18 @@ def train_baseline_persistence(
     model = PersistenceModel()
     model.fit(X_train, y_train)
     y_pred = np.asarray(model.predict(X_val))
-    metrics = compute_metrics(y_val, y_pred, ["rmse", "mae"])
+    metrics = compute_metrics(y_val, y_pred, metrics_list, naive_period=naive_period)
     return model, metrics
 
 
 def train_baseline_seasonal_naive(
-    X_train: np.ndarray, y_train: np.ndarray, X_val: np.ndarray, y_val: np.ndarray
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
+    *,
+    metrics_list: Sequence[str] = ("rmse", "mae"),
+    naive_period: int | None = None,
 ) -> tuple:
     """Train a seasonal naive baseline model.
 
@@ -152,6 +172,12 @@ def train_baseline_seasonal_naive(
         y_train: Training target values.
         X_val: Validation features (unused).
         y_val: Validation target values.
+        metrics_list: Metric names to compute, forwarded to
+            ``compute_metrics``. Defaults to ``("rmse", "mae")`` to
+            preserve today's behaviour.
+        naive_period: Season length in native steps, forwarded to
+            ``compute_metrics`` (required by ``rmae``/``mase``).
+            Defaults to ``None``.
 
     Returns:
         A tuple ``(model, metrics)`` where model is a fitted
@@ -160,5 +186,5 @@ def train_baseline_seasonal_naive(
     model = SeasonalNaiveModel(season_length=168)
     model.fit(X_train, y_train)
     y_pred = np.asarray(model.predict(X_val))
-    metrics = compute_metrics(y_val, y_pred, ["rmse", "mae"])
+    metrics = compute_metrics(y_val, y_pred, metrics_list, naive_period=naive_period)
     return model, metrics

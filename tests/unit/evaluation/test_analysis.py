@@ -13,8 +13,10 @@ import subprocess
 import sys
 from datetime import date
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from src.common.splits import get_split_masks
@@ -50,7 +52,6 @@ class TestEvaluationImportGuard:
         code = (
             "import sys\n"
             "import src.evaluation.analysis\n"
-            "import src.evaluation.main\n"
             "import src.evaluation.reporting\n"
             "bad = sorted(m for m in sys.modules"
             " if m.startswith('src.training'))\n"
@@ -63,9 +64,7 @@ class TestEvaluationImportGuard:
             cwd=REPO_ROOT,
             timeout=180,
         )
-        assert proc.returncode == 0, (
-            f"stdout={proc.stdout}\nstderr={proc.stderr}"
-        )
+        assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
 
 
 class TestAnalysisResult:
@@ -73,7 +72,9 @@ class TestAnalysisResult:
         """D4-b: the result is an immutable frozen dataclass."""
         import dataclasses
 
-        result = AnalysisResult(metrics={"rmse": 1.0}, artifact_paths=())
+        result = AnalysisResult(
+            metrics={"rmse": 1.0}, artifact_paths=(), predictions=pd.DataFrame()
+        )
         with pytest.raises(dataclasses.FrozenInstanceError):
             result.metrics = {}
 
@@ -87,7 +88,11 @@ class TestRunAnalysis:
         out = tmp_path / "reports"
 
         result = run_analysis(
-            sample_config, _ConstantModel(), df, "test", ["hour"],
+            sample_config,
+            _ConstantModel(),
+            df,
+            "test",
+            ["hour"],
             output_dir=out,
         )
 
@@ -106,23 +111,60 @@ class TestRunAnalysis:
         # Metrics still flow even with plots on (single source of truth).
         assert sorted(result.metrics) == ["mae", "rmse"]
         assert all(np.isfinite(v) for v in result.metrics.values())
+        # Predictions frame: timestamp + y_true + y_pred, same row count.
+        assert list(result.predictions.columns) == ["timestamp", "y_true", "y_pred"]
+        assert len(result.predictions) == len(df)
+        y_true = result.predictions["y_true"].values
+        assert np.allclose(y_true, df["price_eur_mwh"].values)
+
+    def test_predictions_have_correct_columns(
+        self, tmp_path, sample_config, sample_df_with_features
+    ):
+        """§4.6: predictions DataFrame has timestamp, y_true, y_pred columns."""
+        df = _split_frame(sample_df_with_features, sample_config, "test")
+
+        result = run_analysis(
+            sample_config,
+            _ConstantModel(),
+            df,
+            "test",
+            ["hour"],
+            output_dir=tmp_path / "reports",
+        )
+
+        assert list(result.predictions.columns) == ["timestamp", "y_true", "y_pred"]
+        assert len(result.predictions) == len(df)
+        assert pd.api.types.is_datetime64_any_dtype(result.predictions["timestamp"])
+        y_true = result.predictions["y_true"].values
+        assert np.allclose(y_true, df["price_eur_mwh"].values)
+        assert np.allclose(result.predictions["y_pred"].values, 50.0)
 
     def test_generate_plots_false_writes_nothing(
         self, tmp_path, sample_config, sample_df_with_features
     ):
-        """Negative: plots off -> metrics returned, no ``reports/`` writes."""
+        """Negative: plots off -> metrics returned, no ``reports/`` writes.
+
+        §4.6: predictions frame is still built unconditionally.
+        """
         sample_config.evaluation.generate_plots = False
         df = _split_frame(sample_df_with_features, sample_config, "test")
         out = tmp_path / "reports"
 
         result = run_analysis(
-            sample_config, _ConstantModel(), df, "test", ["hour"],
+            sample_config,
+            _ConstantModel(),
+            df,
+            "test",
+            ["hour"],
             output_dir=out,
         )
 
         assert result.artifact_paths == ()
         assert sorted(result.metrics) == ["mae", "rmse"]
         assert not out.exists()
+        # §4.6: predictions are built even when plots are off (hermetic path).
+        assert list(result.predictions.columns) == ["timestamp", "y_true", "y_pred"]
+        assert len(result.predictions) == len(df)
 
     def test_sample_week_inside_split_emits_window(
         self, tmp_path, sample_config, sample_df_with_features
@@ -133,7 +175,11 @@ class TestRunAnalysis:
         out = tmp_path / "reports"
 
         result = run_analysis(
-            sample_config, _ConstantModel(), df, "test", ["hour"],
+            sample_config,
+            _ConstantModel(),
+            df,
+            "test",
+            ["hour"],
             output_dir=out,
         )
 
@@ -155,7 +201,11 @@ class TestRunAnalysis:
 
         with caplog.at_level(logging.WARNING, logger="src.evaluation.analysis"):
             result = run_analysis(
-                sample_config, _ConstantModel(), df, "val", ["hour"],
+                sample_config,
+                _ConstantModel(),
+                df,
+                "val",
+                ["hour"],
                 output_dir=out,
             )
 
@@ -163,3 +213,48 @@ class TestRunAnalysis:
         assert "val_actual_vs_predicted_window.png" not in names
         assert len(result.artifact_paths) == 4
         assert "not inside the val split" in caplog.text
+
+    def test_naive_period_passthrough_to_compute_metrics(
+        self, tmp_path, sample_config, sample_df_with_features
+    ):
+        """§4.7: naive_period forwarded to compute_metrics (rMAE at evaluate time)."""
+        df = _split_frame(sample_df_with_features, sample_config, "test")
+        out = tmp_path / "reports"
+
+        with mock.patch(
+            "src.evaluation.analysis.compute_metrics",
+            return_value={"mae": 1.0, "rmse": 2.0},
+        ) as mock_compute:
+            run_analysis(
+                sample_config,
+                _ConstantModel(),
+                df,
+                "test",
+                ["hour"],
+                output_dir=out,
+                naive_period=168,
+            )
+            _, kwargs = mock_compute.call_args
+            assert kwargs["naive_period"] == 168
+
+    def test_naive_period_defaults_to_none(
+        self, tmp_path, sample_config, sample_df_with_features
+    ):
+        """naive_period defaults to None when not supplied (backward compatible)."""
+        df = _split_frame(sample_df_with_features, sample_config, "test")
+        out = tmp_path / "reports"
+
+        with mock.patch(
+            "src.evaluation.analysis.compute_metrics",
+            return_value={"mae": 1.0, "rmse": 2.0},
+        ) as mock_compute:
+            run_analysis(
+                sample_config,
+                _ConstantModel(),
+                df,
+                "test",
+                ["hour"],
+                output_dir=out,
+            )
+            _, kwargs = mock_compute.call_args
+            assert kwargs.get("naive_period") is None

@@ -9,6 +9,7 @@ the evaluation package that knows the run order. Moved verbatim from
 """
 
 import logging
+import os
 from pathlib import Path
 
 import matplotlib
@@ -24,9 +25,11 @@ from src.evaluation.reporting import (
     get_model_run_id,
     load_model_from_registry,
     log_evaluation_results,
+    log_predictions,
     log_results_table,
     resolve_evaluate_columns,
 )
+from src.training.loader import resolve_naive_period
 
 # Stable module name (not `__name__` — under `python -m` it is
 # `"__main__"` and would bypass the configured src logger).
@@ -90,8 +93,19 @@ def main(run_id: str | None = None) -> None:
     # `generate_plots: false` keeps the hermetic path (metrics only, no
     # `reports/` writes, empty `artifact_paths`).
     logger.info("Running test-split residual analysis")
+    # Resolution-aware seasonal-naive lag, resolved the same way as at train
+    # time (§4.4) so rMAE works at evaluate time too.
+    naive_period_resolved = resolve_naive_period(
+        cfg.temporal.resolution, cfg.evaluation.naive_period
+    )
     result = run_analysis(
-        cfg, model, df_test, "test", feature_cols, output_dir=reports_dir
+        cfg,
+        model,
+        df_test,
+        "test",
+        feature_cols,
+        output_dir=reports_dir,
+        naive_period=naive_period_resolved,
     )
     log_results_table(result.metrics)
 
@@ -99,9 +113,14 @@ def main(run_id: str | None = None) -> None:
     # champion alias's run by default, or the explicit RUN_ID). Logging
     # outside an active run would silently create an orphan anonymous run.
     try:
-        log_evaluation_results(
-            cfg, result.metrics, list(result.artifact_paths), run_id=target_run
+        artifact_paths = list(result.artifact_paths)
+        # Attach the test-split predictions as a parquet artifact (§4.7).
+        pred_path = log_predictions(
+            result.predictions, artifact_name="predictions_test.parquet"
         )
+        artifact_paths.append(pred_path)
+        log_evaluation_results(cfg, result.metrics, artifact_paths, run_id=target_run)
+        os.unlink(pred_path)
     except Exception as e:
         logger.warning("Could not log results to MLflow: %s", e)
 

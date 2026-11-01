@@ -17,6 +17,7 @@ weekly-scale lags keep rows a union-dropna artifact would discard.
 
 import importlib
 import logging
+from dataclasses import dataclass
 
 import pandas as pd
 
@@ -35,14 +36,97 @@ MODULE_LOGGER_NAME = "src.training.loader"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 __all__ = [
+    "FitOptions",
     "get_git_commit_hash",
     "load_model",
     "load_superset_features",
+    "resolve_naive_period",
 ]
 
 
-def load_model(model_cfg: ModelConfig):
+#: Default seasonal-naive lag (one weekly season) in native steps per temporal
+#: resolution. One week expressed in the run's native step: 168 hours (hourly),
+#: 7 days (daily), 1 week (weekly). Used by :func:`resolve_naive_period` when
+#: no explicit ``evaluation.naive_period`` is supplied.
+_NAIVE_PERIOD_DEFAULT_BY_RESOLUTION: dict[str, int] = {
+    "hourly": 168,  # 7 days x 24 h
+    "daily": 7,  # 7 days
+    "weekly": 1,  # 1 week
+}
+
+
+def resolve_naive_period(resolution: str, naive_period: int | None = None) -> int:
+    """Resolve the seasonal-naive lag in native time steps.
+
+    ``naive_period`` is the seasonal-naive lag expressed in native steps for
+    the run's ``temporal.resolution``. When it is not supplied, a default of
+    one weekly season is chosen per resolution (168 h / 7 d / 1 wk).
+
+    Guards: a zero/negative lag would make the rMAE/mASE denominator empty,
+    so non-positive values raise instead of silently yielding NaN downstream
+    (parent G9). An unknown resolution raises unless an explicit period is
+    given.
+
+    Args:
+        resolution: ``temporal.resolution`` (``hourly``, ``daily``,
+            ``weekly``).
+        naive_period: Optional explicit seasonal-naive lag in native steps.
+            Defaults to the per-resolution weekly-season default.
+
+    Returns:
+        The seasonal-naive lag in native steps (>= 1).
+
+    Raises:
+        ValueError: If the resolved period is not positive, or the resolution
+            is unknown and no explicit ``naive_period`` is given.
+    """
+    if naive_period is None:
+        try:
+            naive_period = _NAIVE_PERIOD_DEFAULT_BY_RESOLUTION[resolution]
+        except KeyError as exc:
+            raise ValueError(
+                f"Unknown temporal.resolution {resolution!r}; expected one of "
+                f"{sorted(_NAIVE_PERIOD_DEFAULT_BY_RESOLUTION)} — or set "
+                "naive_period explicitly."
+            ) from exc
+    naive_period = int(naive_period)
+    if naive_period <= 0:
+        raise ValueError(
+            f"naive_period must be a positive int (got {naive_period!r}) — "
+            "the seasonal-naive denominator would be empty (parent G9)."
+        )
+    return naive_period
+
+
+@dataclass(frozen=True)
+class FitOptions:
+    """Options returned by :func:`load_model` for the caller to pass to ``fit``.
+
+    ``early_stopping_rounds`` and ``eval_metric`` are popped from
+    ``model_cfg.params`` before dynamic class construction (§4.5a / F1) so a
+    future non-XGBoost experiment is never handed XGBoost-specific kwargs.
+    ``objective`` is left in the params dict and forwarded by the model's own
+    param handling (F6).
+
+    ``main()`` builds the final ``fit_kwargs`` from these plus the eval set,
+    keeping the orchestration module free of model-specific logic.
+
+    Args:
+        early_stopping_rounds: ES rounds popped from params, or ``None``.
+        eval_metric: ES metric popped from params, or ``None``.
+    """
+
+    early_stopping_rounds: int | None = None
+    eval_metric: str | None = None
+
+
+def load_model(model_cfg: ModelConfig) -> tuple[object, FitOptions]:
     """Dynamically load a model class from its fully qualified name.
+
+    Pops ``early_stopping_rounds`` and ``eval_metric`` from
+    ``model_cfg.params`` **before** construction (§4.5a / F1), returning them
+    in a :class:`FitOptions` so the caller decides how to pass them to ``fit``.
+    ``objective`` stays in the params dict (F6).
 
     Example: "sklearn.dummy.DummyRegressor" → sklearn.dummy.DummyRegressor
 
@@ -51,16 +135,27 @@ def load_model(model_cfg: ModelConfig):
             ``params`` (constructor kwargs).
 
     Returns:
-        An instantiated model object.
+        ``(model, fit_options)`` — the instantiated model and the popped
+        early-stopping options.
 
     Raises:
         ImportError: If the module path cannot be imported.
         AttributeError: If the class name is not found in the module.
     """
+    params = dict(model_cfg.params)
+    early_stopping_rounds = params.pop("early_stopping_rounds", None)
+    eval_metric = params.pop("eval_metric", None)
+
     module_path, class_name = model_cfg.type.rsplit(".", 1)
     module = importlib.import_module(module_path)
     model_class = getattr(module, class_name)
-    return model_class(**model_cfg.params)
+    model = model_class(**params)
+
+    fit_options = FitOptions(
+        early_stopping_rounds=early_stopping_rounds,
+        eval_metric=eval_metric,
+    )
+    return model, fit_options
 
 
 def load_superset_features(
