@@ -208,16 +208,55 @@ def resolve_evaluate_columns(
         run_id = get_model_run_id(cfg)
 
     if run_id is not None:
-        run_schema = read_feature_schema(run_id, artifact_root=None)
+        try:
+            run_schema = read_feature_schema(run_id, artifact_root=None)
+            if run_schema is not None:
+                feature_cols = run_schema.feature_names()
+                logger.info(
+                    "Feature columns taken from run %s (%d columns)",
+                    run_id,
+                    len(feature_cols),
+                )
+            else:
+                # Schema was None → missing artifact → fail loudly for real models
+                logger.error(
+                    "Champion run %s has no feature_schema.json artifact. "
+                    "Re-train the model with schema logging enabled "
+                    "(baseline runs are excluded).",
+                    run_id,
+                )
+                raise SchemaNotFoundError(
+                    f"Run {run_id} is missing its feature schema artifact. "
+                    "Re-train with schema logging enabled."
+                )
+        except SchemaNotFoundError:
+            # Re-raise for clarity
+            raise
+        except SchemaConnectionError:
+            # Transient connection error — retry is handled inside
+            # read_feature_schema; if it persists, raise (don't fallback)
+            logger.error(
+                "MLflow connection to read schema for run %s failed after "
+                "retries. Aborting evaluation.",
+                run_id,
+            )
+            raise
+        except SchemaCorruptionError as exc:
+            logger.error("Schema corrupt for run %s: %s", run_id, exc)
+            raise
+        except Exception:
+            # Unexpected error → propagate
+            raise
 
     if run_schema is not None:
         feature_cols = run_schema.feature_names()
         logger.info(
             "Feature columns taken from run %s (%d columns)",
-            run_id,
-            len(feature_cols),
+            run_id, len(feature_cols),
         )
     else:
+        # No schema → this should not happen for real models
+        # (schema is always logged for non-baseline runs)
         feature_cols = resolve_selection(schema, cfg.features.select)
         logger.warning(
             "No feature schema on run %s; falling back to config features.select (%s)",

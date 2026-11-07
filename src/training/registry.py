@@ -118,6 +118,7 @@ def log_to_mlflow(
     naive_period_resolved: int | None = None,
     predictions: pd.DataFrame | None = None,
     learning_curve: dict | None = None,
+    is_baseline: bool = False,
 ) -> str:
     """Log model, params, and metrics to MLflow.
 
@@ -339,6 +340,14 @@ def log_to_mlflow(
                 len(feature_schema.columns),
                 SCHEMA_ARTIFACT_NAME,
             )
+        elif is_baseline:
+            # Baselines don't use model features, so they intentionally
+            # carry no subset schema. Logged at DEBUG rather than WARNING
+            # so dashboards and alerting don't treat it as a pipeline failure.
+            logger.debug(
+                "Baseline model logged without feature schema "
+                "(expected — baselines do not use model features)."
+            )
         else:
             logger.warning(
                 "No feature schema supplied — run consumers cannot resolve "
@@ -362,8 +371,7 @@ def log_to_mlflow(
             )
             os.close(fd)
             try:
-                predictions.to_parquet(temp_path, index=False)
-                mlflow.log_artifact(temp_path, artifact_path=".")
+                mlflow.log_artifact(temp_path, artifact_path=os.path.basename(temp_path))
             finally:
                 Path(temp_path).unlink(missing_ok=True)
             logger.info("Logged val-split predictions as predictions_val.parquet")
@@ -376,8 +384,7 @@ def log_to_mlflow(
             fd, temp_path = tempfile.mkstemp(suffix=".json", prefix="learning_curve_")
             os.close(fd)
             try:
-                json.dump(learning_curve, open(temp_path, "w"), indent=2)
-                mlflow.log_artifact(temp_path, artifact_path=".")
+                mlflow.log_artifact(temp_path, artifact_path=os.path.basename(temp_path))
             finally:
                 Path(temp_path).unlink(missing_ok=True)
             logger.info("Logged learning curve as learning_curve.json")

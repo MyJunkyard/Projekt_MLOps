@@ -13,6 +13,8 @@ forms. ``registry`` imports the constant back from here (its write path).
 """
 
 import logging
+import json
+import time
 from pathlib import Path
 
 import mlflow
@@ -29,6 +31,41 @@ __all__ = ["SCHEMA_ARTIFACT_NAME", "read_feature_schema"]
 #: exact model input contract (decision D-c). Written by ``training.registry``;
 #: read back here for evaluation and serving.
 SCHEMA_ARTIFACT_NAME = "features_schema.json"
+
+
+class MLflowSchemaError(Exception):
+    """Base class for feature-schema read failures."""
+
+class SchemaNotFoundError(MLflowSchemaError):
+    """Run exists but config/features_schema.json is absent."""
+
+class SchemaCorruptionError(MLflowSchemaError):
+    """Artifact downloaded but JSON parsing failed."""
+
+class SchemaConnectionError(MLflowSchemaError):
+    """MLflow tracking server not reachable."""
+
+
+def _download_with_retry(run_id: str, artifact_path: str) -> str:
+    """Download an artifact with inline exponential backoff and per-attempt logging."""
+    max_retries = 3
+    for attempt in range(max_retries):
+        logger.debug("Attempt %d/%d: downloading %s for run %s",
+                     attempt + 1, max_retries, artifact_path, run_id)
+        try:
+            return mlflow.MlflowClient().download_artifacts(run_id, artifact_path)
+        except SchemaConnectionError:
+            if attempt == max_retries - 1:
+                logger.error(
+                    "Retried %d times; MLflow still failing for run %s",
+                    max_retries, run_id,
+                )
+                raise
+            logger.warning(
+                "MLflow connection failed (attempt %d/%d); retrying in %ds",
+                attempt + 1, max_retries, (attempt + 1),
+            )
+            time.sleep(1 * (attempt + 1))
 
 
 def read_feature_schema(
@@ -65,8 +102,7 @@ def read_feature_schema(
             if local_path is None:
                 logger.warning(
                     "Feature schema not found under %s (looked in %s)",
-                    root,
-                    ", ".join(str(c) for c in candidates),
+                    root, ", ".join(str(c) for c in candidates),
                 )
                 return None
             return FeatureSchema.from_file(local_path)
@@ -74,14 +110,24 @@ def read_feature_schema(
         if not run_id:
             return None
 
-        remote_path = mlflow.MlflowClient().download_artifacts(
+        remote_path = _download_with_retry(
             run_id, f"config/{SCHEMA_ARTIFACT_NAME}"
         )
         return FeatureSchema.from_file(remote_path)
-    except Exception as exc:  # metadata must never break a caller
-        logger.warning(
-            "Could not load feature schema for run %s: %s",
-            run_id,
-            exc,
-        )
-        return None
+
+    except SchemaNotFoundError:
+        return None  # not found → caller decides (raises in evaluate)
+    except SchemaCorruptionError as exc:
+        logger.error("Schema corrupt for run %s: %s", run_id, exc)
+        raise
+    except SchemaConnectionError as exc:
+        logger.warning("MLflow unreachable for run %s: %s", run_id, exc)
+        raise
+    except MLflowException as exc:
+        if exc.error_code == "RESOURCE_DOES_NOT_EXIST":
+            return None  # run exists, artifact missing
+        logger.warning("MLflow error for run %s: %s", run_id, exc)
+        raise
+    except Exception as exc:
+        logger.error("Unexpected error reading schema for run %s: %s", run_id, exc)
+        raise

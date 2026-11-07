@@ -108,8 +108,12 @@ class FitOptions:
     ``objective`` is left in the params dict and forwarded by the model's own
     param handling (F6).
 
-    ``main()`` builds the final ``fit_kwargs`` from these plus the eval set,
-    keeping the orchestration module free of model-specific logic.
+    ``main()`` consumes these options in its XGBoost training branch: when
+    ``early_stopping_rounds`` is set it trains through the native Booster API
+    (``xgboost.train`` with ``evals``/``early_stopping_rounds``/``eval_metric``
+    in the params) and re-attaches the fitted state onto the sklearn wrapper
+    (``_Booster``, ``best_iteration_``, ``best_score_``, ``evals_result_``);
+    otherwise it falls back to the generic ``model.fit(X_train, y_train)``.
 
     Args:
         early_stopping_rounds: ES rounds popped from params, or ``None``.

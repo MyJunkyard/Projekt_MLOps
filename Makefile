@@ -35,13 +35,13 @@ EXP_ID ?=
 # invariant and risk leaking the key into child processes.
 check-env:
 ifndef ENTSOE_API_KEY
-	ifndef ENTSOE_API_TOKEN_FILE
+ifndef ENTSOE_API_TOKEN_FILE
 		@echo "ENTSO-E API key not configured."
 		@echo "Local: set ENTSOE_API_KEY (PowerShell: \$$env:ENTSOE_API_KEY = (Get-Content secrets/entsoe_api_token.txt -Raw).Trim())"
 		@echo "Docker: mount the token as ENTSOE_API_TOKEN_FILE (see docker-compose.yml)."
 		@echo "Or set data.entsoe.allow_synthetic: true explicitly for offline dev/CI runs only."
 		@exit 1
-	endif
+endif
 endif
 
 ingest: check-env

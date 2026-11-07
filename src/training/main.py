@@ -13,6 +13,8 @@ import logging
 import numpy as np
 import pandas as pd
 
+import xgboost as xgb
+
 from src.common.logsetup import setup_logging
 from src.common.metrics import compute_metrics
 from src.common.splits import get_split_masks
@@ -79,15 +81,35 @@ def main():
     logger.debug("Model: %s", model)
 
     logger.info("Training XGBoost")
-    fit_kwargs: dict = {}
     if fit_options.early_stopping_rounds is not None:
-        fit_kwargs = {
-            "eval_set": [(X_val, y_val)],
-            "verbose": False,
-            "early_stopping_rounds": fit_options.early_stopping_rounds,
-            "eval_metric": fit_options.eval_metric,
-        }
-    model.fit(X_train, y_train, **fit_kwargs)
+        # XGBoost >= 2.0 removed ``early_stopping_rounds``/``eval_metric``
+        # from the scikit-learn API. Early stopping therefore lives on the
+        # native Booster API; we train there and re-attach the fitted state
+        # onto the sklearn wrapper so every consumer below keeps working.
+        xgb_params = dict(model.get_params())
+        if fit_options.eval_metric is not None:
+            xgb_params["eval_metric"] = fit_options.eval_metric
+        dtrain = xgb.DMatrix(X_train, label=y_train, feature_names=feature_names)
+        dval = xgb.DMatrix(X_val, label=y_val, feature_names=feature_names)
+        evals_result: dict = {}
+        model._Booster = xgb.train(
+            xgb_params,
+            dtrain,
+            num_boost_round=int(xgb_params["n_estimators"]),
+            evals=[(dval, "val")],
+            early_stopping_rounds=fit_options.early_stopping_rounds,
+            evals_result=evals_result,
+            verbose_eval=False,
+        )
+        model.best_iteration_ = int(model._Booster.best_iteration or 0)
+        model.best_score_ = (
+            float(model._Booster.best_score)
+            if getattr(model._Booster, "best_score", None) is not None
+            else None
+        )
+        model.evals_result_ = evals_result
+    else:
+        model.fit(X_train, y_train)
     logger.info("Training complete")
 
     logger.info("Evaluating on validation set")
@@ -114,16 +136,18 @@ def main():
 
     # Learning curve from evals_result_ when early stopping was active.
     learning_curve = None
-    if hasattr(model, "evals_result_"):
-        es_result = model.evals_result_  # type: ignore[attr-defined]
-        metric_name = fit_options.eval_metric or "validation_0"
-        if isinstance(es_result, dict) and metric_name in es_result:
-            learning_curve = {
-                metric_name: [
-                    {"iteration": i + 1, "mae": float(v)}
-                    for i, v in enumerate(es_result[metric_name])
-                ]
-            }
+    if fit_options.early_stopping_rounds is not None and hasattr(model, "evals_result_"):
+        es_result = model.evals_result_
+        if isinstance(es_result, dict):
+            val_metrics = es_result.get("val", {})
+            metric_name = fit_options.eval_metric or "mae"
+            if isinstance(val_metrics, dict) and metric_name in val_metrics:
+                learning_curve = {
+                    metric_name: [
+                        {"iteration": i + 1, "mae": float(v)}
+                        for i, v in enumerate(val_metrics[metric_name])
+                    ]
+                }
 
     best_iteration = None
     best_score = None
@@ -163,7 +187,7 @@ def main():
     if cfg.evaluation.run_analysis_after_train:
         _, val_mask, _ = get_split_masks(clean_frame, cfg.data)
         df_val = clean_frame[val_mask].reset_index(drop=True)
-        result = run_analysis(cfg, model, df_val, "val", feature_names)
+        result = run_analysis(cfg, model, df_val, "val", feature_names, naive_period=naive_period)
         try:
             log_evaluation_results(
                 cfg, {}, list(result.artifact_paths), run_id=primary_run_id
@@ -194,6 +218,7 @@ def main():
         cfg,
         run_name="baseline-persistence",
         row_counts=row_counts,
+        is_baseline=True,
     )
 
     logger.info("Training baseline: seasonal naive")
@@ -215,6 +240,7 @@ def main():
         cfg,
         run_name="baseline-seasonal-naive",
         row_counts=row_counts,
+        is_baseline=True,
     )
 
     # --- Summary ---
