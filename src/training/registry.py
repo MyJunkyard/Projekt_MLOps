@@ -325,16 +325,18 @@ def log_to_mlflow(
         # whole-superset file, so serving/evaluation can resolve a model's
         # exact input contract from its own run's artifacts.
         if feature_schema is not None:
-            import tempfile
-
-            with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".json", delete=False
-            ) as f:
-                f.write(feature_schema.model_dump_json(indent=2))
-                temp_path = f.name
-
-            mlflow.log_artifact(temp_path, artifact_path="config")
-            Path(temp_path).unlink()
+            # Log straight to the canonical artifact path. log_text(...,
+            # artifact_file=...) writes to the exact relative path (no basename
+            # suffixing), so this lands at config/features_schema.json - the fixed
+            # path read_feature_schema (and serving's load_feature_schema) always
+            # looks up. No temp file is needed: unlike log_artifact, which needs a
+            # real local file to copy and appends its basename, log_text takes a
+            # destination path, so the random NamedTemporaryFile basename was
+            # unnecessary and was the bug.
+            mlflow.log_text(
+                feature_schema.model_dump_json(indent=2),
+                artifact_file="config/" + SCHEMA_ARTIFACT_NAME,
+            )
             logger.info(
                 "Logged subset feature schema (%d columns) as config/%s",
                 len(feature_schema.columns),

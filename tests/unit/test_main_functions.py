@@ -247,7 +247,11 @@ class TestTrainMain:
 
         canned_model = mock.Mock()
         canned_model.predict.return_value = np.zeros(n_val)
-        mock_load_model.return_value = (canned_model, mock.Mock())
+        canned_model.get_params.return_value = {"n_estimators": 1500}
+        mock_fit_options = mock.Mock()
+        mock_fit_options.early_stopping_rounds = 50
+        mock_fit_options.eval_metric = "mae"
+        mock_load_model.return_value = (canned_model, mock_fit_options)
 
         mock_compute_metrics.return_value = {"rmse": 1.0, "mae": 0.5}
         mock_train_persistence.return_value = (mock.Mock(), {"rmse": 1.0, "mae": 0.5})
@@ -314,7 +318,7 @@ class TestTrainMain:
         assert isinstance(args[2], pd.DataFrame) and len(args[2]) == 24
         assert args[3] == "val"  # split prefix drives the artifact names
         assert args[4] == mock_log.call_args_list[0][1]["feature_names"]
-        assert kwargs == {}  # output_dir defaults to "reports"
+        assert kwargs == {"naive_period": cfg.evaluation.naive_period}
         # Artifacts-only attach (empty metrics) to the PRIMARY run id.
         mock_log_eval_results.assert_called_once_with(
             cfg, {}, list(canned.artifact_paths), run_id="run-123"

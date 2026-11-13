@@ -491,3 +491,28 @@ class TestTrainingHalfLogging:
 
         paths = [str(call.args[0]) for call in mock_mlflow.log_artifact.call_args_list]
         assert any("learning_curve_" in p and p.endswith(".json") for p in paths)
+
+
+class TestFeatureSchemaArtifact:
+    """The resolved subset schema is written to config/features_schema.json."""
+
+    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.training.registry.log_model")
+    def test_feature_schema_writes_exact_artifact_path(
+        self, mock_log_model, mock_mlflow, sample_config
+    ):
+        """Positive: log_text writes to the exact relative artifact_file path."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            feature_schema=_subset_schema(),
+        )
+
+        assert any(
+            call.kwargs.get("artifact_file") == "config/features_schema.json"
+            for call in mock_mlflow.log_text.call_args_list
+        )

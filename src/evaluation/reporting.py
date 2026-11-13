@@ -13,7 +13,12 @@ import numpy as np
 import pandas as pd
 
 from src.common.schema import FeatureSchema
-from src.common.schema_artifact import read_feature_schema
+from src.common.schema_artifact import (
+    SchemaConnectionError,
+    SchemaCorruptionError,
+    SchemaNotFoundError,
+    read_feature_schema,
+)
 from src.common.selection import resolve_selection
 from src.common.superset import selection_summary
 from src.config.models import PipelineConfig
@@ -202,6 +207,7 @@ def resolve_evaluate_columns(
             (the superset was rebuilt without a needed feature block, or the
             scored model was trained against a different superset).
     """
+    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
     available = set(schema.feature_names())
     run_schema: FeatureSchema | None = None
     if run_id is None:

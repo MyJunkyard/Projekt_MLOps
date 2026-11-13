@@ -75,7 +75,7 @@ class TestLoadConfig:
         assert cfg.evaluation.primary_metric == "mae"
         assert cfg.evaluation.metrics == ["mae", "rmse", "smape", "rmae", "r2"]
         assert "mape" not in cfg.evaluation.metrics
-        assert cfg.evaluation.dm_reference_run_id is None
+        assert cfg.evaluation.dm_reference_run_id == "94768b372201470c87da74cfa853ae1e"
         assert cfg.model.params["early_stopping_rounds"] == 50
         assert cfg.model.params["objective"] == "reg:squarederror"
 

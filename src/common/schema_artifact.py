@@ -19,6 +19,8 @@ from pathlib import Path
 
 import mlflow
 
+from mlflow.exceptions import MlflowException
+
 from src.common.schema import FeatureSchema
 
 MODULE_LOGGER_NAME = "src.common.schema_artifact"
@@ -123,7 +125,7 @@ def read_feature_schema(
     except SchemaConnectionError as exc:
         logger.warning("MLflow unreachable for run %s: %s", run_id, exc)
         raise
-    except MLflowException as exc:
+    except MlflowException as exc:
         if exc.error_code == "RESOURCE_DOES_NOT_EXIST":
             return None  # run exists, artifact missing
         logger.warning("MLflow error for run %s: %s", run_id, exc)
