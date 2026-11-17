@@ -1,4 +1,4 @@
-"""
+﻿"""
 Unit tests for the evaluation package — test feature loading, results
 table, plots, residual breakdown, and MLflow result logging.
 """
@@ -330,7 +330,7 @@ class TestGetModelRunId:
 
         assert run_id == "train-run-1"
         mock_client.get_model_version_by_alias.assert_called_once_with(
-            sample_config.mlflow.model_name,
+            "xgboost",
             sample_config.serving.model_alias,
         )
 
@@ -446,3 +446,4 @@ class TestLogPredictions:
             pd.testing.assert_frame_equal(loaded, predictions)
         finally:
             os.unlink(path)
+

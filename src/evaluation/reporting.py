@@ -1,4 +1,4 @@
-"""
+﻿"""
 evaluation/reporting.py — MLflow result reporting and test-feature loading.
 
 Moved verbatim from ``evaluate.py`` (Workstream 0 module restructure).
@@ -27,7 +27,7 @@ MODULE_LOGGER_NAME = "src.evaluation.reporting"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 
-def load_model_from_registry(cfg: PipelineConfig, run_id: str | None = None):
+def load_model_from_registry(cfg: PipelineConfig, run_id: str | None = None, model_type: str | None = None):
     """Load a model from MLflow — the champion alias by default, or a given run.
 
     With no ``run_id`` (default) the champion alias from ``serving.model_alias``
@@ -43,9 +43,13 @@ def load_model_from_registry(cfg: PipelineConfig, run_id: str | None = None):
     and fail.)
 
     Args:
-        cfg: The validated ``PipelineConfig`` (uses ``mlflow`` and
+        cfg: The validated ``PipelineConfig`` (uses ``mlflow`` and.
+        model_type: Optional model type (short key, doubles as registered-model.
+            name). Defaults to ``serving.default_model_type``.
             ``serving`` sections).
         run_id: Optional MLflow run ID to score directly, bypassing the alias.
+        model_type: Optional model type (short key, doubles as registered-model.
+            name). Defaults to ``serving.default_model_type``.
 
     Returns:
         A loaded MLflow pyfunc model.
@@ -55,13 +59,14 @@ def load_model_from_registry(cfg: PipelineConfig, run_id: str | None = None):
         model_uri = f"runs:/{run_id}/model"
     else:
         alias = cfg.serving.model_alias
-        model_uri = f"models:/{cfg.mlflow.model_name}@{alias}"
+        name = model_type or cfg.serving.default_model_type
+        model_uri = f"models:/{name}@{alias}"
     logger.info("Loading model from %s", model_uri)
     model = mlflow.pyfunc.load_model(model_uri)
     return model
 
 
-def get_model_run_id(cfg: PipelineConfig) -> str | None:
+def get_model_run_id(cfg: PipelineConfig, model_type: str | None = None) -> str | None:
     """Resolve the MLflow run ID that produced the champion model version.
 
     Uses the model alias from ``serving.model_alias`` to look up the
@@ -71,7 +76,9 @@ def get_model_run_id(cfg: PipelineConfig) -> str | None:
     ``run_id`` override) pass it through directly instead of calling here.
 
     Args:
-        cfg: The validated ``PipelineConfig`` (uses ``mlflow`` and
+        cfg: The validated ``PipelineConfig`` (uses ``mlflow`` and.
+        model_type: Optional model type (short key, doubles as registered-model.
+            name). Defaults to ``serving.default_model_type``.
             ``serving`` sections).
 
     Returns:
@@ -81,8 +88,9 @@ def get_model_run_id(cfg: PipelineConfig) -> str | None:
     try:
         mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
         client = mlflow.MlflowClient()
+        name = model_type or cfg.serving.default_model_type
         version = client.get_model_version_by_alias(
-            cfg.mlflow.model_name, cfg.serving.model_alias
+            name, cfg.serving.model_alias
         )
         return version.run_id
     except Exception as e:
@@ -329,3 +337,4 @@ def log_results_table(metrics: dict[str, float]) -> None:
     """
     for name, value in metrics.items():
         logger.info("Test %s: %.4f", name, value)
+

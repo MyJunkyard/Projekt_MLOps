@@ -15,8 +15,11 @@ class PredictRequest(BaseModel):
     parses this envelope.
     """
     features: list[dict]
+    model_type: str | None = None
 
 
 class PredictResponse(BaseModel):
     """Response body for /predict endpoint."""
     predictions: list[float]
+    model_type: str
+    model_version: str

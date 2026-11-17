@@ -1,12 +1,15 @@
-"""
-serving/app.py — Stage 1: FastAPI serving endpoint for energy price
-forecasting.
+﻿"""
+serving/app.py — Stage 1: FastAPI serving endpoint for energy price forecasting.
 
-Loads model from MLflow registry at startup and exposes two endpoints:
-- GET /health: health check with model version
+Loads champion models from MLflow registry at startup and exposes two endpoints:
+- GET /health: health check with per-model versions
 - POST /predict: accept feature dicts, return predictions
 
-Moved verbatim from ``serve.py`` (Workstream 0 module restructure).
+Supports serving multiple model types from a single instance. The default model
+type (cfg.serving.default_model_type) is eager-loaded at startup; other model
+types are lazy-loaded on first request and cached.
+
+Moved verbatim from `serve.py` (Workstream 0 module restructure).
 Deep input validation is added in Stage 3 (WS6b).
 """
 
@@ -34,89 +37,98 @@ from src.serving.validation import (
 MODULE_LOGGER_NAME = "src.serving.app"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
-# Global config and model (loaded at startup)
+# Global config (loaded at startup)
 cfg = load_config()
 # Configure the *package* logger by explicit name (never `__name__` — the
 # uvicorn runner may set it to "__main__"). Package scope so sibling module
 # loggers (schemas, future validation) inherit handlers and level.
 setup_logging(cfg.logging, logger_name="src.serving")
-model = None
-model_version = "unknown"
-feature_schema: FeatureSchema | None = None
+
+# Per-model-type caches: model_type -> model / version / feature_schema
+_models: dict[str, object] = {}
+_model_versions: dict[str, str] = {}
+_feature_schemas: dict[str, FeatureSchema | None] = {}
+
+
+def _resolve_model_type(requested: str | None) -> str:
+    """Resolve the model type for a request.
+
+    Falls back to `cfg.serving.default_model_type` when not specified.
+    Raises HTTPException(400) when the requested type is unknown.
+    """
+    model_type = requested or cfg.serving.default_model_type
+    if model_type not in cfg.mlflow.supported_model_types:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown model type {model_type!r}. Supported: {cfg.mlflow.supported_model_types}",
+        )
+    return model_type
+
+
+def _load_model_type(model_type: str) -> None:
+    """Load the champion model for a given model type into the per-type cache.
+
+    Uses the same retry/backoff logic as the original single-model startup.
+    Safe to call multiple times — subsequent calls are no-ops once cached.
+    """
+    if model_type in _models:
+        return
+
+    alias = cfg.serving.model_alias
+    max_attempts = 5
+    delay_seconds = 2
+    last_error = None
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            model_uri = f"models:/{model_type}@{alias}"
+            model = mlflow.pyfunc.load_model(model_uri)
+
+            client = mlflow.MlflowClient()
+            version_info = client.get_model_version_by_alias(model_type, alias)
+            _models[model_type] = model
+            _model_versions[model_type] = version_info.version
+            _feature_schemas[model_type] = load_feature_schema(str(version_info.run_id))
+            logger.info(
+                "Model %s loaded successfully (version: %s)",
+                model_type,
+                _model_versions[model_type],
+            )
+            return
+        except Exception as e:
+            last_error = e
+            if attempt < max_attempts:
+                logger.warning(
+                    "Model load attempt %d/%d for %s failed: %s. Retrying in %ds...",
+                    attempt,
+                    max_attempts,
+                    model_type,
+                    e,
+                    delay_seconds,
+                )
+                time.sleep(delay_seconds)
+
+    logger.error(
+        "Could not load model %s after %d attempts: %s",
+        model_type,
+        max_attempts,
+        last_error,
+    )
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    """Load model from MLflow registry on startup.
+    """Load the default model type from MLflow registry on startup.
 
-    Prefers the MLFLOW_TRACKING_URI environment variable when set (e.g. the
-    API container in docker-compose points at `mlflow:5000`), falling back to
-    the value in params.yaml for local runs.
-
-    Args:
-        app: The FastAPI application instance.
-
-    Yields:
-        None. Control is yielded to the application while it runs.
+    Other model types are lazy-loaded on first /predict request.
     """
-    global model, model_version, feature_schema, cfg
-    logger.info("Loading model from MLflow registry")
+    logger.info("Loading default model type %s from MLflow registry", cfg.serving.default_model_type)
 
     tracking_uri = os.environ.get("MLFLOW_TRACKING_URI") or cfg.mlflow.tracking_uri
     mlflow.set_tracking_uri(tracking_uri)
     logger.debug("MLflow tracking URI: %s", tracking_uri)
 
-    # Retry with backoff so a briefly-unavailable MLflow server (e.g. during
-    # container startup) doesn't leave the API permanently without a model.
-    model_name = cfg.mlflow.model_name
-    alias = cfg.serving.model_alias
-    max_attempts = 5
-    delay_seconds = 2
-    for attempt in range(1, max_attempts + 1):
-        try:
-            model_uri = f"models:/{model_name}@{alias}"
-            model = mlflow.pyfunc.load_model(model_uri)
-
-            # Get model version from MLflow registry (alias points to
-            # exactly one version, so the lookup is unambiguous)
-            client = mlflow.MlflowClient()
-            version_info = client.get_model_version_by_alias(model_name, alias)
-            model_version = version_info.version
-            feature_schema = load_feature_schema(str(version_info.run_id))
-            if feature_schema is None:
-                logger.warning(
-                    "Model %s has no usable feature schema; /predict will "
-                    "skip feature-name validation",
-                    model_version,
-                )
-            else:
-                logger.info(
-                    "Loaded feature schema with %d feature(s) for model %s",
-                    len(feature_schema.feature_names()),
-                    model_version,
-                )
-            logger.info("Model loaded successfully (version: %s)", model_version)
-            break
-        except Exception as e:
-            if attempt < max_attempts:
-                logger.warning(
-                    "Model load attempt %d/%d failed: %s. Retrying in %ds...",
-                    attempt,
-                    max_attempts,
-                    e,
-                    delay_seconds,
-                )
-                time.sleep(delay_seconds)
-            else:
-                logger.error(
-                    "Could not load model after %d attempts: %s",
-                    max_attempts,
-                    e,
-                )
-                logger.warning(
-                    "API will start but /predict will return 503 until "
-                    "model is available"
-                )
+    _load_model_type(cfg.serving.default_model_type)
 
     yield
 
@@ -134,17 +146,22 @@ app = FastAPI(
 
 @app.get("/health")
 async def health():
-    """Health check endpoint."""
-    if model is None:
-        return {
-            "status": "degraded",
-            "model_loaded": False,
-            "model_version": model_version,
+    """Health check endpoint with per-model status."""
+    # Ensure default model is loaded (may have failed at startup)
+    if cfg.serving.default_model_type not in _models:
+        _load_model_type(cfg.serving.default_model_type)
+
+    model_status = {}
+    for mt in cfg.mlflow.supported_model_types:
+        model_status[mt] = {
+            "loaded": mt in _models and _models[mt] is not None,
+            "version": _model_versions.get(mt),
         }
+
+    any_loaded = any(s["loaded"] for s in model_status.values())
     return {
-        "status": "ok",
-        "model_loaded": True,
-        "model_version": model_version,
+        "status": "ok" if any_loaded else "degraded",
+        "models": model_status,
     }
 
 
@@ -152,21 +169,24 @@ async def health():
 async def predict(request: PredictRequest):
     """Predict energy prices from feature vectors.
 
-    Accepts a JSON object with a 'features' key containing a list of
-    feature dictionaries. Returns a list of predictions.
-
-    Args:
-        request: A ``PredictRequest`` containing a list of feature dicts.
-
-    Returns:
-        A ``PredictResponse`` with a list of predicted prices.
+    Accepts an optional `model_type` field; when omitted, the configured
+    default model type is used.
     """
+    model_type = _resolve_model_type(request.model_type)
+
+    # Lazy-load if not already cached
+    if model_type not in _models:
+        _load_model_type(model_type)
+
+    model = _models.get(model_type)
     if model is None:
         raise HTTPException(
             status_code=503,
-            detail="Model not loaded. Ensure MLflow is running and a model "
-            "is registered.",
+            detail=f"Model {model_type} is not available.",
         )
+
+    model_version = _model_versions.get(model_type, "unknown")
+    feature_schema = _feature_schemas.get(model_type)
 
     try:
         expected_names = (
@@ -181,24 +201,15 @@ async def predict(request: PredictRequest):
     except PredictionInputError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    # TODO(Stage 5): at serving time, lag/rolling features AND the
-    # availability-lagged externals (load_mw_lag1h, {source}_mw_lag{L}h —
-    # see features.availability_lags) must be computed from the store of
-    # recent actuals (or supplied by the client) — the model must never
-    # receive lags computed from future data. The champion run's
-    # feature_schema.json artifact (logged by training/registry.py)
-    # declares which columns carry availability_lag_hours > 0 and must
-    # be sourced from recent actuals.
     # Convert to DataFrame
     df = pd.DataFrame(request.features)
     if canonical_names is not None:
         df = df.reindex(columns=canonical_names)
-    logger.debug("Received prediction request with %d row(s)", len(df))
+    logger.debug("Received prediction request with %d row(s) for model %s", len(df), model_type)
     predictions = model.predict(df)
 
-    return PredictResponse(predictions=predictions.tolist())
-
-
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=cfg.serving.port)
+    return PredictResponse(
+        predictions=predictions.tolist(),
+        model_type=model_type,
+        model_version=model_version,
+    )

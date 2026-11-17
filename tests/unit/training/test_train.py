@@ -1,4 +1,4 @@
-"""
+﻿"""
 Unit tests for the training package — model loading, feature loading, git hash,
 MLflow logging, baselines, params hash, feature importances.
 """
@@ -508,7 +508,7 @@ class TestLogToMlflow:
         mock_mlflow.MlflowClient.return_value = mock.MagicMock()
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config, registered_model_name="xgboost")
         mock_mlflow.set_tag.assert_any_call("params_hash", "abc123")
 
     @mock.patch("src.training.registry.log_model")
@@ -523,7 +523,7 @@ class TestLogToMlflow:
         mock_mlflow.MlflowClient.return_value = mock.MagicMock()
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config, registered_model_name="xgboost")
         mock_mlflow.log_artifact.assert_any_call(mock.ANY, artifact_path="config")
 
 
@@ -544,7 +544,7 @@ class TestLogToMlflowPromotion:
         )
 
         mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_called_once_with(
-            name=sample_config.mlflow.model_name,
+            name="xgboost",
             alias="champion",
             version="3",
         )
@@ -558,7 +558,7 @@ class TestLogToMlflowPromotion:
         mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
         mock_log_model.return_value = mock.MagicMock(registered_model_version="4")
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config, registered_model_name="xgboost")
 
         mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_not_called()
 
@@ -575,7 +575,7 @@ class TestLogToMlflowPromotion:
         mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
         mock_log_model.return_value = mock.MagicMock(registered_model_version="5")
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, cfg, promote_to_production=True)
+        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, cfg, registered_model_name="xgboost", promote_to_production=True)
 
         mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_not_called()
 
@@ -607,10 +607,10 @@ class TestLogToMlflowPromotion:
         mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
         mock_log_model.return_value = mock.MagicMock(registered_model_version="7")
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, cfg, promote_to_production=True)
+        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, cfg, registered_model_name="xgboost", promote_to_production=True)
 
         mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_called_once_with(
-            name=cfg.mlflow.model_name,
+            name="xgboost",
             alias="prod",
             version="7",
         )
@@ -629,6 +629,7 @@ class TestLogToMlflowPromotion:
                 mock.MagicMock(),
                 {"rmse": 1.0},
                 sample_config,
+                registered_model_name="xgboost",
                 promote_to_production=True,
             )
 
@@ -668,7 +669,7 @@ class TestLogToMlflowProvenance:
         manifest = tmp_path / "manifest.json"
         manifest.write_text(json.dumps({"sha256": self.FAKE_SHA, "row_count": 1}))
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config, registered_model_name="xgboost")
 
         mock_mlflow.log_artifact.assert_any_call(str(manifest), artifact_path="config")
 
@@ -682,7 +683,7 @@ class TestLogToMlflowProvenance:
         manifest = tmp_path / "manifest.json"
         manifest.write_text(json.dumps({"sha256": self.FAKE_SHA}))
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config, registered_model_name="xgboost")
 
         mock_mlflow.set_tag.assert_any_call("manifest_sha256", self.FAKE_SHA)
 
@@ -694,7 +695,7 @@ class TestLogToMlflowProvenance:
         """Negative: no manifest on disk -> no manifest_sha256 tag, run still logs."""
         self._wire_up(mock_mlflow, mock_log_model, sample_config, tmp_path)
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config, registered_model_name="xgboost")
 
         set_tag_names = [call[0][0] for call in mock_mlflow.set_tag.call_args_list]
         assert "manifest_sha256" not in set_tag_names
@@ -709,8 +710,16 @@ class TestLogToMlflowProvenance:
         (tmp_path / "manifest.json").write_text("{not valid json")
 
         with caplog.at_level("WARNING", logger="src.training.registry"):
-            log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+            log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config, registered_model_name="xgboost")
 
         set_tag_names = [call[0][0] for call in mock_mlflow.set_tag.call_args_list]
         assert "manifest_sha256" not in set_tag_names
         assert "Could not read" in caplog.text
+
+
+
+
+
+
+
+

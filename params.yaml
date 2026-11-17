@@ -121,18 +121,26 @@ evaluation:
   run_analysis_after_train: true    # WS4: train() runs the shared residual analysis
   naive_period: 168                 # WS7: seasonal-naive lag in native steps (for rmae/mase)
   dm_test: true                     # WS7: Diebold-Mariano significance vs the reference run
-  dm_reference_run_id: null         # WS7 D8: filled by step 5b per parent D14
+  dm_reference_run_id: "94768b372201470c87da74cfa853ae1e"   # WS7 D8: filled by step 5b per parent D14 (DM reference retrain)
 
 mlflow:
   tracking_uri: http://localhost:5000
   experiment_name: energy-forecast
-  model_name: energy-forecast-model   # registered model name in MLflow registry
-  promote_to_production: true   # primary model gets the champion alias; baselines never do
+  # Registered-model names are the short model-type keys directly (bare names
+  # are fine — this MLflow server is dedicated to this app). The whole app is
+  # about energy forecasts, so the `energy-forecast-` prefix adds no
+  # information. Adding a new model type = append one key here; no code changes.
+  supported_model_types:
+    - xgboost
+    - baseline_persistence
+    - baseline_seasonal_naive
   champion_alias: champion      # alias name for the deployable model
+  promote_to_production: true   # primary model gets the champion alias; baselines never do
   run_tags: {}                  # extra tags applied to every run (WS6). Convention keys: exp_id (matches the EXPERIMENTS.md heading), series. Reserved keys written by the pipeline are rejected at config load: stage, params_hash, git_commit, manifest_sha256, superset_path, superset_materialisation_hash.
 
 serving:
   port: 8000
+  default_model_type: xgboost   # model type eager-loaded at API startup; others load lazily on first request
   model_alias: champion         # alias of the model registry version to load
   validation:
     max_rows: 1000

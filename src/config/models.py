@@ -504,6 +504,7 @@ class ModelConfig(_Strict):
     """``model`` — model class (dotted import path) and hyperparameters."""
 
     type: str
+    model_type: str | None = None
     params: dict[str, Any] = {}
 
     @field_validator("type")
@@ -519,6 +520,18 @@ class ModelConfig(_Strict):
                 f"'xgboost.XGBRegressor', got {v!r}"
             )
         return v
+
+    @model_validator(mode="after")
+    def _model_type_default(self) -> "ModelConfig":
+        """Derive ``model_type`` from ``model.type`` when not given.
+
+        ``xgboost.XGBRegressor`` -> ``xgboost``; this short key doubles as
+        the MLflow registered-model name (bare names are fine on our
+        dedicated server).
+        """
+        if self.model_type is None:
+            object.__setattr__(self, "model_type", self.type.split(".")[0])
+        return self
 
 
 class EvaluationConfig(_Strict):
@@ -582,9 +595,9 @@ class MlflowConfig(_Strict):
 
     tracking_uri: str = "http://localhost:5000"
     experiment_name: str = "energy-forecast"
-    model_name: str = "energy-forecast-model"
-    promote_to_production: bool = True
+    supported_model_types: list[str] = ["xgboost"]
     champion_alias: str = "champion"
+    promote_to_production: bool = True
     run_tags: dict[str, str] = {}
 
     @field_validator("run_tags")
@@ -638,6 +651,7 @@ class ServingConfig(_Strict):
     """``serving`` — HTTP API settings and request-validation policy."""
 
     port: PositiveInt = 8000
+    default_model_type: str = "xgboost"
     model_alias: str = "champion"
     validation: ServingValidationConfig = ServingValidationConfig()
 

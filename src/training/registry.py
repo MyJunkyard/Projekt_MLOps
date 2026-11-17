@@ -1,4 +1,4 @@
-"""
+﻿"""
 training/registry.py — MLflow logging, registration, and promotion (WS4 D4-h).
 
 Moved verbatim from ``train.py`` (Workstream 0 module restructure): the
@@ -107,6 +107,7 @@ def log_to_mlflow(
     model,
     metrics: dict[str, float],
     cfg: PipelineConfig,
+    registered_model_name: str,
     feature_names: list[str] | None = None,
     run_name: str | None = None,
     promote_to_production: bool = False,
@@ -151,6 +152,9 @@ def log_to_mlflow(
         model: A fitted scikit-learn-compatible model.
         metrics: Dict of metric name to value.
         cfg: The validated ``PipelineConfig``.
+        registered_model_name: MLflow registered-model name (bare model-type
+            key, e.g. `xgboost` or `baseline_persistence`). This is the
+            name under which the model is registered and promoted.
         feature_names: List of feature column names (for feature importances).
         feature_schema: The RESOLVED SUBSET ``FeatureSchema`` actually trained
             on. Logged as ``config/features_schema.json`` so serving and
@@ -174,7 +178,6 @@ def log_to_mlflow(
     mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
     mlflow.set_experiment(cfg.mlflow.experiment_name)
 
-    model_name = cfg.mlflow.model_name
 
     with mlflow.start_run(run_name=run_name) as run:
         run_id = run.info.run_id
@@ -397,7 +400,7 @@ def log_to_mlflow(
         model_info = log_model(
             sk_model=model,
             name="model",
-            registered_model_name=model_name,
+            registered_model_name=registered_model_name,
             serialization_format="cloudpickle",
         )
 
@@ -410,7 +413,7 @@ def log_to_mlflow(
             client = mlflow.MlflowClient()
             alias = cfg.mlflow.champion_alias
             client.set_registered_model_alias(
-                name=model_name,
+                name=registered_model_name,
                 alias=alias,
                 version=str(model_info.registered_model_version),
             )
@@ -436,9 +439,24 @@ def log_to_mlflow(
         # never authorable in config; Stage-2/3 runs keep their own value.
         mlflow.set_tag("git_commit", get_git_commit_hash())
         mlflow.set_tag("stage", STAGE)
+        # These describe the run itself, never its relation to history, so
+        # their meaning does not change when the champion alias moves.
+        mlflow.set_tag("model_type", cfg.model.model_type)
+        mlflow.set_tag("is_baseline", "true" if is_baseline else "false")
+        # Objective / eval_metric when present in model.params (XGBoost etc.)
+        obj = cfg.model.params.get("objective")
+        if obj is not None:
+            mlflow.set_tag("objective", str(obj))
+        em = cfg.model.params.get("eval_metric")
+        if em is not None:
+            mlflow.set_tag("eval_metric", str(em))
+        # Mark the version that just received the champion alias.
+        if promote and model_info.registered_model_version:
+            mlflow.set_tag("promoted", "true")
 
         logger.debug("MLflow tracking URI: %s", cfg.mlflow.tracking_uri)
         logger.debug("MLflow experiment: %s", cfg.mlflow.experiment_name)
         logger.info("MLflow run ID: %s", run_id)
 
     return run_id
+

@@ -1,4 +1,4 @@
-"""
+﻿"""
 training/main.py — Training orchestration.
 
 Orchestrates: load features → fit XGBoost + baselines → evaluate on
@@ -166,6 +166,7 @@ def main():
         model,
         metrics,
         cfg,
+        registered_model_name=cfg.model.model_type,
         feature_names=feature_names,
         feature_schema=subset_schema,
         run_name="xgboost-v1",
@@ -216,6 +217,7 @@ def main():
         persistence_model,
         persistence_metrics,
         cfg,
+        registered_model_name="baseline_persistence",
         run_name="baseline-persistence",
         row_counts=row_counts,
         is_baseline=True,
@@ -238,6 +240,7 @@ def main():
         seasonal_model,
         seasonal_metrics,
         cfg,
+        registered_model_name="baseline_seasonal_naive",
         run_name="baseline-seasonal-naive",
         row_counts=row_counts,
         is_baseline=True,
@@ -257,3 +260,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+
+

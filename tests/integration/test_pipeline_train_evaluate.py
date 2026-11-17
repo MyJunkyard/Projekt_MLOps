@@ -1,4 +1,4 @@
-"""
+﻿"""
 Integration tests — feature superset → train → evaluate flow.
 
 Exercises the interaction between the training and evaluation packages
@@ -255,6 +255,7 @@ class TestOnlyPrimaryModelPromoted:
         alias_calls = client.set_registered_model_alias.call_args_list
         assert len(alias_calls) == 1
         call = alias_calls[0]
-        assert call.kwargs["name"] == sample_config_stage2.mlflow.model_name
+        assert call.kwargs["name"] == "xgboost"
         assert call.kwargs["alias"] == "champion"
         assert call.kwargs["version"] == "1"
+
