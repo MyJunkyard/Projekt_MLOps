@@ -65,6 +65,7 @@ from src.config.models import (
     DataConfig,
     FeaturesConfig,
     PipelineConfig,
+    TemporalConfig,
 )
 from src.features.calendar import (
     _get_holiday_dates,
@@ -74,6 +75,7 @@ from src.features.calendar import (
 from src.features.derivatives import add_derivative_features
 from src.features.lags import add_lag_features, add_rolling_features
 from src.features.naming import make_availability_lag_name
+from src.features.resample import resample_frame
 from src.ingestion.weather import load_weather_cache, merge_weather
 
 # Stable module name (not `__name__` — under `python -m` it becomes
@@ -372,23 +374,72 @@ def _base_specs(df: pd.DataFrame, target_col: str) -> dict[str, ColumnSpec]:
     return declared
 
 
+def _run_resample(
+    df: pd.DataFrame,
+    features: FeaturesConfig,
+    temporal: TemporalConfig,
+    target_col: str,
+    declared: dict[str, ColumnSpec],
+) -> pd.DataFrame:
+    """Resampling block (WS1, step 0) — resample to ``temporal.resolution``.
+
+    Hourly is the identity; daily/weekly aggregate numeric columns by mean
+    and ``is_imputed`` by an any-hour rule. The resampled frame is declared
+    so the schema/drift guard covers resampled columns.
+    """
+    df = _apply_step(
+        df,
+        f"resampling to {temporal.resolution}",
+        lambda d: resample_frame(
+            d, temporal.resolution, target_col, date_col="timestamp"
+        ),
+    )
+    _declare_new_columns(
+        df, declared, "resample", "resampled feature column"
+    )
+    return df
+
+
 # ---------------------------------------------------------------------------
 # Block runners (one per feature group, in build_features run order)
 # ---------------------------------------------------------------------------
 
 
 def _run_calendar(
-    df: pd.DataFrame, declared: dict[str, ColumnSpec]
+    df: pd.DataFrame,
+    declared: dict[str, ColumnSpec],
+    temporal: TemporalConfig | None = None,
 ) -> pd.DataFrame:
-    """Calendar + holiday-proximity block (group ``calendar``)."""
+    """Calendar + holiday-proximity block (group ``calendar``).
+
+    When ``temporal`` is set and resolution is not ``hourly``, the ``hour``
+    feature (and any hour-only feature) is skipped — it is meaningless at
+    daily/weekly resolution.
+    """
     # Build the holiday calendar once for the data's year range (padded
     # by one year on each side) and share it across all holiday features
     holidays = _get_holiday_dates(df)
-    df = _apply_step(
-        df,
-        "calendar features",
-        lambda d: add_calendar_features(d, holidays),
-    )
+
+    if temporal is not None and temporal.resolution != "hourly":
+        # Wrap to skip hour at non-hourly resolutions.
+        def calendar_without_hour(
+            d: pd.DataFrame, holidays: pd.DatetimeIndex
+        ) -> pd.DataFrame:
+            d = add_calendar_features(d, holidays)
+            d = d.drop(columns=["hour"], errors="ignore")
+            return d
+
+        df = _apply_step(
+            df,
+            "calendar features",
+            lambda d: calendar_without_hour(d, holidays),
+        )
+    else:
+        df = _apply_step(
+            df,
+            "calendar features",
+            lambda d: add_calendar_features(d, holidays),
+        )
     _declare_new_columns(df, declared, "calendar", "calendar/holiday feature")
     df = _apply_step(
         df,
@@ -453,8 +504,14 @@ def _run_weather(
     features: FeaturesConfig,
     weather: dict[str, pd.DataFrame],
     declared: dict[str, ColumnSpec],
+    temporal: TemporalConfig | None = None,
 ) -> pd.DataFrame:
-    """Weather-merge block (WS3, group ``weather``), one step per location."""
+    """Weather-merge block (WS3, group ``weather``), one step per location.
+
+    When ``temporal`` is set and resolution is not ``hourly``, each
+    per-location weather frame is resampled to the target resolution before
+    merge (decision D2) — weather is never merged at hourly then downsampled.
+    """
     for location in features.weather.locations:
         if location not in weather:
             raise ValueError(
@@ -463,6 +520,13 @@ def _run_weather(
                 "cache load in features.main()."
             )
         location_frame = weather[location]
+        if temporal is not None and temporal.resolution != "hourly":
+            location_frame = resample_frame(
+                location_frame,
+                temporal.resolution,
+                target_col="temperature",  # weather frames use their own vars
+                date_col="timestamp",
+            )
         df = _apply_step(
             df,
             f"weather features for {location}",
@@ -567,6 +631,7 @@ def build_features(
     df: pd.DataFrame,
     features: FeaturesConfig,
     target_col: str,
+    temporal: TemporalConfig | None = None,
     weather: dict[str, pd.DataFrame] | None = None,
     drop_na: bool = True,
 ) -> tuple[pd.DataFrame, FeatureSchema]:
@@ -579,11 +644,12 @@ def build_features(
     Run order (load-bearing for the no-leakage guarantee — kept visible,
     no registry):
 
-    1. calendar/holiday features
-    2. **availability alignment** (WS4): raw externals → ``{col}_lag{L}h``
-    3. weather merge (WS3)
-    4. target lag + rolling features
-    5. derivative features
+    1. **resampling** (step 0, WS1): resample to ``temporal.resolution``
+    2. calendar/holiday features (with resolution guard)
+    3. **availability alignment** (WS4): raw externals → ``{col}_lag{L}h``
+    4. weather merge (WS3 — fed resampled per-location frames)
+    5. target lag + rolling features
+    6. derivative features
 
     Lag/rolling/availability features are computed here on the **full
     frame before splitting** — see ``features.lags`` and
@@ -605,6 +671,10 @@ def build_features(
         features: ``FeaturesConfig`` with the per-group toggles/settings.
         target_col: Name of the target column to derive lags, rolling
             statistics, and derivatives from.
+        temporal: Optional ``TemporalConfig`` (resolution/horizon/strategy).
+            When supplied, resampling is applied as step 0 and calendar
+            features honour the resolution guard. Defaults to hourly
+            behaviour when ``None`` (backward compatible).
         weather: Optional per-location weather frames (``timestamp`` +
             float variable columns), keyed by location name. Required
             when ``features.weather.enabled`` is true; the caller loads
@@ -630,8 +700,13 @@ def build_features(
     df = df.sort_values("timestamp").reset_index(drop=True)
     declared = _base_specs(df, target_col)
 
+    # Step 0: resampling (WS1) — before calendar so downstream blocks see
+    # the target-resolution frame. Hourly is the identity.
+    if temporal is not None and temporal.resolution != "hourly":
+        df = _run_resample(df, features, temporal, target_col, declared)
+
     if features.calendar.enabled:
-        df = _run_calendar(df, declared)
+        df = _run_calendar(df, declared, temporal)
 
     if features.availability_lags:
         df = _run_availability(df, features, declared)
@@ -643,7 +718,7 @@ def build_features(
                 "supplied — load the weather cache in features.main() and "
                 "pass it as `weather`."
             )
-        df = _run_weather(df, features, weather, declared)
+        df = _run_weather(df, features, weather, declared, temporal)
 
     if features.lags.enabled:
         df = _run_lags(df, features, target_col, declared)
@@ -716,7 +791,12 @@ def main() -> None:
 
     logger.info("Engineering features (superset: all enabled blocks, NaNs kept)")
     df, schema = build_features(
-        df, cfg.features, cfg.data.target_col, weather=weather, drop_na=False
+        df,
+        cfg.features,
+        cfg.data.target_col,
+        temporal=cfg.temporal,
+        weather=weather,
+        drop_na=False,
     )
 
     logger.debug("Superset columns after engineering: %s", list(df.columns))

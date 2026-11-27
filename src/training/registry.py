@@ -120,6 +120,8 @@ def log_to_mlflow(
     predictions: pd.DataFrame | None = None,
     learning_curve: dict | None = None,
     is_baseline: bool = False,
+    model_artifact_blob: bytes | None = None,
+    model_artifact_name: str | None = None,
 ) -> str:
     """Log model, params, and metrics to MLflow.
 
@@ -394,22 +396,47 @@ def log_to_mlflow(
                 Path(temp_path).unlink(missing_ok=True)
             logger.info("Logged learning curve as learning_curve.json")
 
-        # Log model artifact. Use cloudpickle serialization: MLflow 3.x
-        # defaults to skops, which refuses to serialize XGBoost models and
-        # the custom baseline classes unless they are explicitly whitelisted.
-        model_info = log_model(
-            sk_model=model,
-            name="model",
-            registered_model_name=registered_model_name,
-            serialization_format="cloudpickle",
-        )
+        # Log model artifact: either via MLflow log_model (sklearn-compatible
+        # models) or as a cloudpickle blob (e.g. direct horizon ensemble dict).
+        if model_artifact_blob is not None:
+            import os
+            import tempfile
+
+            fd, temp_path = tempfile.mkstemp(
+                suffix=".pkl", prefix=model_artifact_name or "model_"
+            )
+            os.write(fd, model_artifact_blob)
+            os.close(fd)
+            try:
+                mlflow.log_artifact(
+                    temp_path,
+                    artifact_path=model_artifact_name or "direct_ensemble.pkl",
+                )
+            finally:
+                Path(temp_path).unlink(missing_ok=True)
+            model_info = None
+            logger.info(
+                "Logged model artifact as %s",
+                model_artifact_name or "direct_ensemble.pkl",
+            )
+        else:
+            # Use cloudpickle serialization: MLflow 3.x defaults to skops,
+            # which refuses to serialize XGBoost models and the custom
+            # baseline classes unless they are explicitly whitelisted.
+            model_info = log_model(
+                sk_model=model,
+                name="model",
+                registered_model_name=registered_model_name,
+                serialization_format="cloudpickle",
+            )
 
         # Promote to champion alias (only the primary model; baselines are
         # registered but never promoted). An alias points to exactly one
         # version, so multiple promotions cannot accumulate the way registry
-        # stages did.
+        # stages did. Skipped when a raw artifact blob was logged instead of
+        # a registered model (e.g. direct horizon ensemble).
         promote = promote_to_production and cfg.mlflow.promote_to_production
-        if promote and model_info.registered_model_version:
+        if promote and model_info is not None and model_info.registered_model_version:
             client = mlflow.MlflowClient()
             alias = cfg.mlflow.champion_alias
             client.set_registered_model_alias(
@@ -423,13 +450,21 @@ def log_to_mlflow(
                 alias,
             )
         else:
-            logger.debug(
-                "Model version %s registered without promotion "
-                "(promote_to_production=%s, config=%s)",
-                model_info.registered_model_version,
-                promote_to_production,
-                cfg.mlflow.promote_to_production,
-            )
+            if model_info is not None:
+                logger.debug(
+                    "Model version %s registered without promotion "
+                    "(promote_to_production=%s, config=%s)",
+                    model_info.registered_model_version,
+                    promote_to_production,
+                    cfg.mlflow.promote_to_production,
+                )
+            else:
+                logger.debug(
+                    "Model artifact blob logged without promotion "
+                    "(promote_to_production=%s, config=%s)",
+                    promote_to_production,
+                    cfg.mlflow.promote_to_production,
+                )
 
         # Log feature importances if available
         if feature_names is not None:
@@ -451,7 +486,7 @@ def log_to_mlflow(
         if em is not None:
             mlflow.set_tag("eval_metric", str(em))
         # Mark the version that just received the champion alias.
-        if promote and model_info.registered_model_version:
+        if promote and model_info is not None and model_info.registered_model_version:
             mlflow.set_tag("promoted", "true")
 
         logger.debug("MLflow tracking URI: %s", cfg.mlflow.tracking_uri)

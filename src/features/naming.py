@@ -29,44 +29,78 @@ import re
 # Target lag / rolling names (existing WS2 convention, now centralized)
 # ---------------------------------------------------------------------------
 
-_LAG_RE = re.compile(r"^lag_(\d+)h$")
-_ROLLING_RE = re.compile(r"^rolling_(mean|std)_(\d+)h$")
+_RESOLUTION_SUFFIX: dict[str, str] = {"hourly": "h", "daily": "d", "weekly": "w"}
+
+_LAG_RE = re.compile(r"^lag_(\d+)([hdw])$")
+_ROLLING_RE = re.compile(r"^rolling_(mean|std)_(\d+)([hdw])$")
 
 
-def make_lag_name(period: int) -> str:
-    """``lag_{p}h`` — target lag name."""
-    return f"lag_{period}h"
+def make_lag_name(period: int, resolution: str = "hourly") -> str:
+    """``lag_{p}{suffix}`` — target lag name with resolution suffix.
+
+    Default ``resolution="hourly"`` keeps the existing ``lag_{p}h``
+    convention and every existing column name/test unchanged.
+    """
+    if resolution not in _RESOLUTION_SUFFIX:
+        raise ValueError(
+            f"resolution must be one of {sorted(_RESOLUTION_SUFFIX)}, "
+            f"got {resolution!r}"
+        )
+    suffix = _RESOLUTION_SUFFIX[resolution]
+    return f"lag_{period}{suffix}"
 
 
-def parse_lag_name(name: str) -> int:
-    """Parse ``lag_{p}h`` back to ``p``.
+#: Suffix → resolution name mapping (reverse of _RESOLUTION_SUFFIX).
+_SUFFIX_TO_RESOLUTION: dict[str, str] = {
+    v: k for k, v in _RESOLUTION_SUFFIX.items()
+}
+
+
+def parse_lag_name(name: str) -> tuple[int, str]:
+    """Parse ``lag_{p}{suffix}`` back to ``(period, resolution)``.
 
     Raises:
         ValueError: If the name does not match the pattern.
     """
     match = _LAG_RE.match(name)
     if not match:
-        raise ValueError(f"{name!r} is not a 'lag_<p>h'-style name")
-    return int(match.group(1))
+        raise ValueError(
+            f"{name!r} is not a 'lag_<p><suffix>'-style name"
+        )
+    return int(match.group(1)), _SUFFIX_TO_RESOLUTION[match.group(2)]
 
 
-def make_rolling_name(stat: str, window: int) -> str:
-    """``rolling_{stat}_{w}h`` — rolling statistic name (stat ∈ {mean, std})."""
+def make_rolling_name(
+    stat: str, window: int, resolution: str = "hourly"
+) -> str:
+    """``rolling_{stat}_{w}{suffix}`` — rolling statistic name.
+
+    Default ``resolution="hourly"`` keeps the existing
+    ``rolling_{stat}_{w}h`` convention.
+    """
     if stat not in ("mean", "std"):
         raise ValueError(f"stat must be 'mean' or 'std', got {stat!r}")
-    return f"rolling_{stat}_{window}h"
+    if resolution not in _RESOLUTION_SUFFIX:
+        raise ValueError(
+            f"resolution must be one of {sorted(_RESOLUTION_SUFFIX)}, "
+            f"got {resolution!r}"
+        )
+    suffix = _RESOLUTION_SUFFIX[resolution]
+    return f"rolling_{stat}_{window}{suffix}"
 
 
-def parse_rolling_name(name: str) -> tuple[str, int]:
-    """Parse ``rolling_{stat}_{w}h`` back to ``(stat, w)``.
+def parse_rolling_name(name: str) -> tuple[str, int, str]:
+    """Parse ``rolling_{stat}_{w}{suffix}`` back to ``(stat, window, resolution)``.
 
     Raises:
         ValueError: If the name does not match the pattern.
     """
     match = _ROLLING_RE.match(name)
     if not match:
-        raise ValueError(f"{name!r} is not a 'rolling_<stat>_<w>h'-style name")
-    return match.group(1), int(match.group(2))
+        raise ValueError(
+            f"{name!r} is not a 'rolling_<stat>_<w><suffix>'-style name"
+        )
+    return match.group(1), int(match.group(2)), _SUFFIX_TO_RESOLUTION[match.group(3)]
 
 
 # ---------------------------------------------------------------------------

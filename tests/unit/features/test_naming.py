@@ -20,9 +20,23 @@ from src.features.naming import (
 
 class TestLagNames:
     @pytest.mark.parametrize("period", [1, 2, 3, 24, 48, 168])
-    def test_round_trip(self, period):
+    def test_round_trip_hourly(self, period):
         name = make_lag_name(period)
-        assert parse_lag_name(name) == period
+        assert parse_lag_name(name) == (period, "hourly")
+
+    @pytest.mark.parametrize("period,resolution", [(24, "daily"), (168, "weekly")])
+    def test_round_trip_non_hourly(self, period, resolution):
+        name = make_lag_name(period, resolution=resolution)
+        assert parse_lag_name(name) == (period, resolution)
+
+    def test_hourly_default_unchanged(self):
+        assert make_lag_name(24) == "lag_24h"
+
+    def test_daily_suffix(self):
+        assert make_lag_name(24, resolution="daily") == "lag_24d"
+
+    def test_weekly_suffix(self):
+        assert make_lag_name(24, resolution="weekly") == "lag_24w"
 
     def test_parse_rejects_non_lag(self):
         with pytest.raises(ValueError, match="lag"):
@@ -33,13 +47,31 @@ class TestLagNames:
         with pytest.raises(ValueError):
             parse_lag_name("load_mw_lag1h")
 
+    def test_invalid_resolution_raised(self):
+        with pytest.raises(ValueError):
+            make_lag_name(24, resolution="quarterly")
+
 
 class TestRollingNames:
     @pytest.mark.parametrize("stat", ["mean", "std"])
     @pytest.mark.parametrize("window", [24, 168])
-    def test_round_trip(self, stat, window):
+    def test_round_trip_hourly(self, stat, window):
         name = make_rolling_name(stat, window)
-        assert parse_rolling_name(name) == (stat, window)
+        assert parse_rolling_name(name) == (stat, window, "hourly")
+
+    @pytest.mark.parametrize("resolution", ["daily", "weekly"])
+    def test_round_trip_non_hourly(self, resolution):
+        name = make_rolling_name("mean", 24, resolution=resolution)
+        assert parse_rolling_name(name) == ("mean", 24, resolution)
+
+    def test_hourly_default_unchanged(self):
+        assert make_rolling_name("mean", 24) == "rolling_mean_24h"
+
+    def test_daily_suffix(self):
+        assert make_rolling_name("mean", 24, resolution="daily") == "rolling_mean_24d"
+
+    def test_weekly_suffix(self):
+        assert make_rolling_name("std", 168, resolution="weekly") == "rolling_std_168w"
 
     def test_invalid_stat_rejected_at_construction(self):
         with pytest.raises(ValueError, match="mean.*std"):
@@ -48,6 +80,10 @@ class TestRollingNames:
     def test_parse_rejects_non_rolling(self):
         with pytest.raises(ValueError):
             parse_rolling_name("lag_24h")
+
+    def test_invalid_resolution_raised(self):
+        with pytest.raises(ValueError):
+            make_rolling_name("mean", 24, resolution="quarterly")
 
 
 class TestAvailabilityLagNames:
