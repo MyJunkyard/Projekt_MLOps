@@ -423,7 +423,10 @@ def main():
 
     # Learning curve from evals_result_ when early stopping was active.
     learning_curve = None
-    if fit_options.early_stopping_rounds is not None and hasattr(model, "evals_result_"):
+    if (
+        fit_options.early_stopping_rounds is not None
+        and hasattr(model, "evals_result_")
+    ):
         es_result = model.evals_result_
         if isinstance(es_result, dict):
             val_metrics = es_result.get("val", {})
@@ -475,7 +478,9 @@ def main():
     if cfg.evaluation.run_analysis_after_train:
         _, val_mask, _ = get_split_masks(clean_frame, cfg.data)
         df_val = clean_frame[val_mask].reset_index(drop=True)
-        result = run_analysis(cfg, model, df_val, "val", feature_names, naive_period=naive_period)
+        result = run_analysis(
+            cfg, model, df_val, "val", feature_names, naive_period=naive_period
+        )
         try:
             log_evaluation_results(
                 cfg, {}, list(result.artifact_paths), run_id=primary_run_id

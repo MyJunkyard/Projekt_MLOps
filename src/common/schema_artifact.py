@@ -13,12 +13,10 @@ forms. ``registry`` imports the constant back from here (its write path).
 """
 
 import logging
-import json
 import time
 from pathlib import Path
 
 import mlflow
-
 from mlflow.exceptions import MlflowException
 
 from src.common.schema import FeatureSchema
@@ -68,6 +66,10 @@ def _download_with_retry(run_id: str, artifact_path: str) -> str:
                 attempt + 1, max_retries, (attempt + 1),
             )
             time.sleep(1 * (attempt + 1))
+
+    raise SchemaConnectionError(
+        f"MLflow unreachable after {max_retries} attempts for run {run_id}"
+    )
 
 
 def read_feature_schema(

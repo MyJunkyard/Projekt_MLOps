@@ -59,7 +59,12 @@ class TestExperimentParams:
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         params = _logged_params(mock_mlflow)
         assert params["temporal_strategy"] == sample_config.temporal.strategy
@@ -79,7 +84,12 @@ class TestExperimentParams:
         _run_ctx(mock_mlflow)
         assert sample_config.features.weather.derivatives.enabled is False
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         params = _logged_params(mock_mlflow)
         assert params["weather_derivative_order"] == "1"
@@ -93,7 +103,12 @@ class TestExperimentParams:
         _run_ctx(mock_mlflow)
         assert sample_config.features.select is None
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         params = _logged_params(mock_mlflow)
         assert params["select_groups"] == "all"
@@ -109,7 +124,12 @@ class TestExperimentParams:
         _run_ctx(mock_mlflow)
         sample_config.features.select = FeatureSelection(groups=["calendar", "lags"])
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         params = _logged_params(mock_mlflow)
         assert params["select_groups"] == "calendar,lags"
@@ -125,7 +145,12 @@ class TestExperimentParams:
         _run_ctx(mock_mlflow)
         sample_config.features.select = FeatureSelection(columns=["hour", "lag_1h"])
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         params = _logged_params(mock_mlflow)
         assert params["select_groups"] == "-"
@@ -156,7 +181,12 @@ class TestRunTags:
         _run_ctx(mock_mlflow)
         sample_config.mlflow.run_tags = {"exp_id": "EXP-010", "series": "B"}
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         mock_mlflow.set_tag.assert_any_call("exp_id", "EXP-010")
         mock_mlflow.set_tag.assert_any_call("series", "B")
@@ -171,7 +201,12 @@ class TestRunTags:
         _run_ctx(mock_mlflow)
         assert sample_config.mlflow.run_tags == {}
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         tagged = {c.args[0] for c in mock_mlflow.set_tag.call_args_list}
         assert "exp_id" not in tagged and "series" not in tagged
@@ -187,7 +222,12 @@ class TestStageTag:
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         mock_mlflow.set_tag.assert_any_call("stage", "4")
 
@@ -208,7 +248,12 @@ class TestSupersetManifest:
             materialisation_hash="deadbeefcafe"
         )
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         # Artifact nested so it cannot overwrite the raw config/manifest.json.
         superset_calls = [
@@ -235,7 +280,12 @@ class TestSupersetManifest:
         _run_ctx(mock_mlflow)
 
         # Must not raise even though provenance is absent.
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         # No superset provenance tags written.
         tagged = {c.args[0] for c in mock_mlflow.set_tag.call_args_list}
@@ -263,6 +313,7 @@ class TestRowCounts:
             {"rmse": 1.0},
             sample_config,
             row_counts={"train": 100, "val": 20, "test": 30},
+        registered_model_name="xgboost",
         )
 
         params = _logged_params(mock_mlflow)
@@ -279,7 +330,12 @@ class TestRowCounts:
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         params = _logged_params(mock_mlflow)
         assert "n_rows_train" not in params
@@ -304,7 +360,12 @@ class TestParamGuard:
         sample_config.model.params = {"temporal_strategy": "forged"}
 
         with pytest.raises(ValueError, match="temporal_strategy"):
-            log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+            log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
 
 class TestGroupParams:
@@ -323,7 +384,12 @@ class TestGroupParams:
         assert sample_config.features.lags.enabled is True
         assert sample_config.features.weather.enabled is False
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         params = _logged_params(mock_mlflow)
         assert params["superset_groups"] == "calendar,lags"
@@ -342,6 +408,7 @@ class TestGroupParams:
             {"rmse": 1.0},
             sample_config,
             feature_schema=_subset_schema(),
+        registered_model_name="xgboost",
         )
 
         params = _logged_params(mock_mlflow)
@@ -357,7 +424,12 @@ class TestGroupParams:
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         params = _logged_params(mock_mlflow)
         assert "n_features" not in params
@@ -402,6 +474,7 @@ class TestTrainingHalfLogging:
             naive_period_resolved=168,
             predictions=preds,
             learning_curve={"val_0": [{"iteration": 1, "mae": 0.5}]},
+        registered_model_name="xgboost",
         )
 
         params = _logged_params(mock_mlflow)
@@ -428,7 +501,12 @@ class TestTrainingHalfLogging:
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
 
-        log_to_mlflow(mock.MagicMock(), {"rmse": 1.0}, sample_config)
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
 
         params = _logged_params(mock_mlflow)
         assert "best_iteration" not in params
@@ -468,6 +546,7 @@ class TestTrainingHalfLogging:
             {"rmse": 1.0},
             sample_config,
             predictions=preds,
+        registered_model_name="xgboost",
         )
 
         paths = [str(call.args[0]) for call in mock_mlflow.log_artifact.call_args_list]
@@ -487,6 +566,7 @@ class TestTrainingHalfLogging:
             {"rmse": 1.0},
             sample_config,
             learning_curve={"val_0": [{"iteration": 1, "mae": 0.5}]},
+        registered_model_name="xgboost",
         )
 
         paths = [str(call.args[0]) for call in mock_mlflow.log_artifact.call_args_list]
@@ -510,6 +590,7 @@ class TestFeatureSchemaArtifact:
             {"rmse": 1.0},
             sample_config,
             feature_schema=_subset_schema(),
+        registered_model_name="xgboost",
         )
 
         assert any(

@@ -378,7 +378,9 @@ def log_to_mlflow(
             )
             os.close(fd)
             try:
-                mlflow.log_artifact(temp_path, artifact_path=os.path.basename(temp_path))
+                mlflow.log_artifact(
+                    temp_path, artifact_path=os.path.basename(temp_path)
+                )
             finally:
                 Path(temp_path).unlink(missing_ok=True)
             logger.info("Logged val-split predictions as predictions_val.parquet")
@@ -391,7 +393,9 @@ def log_to_mlflow(
             fd, temp_path = tempfile.mkstemp(suffix=".json", prefix="learning_curve_")
             os.close(fd)
             try:
-                mlflow.log_artifact(temp_path, artifact_path=os.path.basename(temp_path))
+                mlflow.log_artifact(
+                    temp_path, artifact_path=os.path.basename(temp_path)
+                )
             finally:
                 Path(temp_path).unlink(missing_ok=True)
             logger.info("Logged learning curve as learning_curve.json")

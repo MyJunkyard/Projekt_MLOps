@@ -27,7 +27,9 @@ MODULE_LOGGER_NAME = "src.evaluation.reporting"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 
-def load_model_from_registry(cfg: PipelineConfig, run_id: str | None = None, model_type: str | None = None):
+def load_model_from_registry(
+    cfg: PipelineConfig, run_id: str | None = None, model_type: str | None = None
+):
     """Load a model from MLflow — the champion alias by default, or a given run.
 
     With no ``run_id`` (default) the champion alias from ``serving.model_alias``

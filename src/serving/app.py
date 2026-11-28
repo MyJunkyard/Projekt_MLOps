@@ -17,8 +17,10 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager
+from typing import Protocol
 
 import mlflow
+import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 
@@ -45,7 +47,15 @@ cfg = load_config()
 setup_logging(cfg.logging, logger_name="src.serving")
 
 # Per-model-type caches: model_type -> model / version / feature_schema
-_models: dict[str, object] = {}
+
+
+class _PyFuncModel(Protocol):
+    """Structural type for an MLflow-loaded model (exposes ``predict``)."""
+
+    def predict(self, data: object) -> np.ndarray: ...
+
+
+_models: dict[str, _PyFuncModel] = {}
 _model_versions: dict[str, str] = {}
 _feature_schemas: dict[str, FeatureSchema | None] = {}
 
@@ -60,7 +70,10 @@ def _resolve_model_type(requested: str | None) -> str:
     if model_type not in cfg.mlflow.supported_model_types:
         raise HTTPException(
             status_code=400,
-            detail=f"Unknown model type {model_type!r}. Supported: {cfg.mlflow.supported_model_types}",
+            detail=(
+                f"Unknown model type {model_type!r}. Supported: "
+                f"{cfg.mlflow.supported_model_types}"
+            ),
         )
     return model_type
 
@@ -122,7 +135,10 @@ async def lifespan(app: FastAPI):
 
     Other model types are lazy-loaded on first /predict request.
     """
-    logger.info("Loading default model type %s from MLflow registry", cfg.serving.default_model_type)
+    logger.info(
+        "Loading default model type %s from MLflow registry",
+        cfg.serving.default_model_type,
+    )
 
     tracking_uri = os.environ.get("MLFLOW_TRACKING_URI") or cfg.mlflow.tracking_uri
     mlflow.set_tracking_uri(tracking_uri)
@@ -205,7 +221,9 @@ async def predict(request: PredictRequest):
     df = pd.DataFrame(request.features)
     if canonical_names is not None:
         df = df.reindex(columns=canonical_names)
-    logger.debug("Received prediction request with %d row(s) for model %s", len(df), model_type)
+    logger.debug(
+        "Received prediction request with %d row(s) for model %s", len(df), model_type
+    )
     predictions = model.predict(df)
 
     return PredictResponse(
