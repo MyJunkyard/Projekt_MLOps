@@ -84,8 +84,9 @@ class TestEndToEndPipeline:
         reference.parent.mkdir(parents=True, exist_ok=True)
         save_reference_data(clean.iloc[train_mask].copy(), str(reference))
 
-        model = load_model(cfg.model)
-        model.fit(X_train, y_train)
+        model, fit_options = load_model(cfg.model)
+        fit_kwargs = {k: v for k, v in vars(fit_options).items() if v is not None}
+        model.fit(X_train, y_train, **fit_kwargs)
 
         # --- 4. Evaluate ---
         y_pred = model.predict(X_splits[2])
@@ -143,8 +144,9 @@ class TestEndToEndPipeline:
         save_reference_data(clean.iloc[train_mask].copy(), str(reference))
 
         # --- 3. Train XGBoost (reads the superset) ---
-        model = load_model(cfg.model)
-        model.fit(X_train, y_train)
+        model, fit_options = load_model(cfg.model)
+        fit_kwargs = {k: v for k, v in vars(fit_options).items() if v is not None}
+        model.fit(X_train, y_train, **fit_kwargs)
 
         # --- 4. Evaluate ---
         y_pred = model.predict(X_splits[2])

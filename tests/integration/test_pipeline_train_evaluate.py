@@ -131,7 +131,7 @@ class TestTrainEvaluateFlow:
         from src.common.metrics import compute_metrics
 
         metrics = compute_metrics(y_val, y_pred, sample_config.evaluation.metrics)
-        run_id = log_to_mlflow(model, metrics, sample_config)
+        run_id = log_to_mlflow(model, metrics, sample_config, registered_model_name="xgboost")
         assert run_id == "integration-run"
         mock_mlflow.log_metric.assert_any_call("rmse", metrics["rmse"])
 
@@ -213,7 +213,7 @@ class TestXGBoostVsBaselines:
         metrics = compute_metrics(
             y_val, y_pred, sample_config_stage2.evaluation.metrics
         )
-        log_to_mlflow(model, metrics, sample_config_stage2)
+        log_to_mlflow(model, metrics, sample_config_stage2, registered_model_name="xgboost")
 
         # Verify feature importances were logged
         assert mock_mlflow.log_artifact.called

@@ -118,6 +118,7 @@ def main():
     logger.debug("Model: %s", model)
 
     logger.info("Training XGBoost")
+    training_history = None
     if is_horizon and strategy == "direct":
         # Direct: train H models below (after "Training complete").
         pass
@@ -153,12 +154,15 @@ def main():
         model.evals_result_ = evals_result
     else:
         model.fit(X_train, y_train)
+    # WS5: capture wrapper training history for the loss-curve artifact.
+    training_history = getattr(model, "training_history_", None)
     logger.info("Training complete")
 
     # WS1 direct: train one model per horizon step.
     if is_horizon and strategy == "direct":
         models: dict[int, object] = {}
         horizon_metrics: dict[str, float] = {}
+        training_history = []
         for h in range(1, horizon + 1):
             m, fo = load_model(cfg.model)
             y_train_h = y_train[h - 1]
@@ -192,6 +196,9 @@ def main():
                 m.evals_result_ = evals_result
             else:
                 m.fit(X_train, y_train_h)
+            # WS5: capture wrapper training history from each horizon model.
+            if hasattr(m, "training_history_"):
+                training_history.extend(m.training_history_)
             y_pred_h = np.asarray(m.predict(X_val))
             metrics_h = compute_metrics(
                 y_val_h, y_pred_h, cfg.evaluation.metrics, naive_period=naive_period
@@ -249,6 +256,7 @@ def main():
             naive_period_resolved=naive_period,
             predictions=predictions_val,
             learning_curve=learning_curve,
+            training_history=training_history,
             model_artifact_blob=ensemble_blob,
             model_artifact_name="direct_ensemble",
         )
@@ -303,6 +311,8 @@ def main():
             model.evals_result_ = evals_result
         else:
             model.fit(X_train, y_train)
+        # WS5: capture wrapper training history.
+        training_history = getattr(model, "training_history_", None)
 
         y_val_steps: list[np.ndarray] = []
         y_pred_steps: list[np.ndarray] = []
@@ -378,6 +388,7 @@ def main():
             naive_period_resolved=naive_period,
             predictions=predictions_val,
             learning_curve=learning_curve,
+            training_history=training_history,
         )
 
         if cfg.evaluation.run_analysis_after_train:
@@ -467,6 +478,7 @@ def main():
         naive_period_resolved=naive_period,
         predictions=predictions_val,
         learning_curve=learning_curve,
+        training_history=training_history,
     )
 
     # WS4 (D4): val-split residual analysis, gated on the config flag. The
