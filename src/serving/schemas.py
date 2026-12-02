@@ -1,8 +1,4 @@
-"""
-serving/schemas.py — Request/response pydantic models for the HTTP API.
-
-Moved verbatim from ``serve.py`` (Workstream 0 module restructure).
-"""
+"""serving/schemas.py — Request/response pydantic models for the HTTP API."""
 
 from pydantic import BaseModel
 

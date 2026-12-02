@@ -17,10 +17,10 @@ from numbers import Real
 from pathlib import Path
 from typing import Any
 
-import mlflow
 import pandas as pd
 
 from src.common.schema import FeatureSchema
+from src.common.schema_artifact import read_feature_schema
 
 MODULE_LOGGER_NAME = "src.serving.validation"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -33,53 +33,40 @@ class PredictionInputError(ValueError):
 def load_feature_schema(
     run_id: str, artifact_root: str | Path | None = None
 ) -> FeatureSchema | None:
-    """Load the feature schema attached to a training run.
+    """Load the feature schema attached to a training run (non-fatal).
 
-    Reads the same ``config/features_schema.json`` artifact that
-    ``training/registry.py`` writes (WS0: the run's *resolved subset* schema —
-    the model's exact input contract, plan decision D-c). Kept independent of
-    the registry module so serving does not import the training package; the
-    artifact name is the contract, not the code path.
+    Delegates to :func:`src.common.schema_artifact.read_feature_schema` — the
+    single reader of ``config/features_schema.json`` (the run's resolved
+    subset schema) — and adds serving's policy on top:
+    metadata problems never prevent API startup, so every failure (absent,
+    corrupt, unreachable) degrades to ``None`` with a warning and name
+    validation is skipped.
 
     Args:
         run_id: MLflow run that produced the registered model version.
         artifact_root: Optional local directory containing
-            ``config/features_schema.json`` (primarily for tests and
-            offline deployments). When absent, MLflow artifact storage is
-            used.
+            ``config/features_schema.json`` (tests / offline deployments).
 
     Returns:
-        Parsed schema, or ``None`` after a warning when metadata is
-        missing or malformed. Metadata failure is intentionally non-fatal.
+        Parsed schema, or ``None`` after a warning.
     """
     try:
-        if artifact_root is not None:
-            candidates = (
-                Path(artifact_root) / "config" / "features_schema.json",
-                Path(artifact_root) / "features_schema.json",
-            )
-            local_path = next(
-                (candidate for candidate in candidates if candidate.exists()), None
-            )
-            if local_path is None:
-                logger.warning("Feature schema not found under %s", artifact_root)
-                return None
-            return FeatureSchema.from_file(local_path)
-
-        client = mlflow.MlflowClient()
-        remote_path = client.download_artifacts(
-            run_id,
-            "config/features_schema.json",
-        )
-        return FeatureSchema.from_file(remote_path)
-    except Exception as exc:  # metadata must never prevent API startup
+        schema = read_feature_schema(run_id, artifact_root=artifact_root)
+    except Exception as exc:  # noqa: BLE001 - metadata must never stop startup
         logger.warning(
-            "Could not load feature schema for run %s: %s; "
+            "could not load feature schema for run %s: %s; "
             "serving will skip feature-name validation",
             run_id,
             exc,
         )
         return None
+    if schema is None:
+        logger.warning(
+            "no feature schema for run %s; serving will skip feature-name "
+            "validation",
+            run_id,
+        )
+    return schema
 
 
 def _is_finite_number(value: Any) -> bool:

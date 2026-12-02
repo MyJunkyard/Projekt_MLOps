@@ -1,5 +1,4 @@
-﻿"""
-serving/app.py — Stage 1: FastAPI serving endpoint for energy price forecasting.
+"""serving/app.py — FastAPI serving endpoint for energy price forecasting.
 
 Loads champion models from MLflow registry at startup and exposes two endpoints:
 - GET /health: health check with per-model versions
@@ -9,8 +8,17 @@ Supports serving multiple model types from a single instance. The default model
 type (cfg.serving.default_model_type) is eager-loaded at startup; other model
 types are lazy-loaded on first request and cached.
 
-Moved verbatim from `serve.py` (Workstream 0 module restructure).
-Deep input validation is added in Stage 3 (WS6b).
+Models this endpoint cannot serve are refused with HTTP 400 and listed
+as ``unsupported`` in ``/health`` (never loaded, never retried):
+
+- sequence models (``config.models.SEQUENCE_MODEL_TYPES``; model-version tag
+  ``requires_context=true``) — they need a history window per request;
+- multi-output models (tag ``output_horizon`` > 1, e.g. the ``direct``
+  ensemble) — the response carries one value per row.
+
+TODO: Stage 5 - serve both kinds via history context, timestamps and an
+H-step response (docs/bugfix_tft_plan.md, "What TFT needs to work across the
+whole pipeline").
 """
 
 import logging
@@ -27,6 +35,7 @@ from fastapi import FastAPI, HTTPException
 from src.common.logsetup import setup_logging
 from src.common.schema import FeatureSchema
 from src.config import load_config
+from src.config.models import SEQUENCE_MODEL_TYPES
 from src.serving.schemas import PredictRequest, PredictResponse
 from src.serving.validation import (
     PredictionInputError,
@@ -58,6 +67,40 @@ class _PyFuncModel(Protocol):
 _models: dict[str, _PyFuncModel] = {}
 _model_versions: dict[str, str] = {}
 _feature_schemas: dict[str, FeatureSchema | None] = {}
+#: model_type -> reason it cannot be served (see module docstring).
+_unsupported: dict[str, str] = {}
+
+_STAGE5_NOTE = (
+    "serving support is planned for Stage 5 (history context, timestamps, "
+    "H-step responses); the model trains and evaluates normally"
+)
+
+
+def unsupported_reason(tags: dict[str, str]) -> str | None:
+    """Why a registered model version cannot be served, from its tags.
+
+    Args:
+        tags: Model-version tags written at training time
+            (``training.registry`` ``model_tags``).
+
+    Returns:
+        A human-readable reason, or ``None`` when the model is servable.
+    """
+    if str(tags.get("requires_context", "")).lower() == "true":
+        return (
+            "sequence model: needs a history window (past features and "
+            f"prices) per request — {_STAGE5_NOTE}"
+        )
+    try:
+        output_horizon = int(tags.get("output_horizon", 1))
+    except ValueError:
+        output_horizon = 1
+    if output_horizon > 1:
+        return (
+            f"multi-output model ({output_horizon} steps per row): /predict "
+            f"returns one value per row — {_STAGE5_NOTE}"
+        )
+    return None
 
 
 def _resolve_model_type(requested: str | None) -> str:
@@ -67,6 +110,12 @@ def _resolve_model_type(requested: str | None) -> str:
     Raises HTTPException(400) when the requested type is unknown.
     """
     model_type = requested or cfg.serving.default_model_type
+    if model_type in SEQUENCE_MODEL_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Model type {model_type!r} cannot be served: sequence "
+            f"models need a history window per request — {_STAGE5_NOTE}.",
+        )
     if model_type not in cfg.mlflow.supported_model_types:
         raise HTTPException(
             status_code=400,
@@ -81,10 +130,12 @@ def _resolve_model_type(requested: str | None) -> str:
 def _load_model_type(model_type: str) -> None:
     """Load the champion model for a given model type into the per-type cache.
 
-    Uses the same retry/backoff logic as the original single-model startup.
-    Safe to call multiple times — subsequent calls are no-ops once cached.
+    Retries with backoff (the registry may still be starting). The version's
+    tags are read first: an unservable model (see :func:`unsupported_reason`)
+    is recorded in ``_unsupported`` and never loaded. Safe to call multiple
+    times — a no-op once cached or marked unsupported.
     """
-    if model_type in _models:
+    if model_type in _models or model_type in _unsupported:
         return
 
     alias = cfg.serving.model_alias
@@ -94,11 +145,15 @@ def _load_model_type(model_type: str) -> None:
 
     for attempt in range(1, max_attempts + 1):
         try:
-            model_uri = f"models:/{model_type}@{alias}"
-            model = mlflow.pyfunc.load_model(model_uri)
-
             client = mlflow.MlflowClient()
             version_info = client.get_model_version_by_alias(model_type, alias)
+            reason = unsupported_reason(dict(version_info.tags or {}))
+            if reason is not None:
+                _unsupported[model_type] = reason
+                _model_versions[model_type] = version_info.version
+                logger.warning("Model %s is not servable: %s", model_type, reason)
+                return
+            model = mlflow.pyfunc.load_model(f"models:/{model_type}@{alias}")
             _models[model_type] = model
             _model_versions[model_type] = version_info.version
             _feature_schemas[model_type] = load_feature_schema(str(version_info.run_id))
@@ -173,6 +228,8 @@ async def health():
             "loaded": mt in _models and _models[mt] is not None,
             "version": _model_versions.get(mt),
         }
+        if mt in _unsupported:
+            model_status[mt]["unsupported"] = _unsupported[mt]
 
     any_loaded = any(s["loaded"] for s in model_status.values())
     return {
@@ -193,6 +250,11 @@ async def predict(request: PredictRequest):
     # Lazy-load if not already cached
     if model_type not in _models:
         _load_model_type(model_type)
+    if model_type in _unsupported:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Model {model_type} cannot be served: {_unsupported[model_type]}",
+        )
 
     model = _models.get(model_type)
     if model is None:

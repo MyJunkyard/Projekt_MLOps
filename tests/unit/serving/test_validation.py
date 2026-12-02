@@ -104,7 +104,7 @@ class TestLoadFeatureSchema:
     def test_missing_local_artifact_returns_none(self, tmp_path):
         assert load_feature_schema("run-1", tmp_path) is None
 
-    @mock.patch("src.serving.validation.mlflow.MlflowClient")
+    @mock.patch("src.common.schema_artifact.mlflow.MlflowClient")
     def test_uses_resolved_run_id(self, client, tmp_path, schema):
         artifact = tmp_path / "features_schema.json"
         schema.save(artifact)
@@ -113,3 +113,19 @@ class TestLoadFeatureSchema:
         client.return_value.download_artifacts.assert_called_once_with(
             "champion-run", "config/features_schema.json"
         )
+
+    @mock.patch("src.common.schema_artifact.mlflow.MlflowClient")
+    def test_unreachable_mlflow_degrades_to_none(self, client, monkeypatch):
+        """Negative: connection failure never crashes serving startup."""
+        import src.common.schema_artifact as schema_artifact
+
+        monkeypatch.setattr(schema_artifact, "_sleep", lambda _s: None)
+        client.return_value.download_artifacts.side_effect = ConnectionError("down")
+        assert load_feature_schema("champion-run") is None
+
+    def test_corrupt_local_artifact_degrades_to_none(self, tmp_path):
+        """Negative: a corrupt schema is logged and skipped, not raised."""
+        artifact = tmp_path / "config" / "features_schema.json"
+        artifact.parent.mkdir(parents=True)
+        artifact.write_text("{not json", encoding="utf-8")
+        assert load_feature_schema("run-1", tmp_path) is None

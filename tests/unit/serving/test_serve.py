@@ -1,5 +1,8 @@
-"""
-Unit tests for the serving package — FastAPI /health and /predict endpoints.
+"""Unit tests for the serving package — FastAPI /health and /predict endpoints.
+
+The app keeps per-model-type caches (``_models``, ``_model_versions``,
+``_feature_schemas``, ``_unsupported``). Tests populate them directly and
+patch ``_load_model_type`` so no MLflow call (or retry sleep) happens.
 """
 
 from unittest import mock
@@ -11,13 +14,21 @@ from fastapi.testclient import TestClient
 import src.serving.app as serve
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 
+DEFAULT = serve.cfg.serving.default_model_type
+
 
 @pytest.fixture
-def client():
-    """TestClient with a clean module state."""
-    serve.model = None
-    serve.model_version = "unknown"
-    serve.feature_schema = None
+def client(monkeypatch):
+    """TestClient with fresh (monkeypatched) caches and no real model loading.
+
+    Every dict a test mutates is a fresh object installed by monkeypatch, so
+    module state is restored after each test.
+    """
+    for name in ("_models", "_model_versions", "_feature_schemas", "_unsupported"):
+        monkeypatch.setattr(serve, name, {})
+    monkeypatch.setattr(serve, "_load_model_type", mock.MagicMock())
+    monkeypatch.setattr(serve.cfg.serving.validation, "ranges", {})
+    monkeypatch.setattr(serve.cfg.serving.validation, "max_rows", 1000)
     return TestClient(serve.app)
 
 
@@ -31,62 +42,71 @@ def prediction_schema():
     )
 
 
+def _install(model, version="1", schema=None, model_type=DEFAULT):
+    serve._models[model_type] = model
+    serve._model_versions[model_type] = version
+    serve._feature_schemas[model_type] = schema
+
+
 class TestHealth:
     def test_health_degraded_when_no_model(self, client):
-        """Negative: /health returns degraded when model not loaded."""
-        resp = client.get("/health")
-        assert resp.status_code == 200
-        body = resp.json()
+        """Negative: no model loaded -> degraded, per-model status."""
+        body = client.get("/health").json()
         assert body["status"] == "degraded"
-        assert body["model_loaded"] is False
+        assert body["models"][DEFAULT] == {"loaded": False, "version": None}
 
     def test_health_ok_when_model_loaded(self, client):
-        """Positive: /health returns ok when model is loaded."""
-        serve.model = mock.MagicMock()
-        serve.model_version = "1"
-        resp = client.get("/health")
-        assert resp.status_code == 200
-        body = resp.json()
+        """Positive: a loaded default model -> ok with its version."""
+        _install(mock.MagicMock(), version="7")
+        body = client.get("/health").json()
         assert body["status"] == "ok"
-        assert body["model_loaded"] is True
-        assert body["model_version"] == "1"
+        assert body["models"][DEFAULT] == {"loaded": True, "version": "7"}
+
+    def test_health_reports_unsupported(self, client):
+        """Positive: an unservable champion is reported, not crashed on."""
+        serve._unsupported[DEFAULT] = "multi-output model (24 steps per row)"
+        body = client.get("/health").json()
+        assert "multi-output" in body["models"][DEFAULT]["unsupported"]
 
 
 class TestPredict:
     def test_predict_returns_predictions(self, client, prediction_schema):
-        serve.feature_schema = prediction_schema
+        """Positive: /predict returns predictions in schema column order."""
+        model = mock.MagicMock()
+        model.predict.return_value = np.array([10.0, 20.0, 30.0])
+        _install(model, schema=prediction_schema)
         serve.cfg.serving.validation.ranges["hour"] = (0, 23)
-        """Positive: /predict returns predictions list."""
-        mock_model = mock.MagicMock()
-        mock_model.predict.return_value = np.array([10.0, 20.0, 30.0])
-        serve.model = mock_model
 
         resp = client.post(
             "/predict",
             json={
                 "features": [
-                    {"hour": 1, "is_holiday": 0},
-                    {"hour": 2, "is_holiday": 0},
-                    {"hour": 3, "is_holiday": 1},
+                    {"is_holiday": 0, "hour": 1},
+                    {"is_holiday": 0, "hour": 2},
+                    {"is_holiday": 1, "hour": 3},
                 ]
             },
         )
         assert resp.status_code == 200
-        assert resp.json() == {"predictions": [10.0, 20.0, 30.0]}
-        received = mock_model.predict.call_args.args[0]
+        assert resp.json() == {
+            "predictions": [10.0, 20.0, 30.0],
+            "model_type": DEFAULT,
+            "model_version": "1",
+        }
+        received = model.predict.call_args.args[0]
         assert list(received.columns) == ["hour", "is_holiday"]
 
     def test_predict_missing_column_returns_422(self, client, prediction_schema):
-        serve.feature_schema = prediction_schema
-        serve.model = mock.MagicMock()
+        """Negative: schema-backed requests need every feature."""
+        _install(mock.MagicMock(), schema=prediction_schema)
         resp = client.post("/predict", json={"features": [{"hour": 1}]})
         assert resp.status_code == 422
         assert "missing" in resp.json()["detail"]
-        serve.model.predict.assert_not_called()
+        serve._models[DEFAULT].predict.assert_not_called()
 
     def test_predict_nan_returns_422(self, client, prediction_schema):
-        serve.feature_schema = prediction_schema
-        serve.model = mock.MagicMock()
+        """Negative: non-finite values are rejected."""
+        _install(mock.MagicMock(), schema=prediction_schema)
         response = client.post(
             "/predict",
             content='{"features": [{"hour": NaN, "is_holiday": 0}]}',
@@ -95,8 +115,8 @@ class TestPredict:
         assert response.status_code == 422
 
     def test_predict_oversized_batch_returns_422(self, client, prediction_schema):
-        serve.feature_schema = prediction_schema
-        serve.model = mock.MagicMock()
+        """Negative: more rows than serving.validation.max_rows."""
+        _install(mock.MagicMock(), schema=prediction_schema)
         serve.cfg.serving.validation.max_rows = 1
         resp = client.post(
             "/predict",
@@ -111,8 +131,8 @@ class TestPredict:
         assert "maximum" in resp.json()["detail"]
 
     def test_predict_range_violation_returns_422(self, client, prediction_schema):
-        serve.feature_schema = prediction_schema
-        serve.model = mock.MagicMock()
+        """Negative: a value outside the configured range."""
+        _install(mock.MagicMock(), schema=prediction_schema)
         serve.cfg.serving.validation.ranges["hour"] = (0, 23)
         resp = client.post(
             "/predict", json={"features": [{"hour": 24, "is_holiday": 0}]}
@@ -121,16 +141,104 @@ class TestPredict:
         assert "outside" in resp.json()["detail"]
 
     def test_missing_schema_is_permissive(self, client):
-        serve.feature_schema = None
-        serve.model = mock.MagicMock()
-        serve.model.predict.return_value = np.array([10.0])
+        """Positive: without a schema only generic checks apply."""
+        model = mock.MagicMock()
+        model.predict.return_value = np.array([10.0])
+        _install(model, schema=None)
         resp = client.post("/predict", json={"features": [{"hour": 1}]})
         assert resp.status_code == 200
-        assert resp.json() == {"predictions": [10.0]}
+        assert resp.json()["predictions"] == [10.0]
 
     def test_predict_503_when_no_model(self, client):
-        """Negative: /predict returns 503 when model not loaded."""
-        serve.model = None
+        """Negative: model could not be loaded -> 503."""
         resp = client.post("/predict", json={"features": [{"hour": 1}]})
         assert resp.status_code == 503
-        assert "Model not loaded" in resp.json()["detail"]
+        assert "not available" in resp.json()["detail"]
+
+    def test_unknown_model_type_returns_400(self, client):
+        """Negative: a type outside mlflow.supported_model_types."""
+        resp = client.post(
+            "/predict", json={"features": [{"hour": 1}], "model_type": "nope"}
+        )
+        assert resp.status_code == 400
+
+
+class TestSequenceModelRefused:
+    """Sequence model types are refused before any loading."""
+
+    @pytest.mark.parametrize("model_type", ["tft", "lstm"])
+    def test_sequence_type_400(self, client, model_type):
+        resp = client.post(
+            "/predict",
+            json={"features": [{"hour": 1}], "model_type": model_type},
+        )
+        assert resp.status_code == 400
+        assert "Stage 5" in resp.json()["detail"]
+        serve._load_model_type.assert_not_called()
+
+
+class TestMultiOutputRefused:
+    """Champions tagged as unservable answer 400 with the reason."""
+
+    def test_unsupported_champion_400(self, client):
+        serve._unsupported[DEFAULT] = "multi-output model (24 steps per row)"
+        resp = client.post("/predict", json={"features": [{"hour": 1}]})
+        assert resp.status_code == 400
+        assert "multi-output" in resp.json()["detail"]
+
+
+class TestUnsupportedReason:
+    """``unsupported_reason`` reads the model-version tags."""
+
+    def test_requires_context(self):
+        assert "sequence model" in serve.unsupported_reason(
+            {"requires_context": "true"}
+        )
+
+    def test_output_horizon(self):
+        assert "24 steps" in serve.unsupported_reason({"output_horizon": "24"})
+
+    @pytest.mark.parametrize(
+        "tags", [{}, {"output_horizon": "1"}, {"requires_context": "false"}]
+    )
+    def test_servable(self, tags):
+        assert serve.unsupported_reason(tags) is None
+
+
+class TestLoadModelType:
+    """``_load_model_type`` checks tags before loading (real function)."""
+
+    @mock.patch("src.serving.app.load_feature_schema", return_value=None)
+    @mock.patch("src.serving.app.mlflow")
+    def test_tagged_model_not_loaded(self, mock_mlflow, _schema, monkeypatch):
+        """Positive: a requires_context version is marked, never loaded."""
+        monkeypatch.setattr(serve, "_unsupported", {})
+        monkeypatch.setattr(serve, "_models", {})
+        monkeypatch.setattr(serve, "_model_versions", {})
+        version = mock.MagicMock(version="3", tags={"requires_context": "true"})
+        client = mock_mlflow.MlflowClient.return_value
+        client.get_model_version_by_alias.return_value = version
+
+        serve._load_model_type("xgboost")
+
+        assert "sequence model" in serve._unsupported["xgboost"]
+        mock_mlflow.pyfunc.load_model.assert_not_called()
+
+    @mock.patch("src.serving.app.load_feature_schema", return_value=None)
+    @mock.patch("src.serving.app.mlflow")
+    def test_plain_model_loaded(self, mock_mlflow, _schema, monkeypatch):
+        """Negative: an untagged tabular model loads normally."""
+        monkeypatch.setattr(serve, "_unsupported", {})
+        monkeypatch.setattr(serve, "_models", {})
+        monkeypatch.setattr(serve, "_model_versions", {})
+        monkeypatch.setattr(serve, "_feature_schemas", {})
+        version = mock.MagicMock(version="2", tags={}, run_id="r1")
+        client = mock_mlflow.MlflowClient.return_value
+        client.get_model_version_by_alias.return_value = version
+
+        serve._load_model_type("xgboost")
+
+        assert serve._model_versions["xgboost"] == "2"
+        mock_mlflow.pyfunc.load_model.assert_called_once_with(
+            "models:/xgboost@champion"
+        )
