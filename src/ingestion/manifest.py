@@ -1,8 +1,4 @@
-"""
-ingestion/manifest.py — Raw-data persistence and provenance manifest.
-
-Extracted verbatim from ``ingest.py`` (Workstream 0 module restructure).
-"""
+"""ingestion/manifest.py — Raw-data persistence and provenance manifest."""
 
 import hashlib
 import json
@@ -15,8 +11,8 @@ import pandas as pd
 MODULE_LOGGER_NAME = "src.ingestion.manifest"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
-#: Provenance ``source`` values recorded in manifests (Workstream 3,
-#: decision D7). ``"synthetic"`` marks generated substitute data; a run
+#: Provenance ``source`` values recorded in manifests.
+#: ``"synthetic"`` marks generated substitute data; a run
 #: mixing synthetic with real sources is rejected (see
 #: :func:`ensure_consistent_sources`).
 SOURCE_ENTSOE = "entsoe"
@@ -35,10 +31,10 @@ def write_manifest(
 
     The manifest records the integrity hash, row counts, and — when
     ``imputation_stats`` is provided — how many rows were imputed vs.
-    dropped, so that every run's data-quality story is auditable
-    (see review point 1b). If ``sha256_hash`` is supplied it is used
-    directly (this is the on-disk file hash from ``save_raw_data``),
-    so the manifest and the printed summary reference the same file.
+    dropped, so that every run's data-quality story is auditable. If
+    ``sha256_hash`` is supplied it is used directly (this is the on-disk
+    file hash from ``save_raw_data``), so the manifest and the printed
+    summary reference the same file.
 
     Args:
         raw_path: Path to the raw data directory.
@@ -51,7 +47,7 @@ def write_manifest(
             ``fill_method``, ``freq``).
         source: Optional provenance tag (``SOURCE_ENTSOE`` /
             ``SOURCE_OPEN_METEO`` / ``SOURCE_SYNTHETIC``) recorded as the
-            manifest's ``source`` field (Workstream 3, decision D7).
+            manifest's ``source`` field.
     """
     path_obj = Path(raw_path)
     path_obj.mkdir(parents=True, exist_ok=True)
@@ -97,7 +93,7 @@ def write_manifest(
 def ensure_consistent_sources(sources: dict[str, str]) -> None:
     """Reject runs that mix real and synthetic data sources.
 
-    Policy (Workstream 3, decision D7): an all-synthetic run is a valid
+    Policy: an all-synthetic run is a valid
     offline mode (tests, explicit offline dev runs); mixing synthetic
     with real data would train on fabricated correlations and is refused
     outright.
@@ -138,7 +134,7 @@ def save_raw_data(df: pd.DataFrame, path: str) -> str:
     Returns:
         The SHA256 hex digest of the on-disk file. Callers should pass this
         to ``write_manifest`` so the manifest and the logged summary come
-        from the same source (fixes review point 9).
+        from the same source.
     """
     path_obj = Path(path)
     path_obj.parent.mkdir(parents=True, exist_ok=True)

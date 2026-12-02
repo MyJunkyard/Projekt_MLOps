@@ -1,9 +1,8 @@
-"""
-ingestion/weather/locations.py — Weather location registry.
+"""ingestion/weather/locations.py — Weather location registry.
 
 The single source of truth for the location → coordinates mapping,
 shared by the Open-Meteo client (real data) and the synthetic generator
-(neither should hardcode its own list). Workstream 3, decisions D2/D8.
+(neither should hardcode its own list).
 """
 
 LOCATION_COORDS: dict[str, tuple[float, float]] = {

@@ -1,11 +1,10 @@
-"""
-ingestion/weather/openmeteo.py — Open-Meteo historical weather client.
+"""ingestion/weather/openmeteo.py — Open-Meteo historical weather client.
 
-The *real data* acquisition path (Workstream 3, decision D2): hourly
+The *real data* acquisition path: hourly
 historical weather from the Open-Meteo archive API with transient-failure
 retries. There is deliberately no fallback here — the synthetic-substitute
 policy lives in ``weather.synthetic`` and is enforced by
-``weather.cache.ingest_weather`` (decision D7).
+``weather.cache.ingest_weather``.
 """
 
 import logging

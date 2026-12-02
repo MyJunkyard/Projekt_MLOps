@@ -1,8 +1,7 @@
-"""
-ingestion/weather/synthetic.py — Synthetic weather substitute generator.
+"""ingestion/weather/synthetic.py — Synthetic weather substitute generator.
 
 Deterministic, offline weather data for **tests and explicitly opted-in
-offline runs only** (Workstream 3, decision D7). This module is kept
+offline runs only**. This module is kept
 strictly separate from the real acquisition path
 (``weather.openmeteo``): it shares only the location registry and the
 column contract.

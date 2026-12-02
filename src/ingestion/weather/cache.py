@@ -1,9 +1,7 @@
-"""
-ingestion/weather/cache.py — Weather cache and ingestion orchestration.
+"""ingestion/weather/cache.py — Weather cache and ingestion orchestration.
 
 Persistence for acquired weather data (per-location CSV + manifest with
-full provenance) and the two pipeline entry points (Workstream 3,
-decisions D2/D3/D7):
+full provenance) and the two pipeline entry points:
 
 - :func:`ingest_weather` — called by ``ingestion/main.py``. Download-or-
   cache-hit per location; on download failure raises unless
@@ -128,13 +126,13 @@ def ingest_weather(
 ) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
     """Download or cache-hit weather for every configured location.
 
-    Called by ``ingestion/main.py`` (decision D2). For each location in
+    Called by ``ingestion/main.py``. For each location in
     ``cfg.locations``: reuse the cache when its manifest entry covers the
     requested range, variables, and source policy; otherwise download
     from Open-Meteo and persist CSV + manifest entry. A failed download
     raises unless ``cfg.allow_synthetic`` is true, in which case a
     WARNING-logged synthetic frame (manifest ``source="synthetic"``) is
-    generated instead (decision D7).
+    generated instead.
 
     Args:
         cfg: ``WeatherConfig`` with locations, variables, and the
@@ -150,7 +148,7 @@ def ingest_weather(
         variable columns); ``sources`` maps each location to the
         manifest ``source`` value actually used (``"open-meteo"`` or
         ``"synthetic"``) so the caller can run the source-consistency
-        gate (decision D7).
+        gate.
 
     Raises:
         RuntimeError: If a download fails and ``allow_synthetic`` is
@@ -176,6 +174,9 @@ def ingest_weather(
                 entry["source"],
             )
             frames[location] = _read_cached_csv(cache_dir, location)
+            # Report the cached source too, so the real/synthetic
+            # consistency gate (ensure_consistent_sources) sees it.
+            sources[location] = entry["source"]
             continue
 
         try:
@@ -219,7 +220,7 @@ def load_weather_cache(
 ) -> pd.DataFrame:
     """Read one location's weather cache (pure reader — no network).
 
-    Called by ``features/main.py`` (decision D2). Validates the manifest
+    Called by ``features/main.py``. Validates the manifest
     entry before reading: cache present, source policy, coverage of the
     requested range and variables.
 
@@ -231,7 +232,7 @@ def load_weather_cache(
         variables: Required variable columns.
         allow_synthetic: Whether a ``source="synthetic"`` cache may be
             read (refused otherwise so synthetic data can never silently
-            reach training features — decision D7).
+            reach training features).
 
     Returns:
         The cached weather DataFrame (tz-aware UTC ``timestamp`` + float

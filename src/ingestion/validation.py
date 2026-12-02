@@ -1,43 +1,50 @@
-"""
-ingestion/validation.py — Schema checks, grid reindexing, and gap filling.
+"""ingestion/validation.py — Schema checks, grid reindexing, and gap filling.
 
-Extracted verbatim from ``ingest.py`` (Workstream 0 module restructure).
+Raw data is always validated and gap-filled on the native **hourly** grid,
+whatever ``temporal.resolution`` says: aggregation to daily/weekly happens
+only in featurise step 0 (``features.resample``). Gap
+thresholds and ``data.max_gap_periods`` therefore count hours.
+
+Plausibility: load and generation must be non-negative. Prices are not
+range-checked. The SDAC harmonised max/min clearing prices move automatically
+(ACER Decision 02/2026, Annex I, Art. 4: the max rises by 500 EUR/MWh and the
+min falls by 100 EUR/MWh after repeated spikes past 70% of the limit), so no
+fixed bound holds over the data history, and a "plausible" band would reject
+real extremes (2022 crisis peaks, negative-price hours).
 """
 
 import logging
 
 import pandas as pd
 
-from src.config.models import DataConfig, TemporalConfig
+from src.config.models import DataConfig
 
 MODULE_LOGGER_NAME = "src.ingestion.validation"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
-# TODO: design a proper scheme for catching ingested data errors (e.g.
-# cross-checking against a second source, statistical anomaly detection, or
-# unit/currency metadata from the API response). A hardcoded plausible-price
-# range was removed: it rejected genuine market extremes (2022 crisis peaks,
-# negative-price hours), and without an independent source to compare against
-# we ultimately trust the ENTSO-E response anyway.
+#: Native period of the raw ENTSO-E / weather data.
+RAW_PERIOD = pd.Timedelta(hours=1)
+RAW_FREQ = "h"
 
 
-def validate_schema(df: pd.DataFrame) -> bool:
+def validate_schema(df: pd.DataFrame, target_col: str = "price_eur_mwh") -> bool:
     """Validate that the DataFrame has the expected schema.
 
     Required DataFrame contract:
         - ``timestamp``: datetime column, no nulls, monotonically
           increasing, no duplicates.
-        - ``price_eur_mwh``: numeric column, no nulls.
+        - ``target_col``: numeric column, no nulls.
 
     Checks:
     - timestamp column exists and is datetime
-    - price_eur_mwh column exists and is numeric
+    - the target column exists and is numeric
     - No nulls in either column
     - Timestamps are monotonically increasing
     - No duplicate timestamps
 
     Args:
         df: DataFrame to validate (contract above).
+        target_col: Name of the target column (``data.target_col``).
 
     Returns:
         True if all checks pass.
@@ -49,9 +56,9 @@ def validate_schema(df: pd.DataFrame) -> bool:
     if "timestamp" not in df.columns:
         logger.error("Schema check failed: missing column timestamp")
         raise ValueError("Missing required column: timestamp")
-    if "price_eur_mwh" not in df.columns:
-        logger.error("Schema check failed: missing column price_eur_mwh")
-        raise ValueError("Missing required column: price_eur_mwh")
+    if target_col not in df.columns:
+        logger.error("Schema check failed: missing column %s", target_col)
+        raise ValueError(f"Missing required column: {target_col}")
 
     # Column types
     if not pd.api.types.is_datetime64_any_dtype(df["timestamp"]):
@@ -61,12 +68,13 @@ def validate_schema(df: pd.DataFrame) -> bool:
         )
         raise ValueError("timestamp column must be datetime type")
 
-    if not pd.api.types.is_numeric_dtype(df["price_eur_mwh"]):
+    if not pd.api.types.is_numeric_dtype(df[target_col]):
         logger.error(
-            "Schema check failed: price_eur_mwh dtype is %s (expected numeric)",
-            df["price_eur_mwh"].dtype,
+            "Schema check failed: %s dtype is %s (expected numeric)",
+            target_col,
+            df[target_col].dtype,
         )
-        raise ValueError("price_eur_mwh column must be numeric type")
+        raise ValueError(f"{target_col} column must be numeric type")
 
     # Null checks
     if df["timestamp"].isnull().any():
@@ -75,12 +83,13 @@ def validate_schema(df: pd.DataFrame) -> bool:
             int(df["timestamp"].isnull().sum()),
         )
         raise ValueError("timestamp column contains null values")
-    if df["price_eur_mwh"].isnull().any():
+    if df[target_col].isnull().any():
         logger.error(
-            "Schema check failed: %d null price_eur_mwh value(s)",
-            int(df["price_eur_mwh"].isnull().sum()),
+            "Schema check failed: %d null %s value(s)",
+            int(df[target_col].isnull().sum()),
+            target_col,
         )
-        raise ValueError("price_eur_mwh column contains null values")
+        raise ValueError(f"{target_col} column contains null values")
 
     # Monotonically increasing timestamps
     if not df["timestamp"].is_monotonic_increasing:
@@ -99,34 +108,28 @@ def validate_schema(df: pd.DataFrame) -> bool:
     return True
 
 
-def validate_entsoe_data(
-    df: pd.DataFrame, data: DataConfig, temporal: TemporalConfig
-) -> bool:
-    """Validate ENTSO-E data for gaps and timezone correctness.
+def validate_entsoe_data(df: pd.DataFrame, data: DataConfig) -> bool:
+    """Validate raw ENTSO-E data: schema, timezone, gaps, plausibility.
 
     Required DataFrame contract:
-        - ``timestamp``: tz-aware UTC datetime column, no duplicates.
-        - ``price_eur_mwh``: numeric column, no nulls.
-        - ``load_mw`` (optional): numeric column when present; NaNs
-          allowed (gaps are handled by the gap-filling stage).
+        - ``timestamp``: tz-aware UTC datetime column, no duplicates, hourly.
+        - ``data.target_col``: numeric column.
+        - ``*_mw`` columns (``load_mw``, generation ``{source}_mw``): numeric
+          when present; NaNs allowed (gaps are handled by ``fill_gaps``).
 
     Checks:
-    - Required columns present (timestamp, price_eur_mwh)
-    - ``load_mw`` column, when present (``data.entsoe.include_load``), is
-      numeric (NaNs allowed — gaps are handled by the gap-filling stage)
+    - Required columns present (timestamp, target)
+    - Every ``*_mw`` column is numeric and non-negative (ignoring NaN)
     - Timestamp is tz-aware UTC
     - No duplicate timestamps
-    - Gaps larger than the configured ``data.max_gap_periods`` are *warned*
-      about, not raised on — the gap-filling stage (``fill_gaps``) is the
-      component responsible for handling them. Raising here would make the
-      long-gap warn path in ``fill_gaps`` dead code for real data.
+    - Gaps larger than ``data.max_gap_periods`` hours are *warned* about,
+      not raised on — ``fill_gaps`` is responsible for them.
 
     Args:
         df: DataFrame to validate (contract above).
-        data: ``DataConfig``; ``max_gap_periods`` sets the gap threshold
-            (in periods of the temporal resolution).
-        temporal: ``TemporalConfig``; ``resolution`` sets the expected
-            data frequency.
+        data: ``DataConfig``; ``target_col`` names the price column and
+            ``max_gap_periods`` sets the gap threshold in **hours** (raw data
+            is always hourly; resampling happens in featurise).
 
     Returns:
         True if all checks pass.
@@ -134,24 +137,46 @@ def validate_entsoe_data(
     Raises:
         ValueError: If any validation check fails.
     """
+    target_col = data.target_col
     # Column existence
     if "timestamp" not in df.columns:
         logger.error("ENTSO-E validation failed: missing column timestamp")
         raise ValueError("Missing required column: timestamp")
-    if "price_eur_mwh" not in df.columns:
-        logger.error("ENTSO-E validation failed: missing column price_eur_mwh")
-        raise ValueError("Missing required column: price_eur_mwh")
-
-    # Optional load column (present when data.entsoe.include_load is true).
-    # NaNs are allowed here — gaps are handled by the gap-filling stage.
-    if "load_mw" in df.columns and not pd.api.types.is_numeric_dtype(
-        df["load_mw"]
-    ):
+    if target_col not in df.columns:
+        logger.error("ENTSO-E validation failed: missing column %s", target_col)
+        raise ValueError(f"Missing required column: {target_col}")
+    if not pd.api.types.is_numeric_dtype(df[target_col]):
         logger.error(
-            "ENTSO-E validation failed: load_mw dtype is %s (expected numeric)",
-            df["load_mw"].dtype,
+            "ENTSO-E validation failed: %s dtype is %s (expected numeric)",
+            target_col,
+            df[target_col].dtype,
         )
-        raise ValueError("load_mw column must be numeric type")
+        raise ValueError(f"{target_col} column must be numeric type")
+
+    # Physical quantities (load + generation): numeric and non-negative.
+    # NaNs are allowed here — gaps are handled by the gap-filling stage.
+    for col in [c for c in df.columns if c.endswith("_mw")]:
+        if not pd.api.types.is_numeric_dtype(df[col]):
+            logger.error(
+                "ENTSO-E validation failed: %s dtype is %s (expected numeric)",
+                col,
+                df[col].dtype,
+            )
+            raise ValueError(f"{col} column must be numeric type")
+        n_negative = int((df[col] < 0).sum())
+        if n_negative:
+            logger.error(
+                "ENTSO-E validation failed: %d negative value(s) in %s",
+                n_negative,
+                col,
+            )
+            raise ValueError(f"{col} has {n_negative} negative value(s)")
+
+    # TODO: Data validation - cross-check ingested prices (and load/generation)
+    # against an independent source, if one can be found (e.g. the TGE/PSE
+    # publications for PL), to catch unit, currency and parsing errors. Prices
+    # are not range-checked because the SDAC clearing-price limits move
+    # automatically (see the module docstring).
 
     # Timezone check
     if df["timestamp"].dt.tz is None:
@@ -172,48 +197,59 @@ def validate_entsoe_data(
         )
         raise ValueError("duplicate timestamps found in ENTSO-E data")
 
-    # Sort for gap detection
-    df_sorted = df.sort_values("timestamp").reset_index(drop=True)
-
-    # Gap detection threshold from config. Expected period duration comes
-    # from the temporal resolution.
-    max_gap_periods = data.max_gap_periods
-    resolution = temporal.resolution
-    period_map = {
-        "hourly": pd.Timedelta(hours=1),
-        "daily": pd.Timedelta(days=1),
-        "weekly": pd.Timedelta(weeks=1),
-    }
-    period = period_map.get(resolution, pd.Timedelta(hours=1))
-
-    time_diffs = df_sorted["timestamp"].diff().dropna()
+    time_diffs = df["timestamp"].sort_values().diff().dropna()
     max_gap = time_diffs.max() if len(time_diffs) > 0 else pd.Timedelta(0)
-    # A gap of k missing periods appears as a timestamp diff of (k+1) periods.
+    # A gap of k missing hours appears as a timestamp diff of (k+1) hours.
     # Warn on gaps that fill_gaps will NOT impute: k > max_gap_periods, i.e.
-    # diff > (max_gap_periods + 1) * period. This keeps the validation and the
-    # imputation stage consistent (review points 7 and 13).
-    gap_threshold = (max_gap_periods + 1) * period
-    gap_count = (time_diffs > gap_threshold).sum()
+    # diff > (max_gap_periods + 1) hours — consistent with fill_gaps.
+    gap_threshold = (data.max_gap_periods + 1) * RAW_PERIOD
+    gap_count = int((time_diffs > gap_threshold).sum())
     if gap_count > 0:
         logger.warning(
-            "Found %d gap(s) larger than %d %s period(s) in ENTSO-E data "
-            "(resolution=%s). Maximum gap: %s. These will be handled by "
-            "the gap-filling stage; check the manifest for imputation stats.",
+            "Found %d gap(s) larger than %d hour(s) in ENTSO-E data. "
+            "Maximum gap: %s. These will be handled by the gap-filling stage; "
+            "check the manifest for imputation stats.",
             gap_count,
-            max_gap_periods,
-            resolution,
-            resolution,
+            data.max_gap_periods,
             max_gap,
         )
-
-    # Note: no hardcoded price-range check here by design — real market
-    # extremes (crisis peaks, negative-price hours) would be rejected by any
-    # fixed bound. See the module-level TODO for a proper data-error scheme.
 
     logger.debug(
         "ENTSO-E validation passed (%d rows, max gap %s)", len(df), max_gap
     )
     return True
+
+
+def normalise_to_hourly(df: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate sub-hourly rows (e.g. 15-minute MTU) to hourly means.
+
+    SDAC moved the day-ahead market to 15-minute periods on 2025-10-01, so
+    ENTSO-E may return quarter-hour prices for recent days. Reindexing those
+    to the hourly grid would silently keep only the :00 values; instead every
+    sub-hourly stretch is averaged into its hour (``floor("h")``). Hourly data
+    passes through unchanged.
+
+    Args:
+        df: Frame with a tz-aware ``timestamp`` column and numeric data columns.
+
+    Returns:
+        The frame with exactly one row per hour that had data.
+    """
+    if df.empty:
+        return df
+    hours = df["timestamp"].dt.floor(RAW_FREQ)
+    if not hours.duplicated().any():
+        return df
+    n_before = len(df)
+    data_cols = [c for c in df.columns if c != "timestamp"]
+    grouped = df[data_cols].groupby(hours.rename("timestamp")).mean()
+    out = grouped.reset_index()
+    logger.warning(
+        "Sub-hourly data detected: aggregated %d row(s) into %d hourly mean(s)",
+        n_before,
+        len(out),
+    )
+    return out
 
 
 def reindex_to_grid(
@@ -265,8 +301,7 @@ def fill_gaps(
 ) -> tuple[pd.DataFrame, dict]:
     """Impute short gaps by reindexing to a grid and filling only short runs.
 
-    This fixes the previous behaviour where ``df.ffill()`` was applied
-    unconditionally, which forward-filled gaps of *any* size. Now:
+    Gaps of any size are never forward-filled blindly:
 
     1. The data is reindexed to a complete grid of the given frequency.
     2. Contiguous runs of missing values are identified.
@@ -377,12 +412,11 @@ def fill_gaps(
 def forward_fill_gaps(
     df: pd.DataFrame, max_gap_periods: int = 2
 ) -> pd.DataFrame:
-    """Backward-compatible wrapper around ``fill_gaps``.
+    """Forward-fill short gaps; a thin wrapper around ``fill_gaps``.
 
     Forward-fills gaps up to ``max_gap_periods``; longer gaps remain as NaN.
-    Kept so existing callers/tests that only need the filled DataFrame keep
-    working. Prefer ``fill_gaps`` for new code — it returns imputation
-    statistics and supports pluggable fill methods.
+    For callers that only need the filled DataFrame. ``fill_gaps`` also
+    returns imputation statistics and supports pluggable fill methods.
 
     Args:
         df: DataFrame with a ``timestamp`` column and at least one data column.

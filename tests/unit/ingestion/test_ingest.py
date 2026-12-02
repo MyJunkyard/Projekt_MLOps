@@ -1,8 +1,8 @@
-"""
-Unit tests for the ingestion package — generate_synthetic_data,
-validate_schema, save_raw_data, download_entsoe_data,
-validate_entsoe_data, reindex_to_grid, forward_fill_gaps, write_manifest,
-and the ingest main() orchestration.
+"""Unit tests for the ingestion package.
+
+Covers generate_synthetic_data, validate_schema, save_raw_data,
+download_entsoe_data, validate_entsoe_data, reindex_to_grid,
+forward_fill_gaps, write_manifest, and the ingest main() orchestration.
 """
 
 import hashlib
@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.config.models import DataConfig, EntsoeConfig, PipelineConfig, TemporalConfig
+from src.config.models import DataConfig, EntsoeConfig, PipelineConfig
 from src.ingestion.entsoe import (
     InvalidBiddingZoneError,
     MissingApiKeyError,
@@ -29,6 +29,7 @@ from src.ingestion.manifest import save_raw_data, write_manifest
 from src.ingestion.validation import (
     fill_gaps,
     forward_fill_gaps,
+    normalise_to_hourly,
     reindex_to_grid,
     validate_entsoe_data,
     validate_schema,
@@ -57,7 +58,7 @@ class TestGenerateSyntheticData:
 
         load_mw is included by default so the synthetic fallback is
         schema-compatible with real ENTSO-E downloads made with
-        data.entsoe.include_load: true (review point 3).
+        data.entsoe.include_load: true.
         """
         df = generate_synthetic_data(n_hours=100)
         assert list(df.columns) == ["timestamp", "price_eur_mwh", "load_mw"]
@@ -492,37 +493,28 @@ class TestDownloadEntsoeData:
 class TestValidateEntsoeData:
     def test_valid_data_passes(self, sample_df, sample_config_stage2):
         """Positive: a valid DataFrame returns True."""
-        assert (
-            validate_entsoe_data(
-                sample_df, sample_config_stage2.data, sample_config_stage2.temporal
-            )
-            is True
-        )
+        assert validate_entsoe_data(sample_df, sample_config_stage2.data) is True
 
     def test_missing_column_raises(self, sample_df, sample_config_stage2):
         """Negative: missing required column raises ValueError."""
         bad = sample_df.drop(columns=["price_eur_mwh"])
         with pytest.raises(ValueError, match="price_eur_mwh"):
-            validate_entsoe_data(
-                bad, sample_config_stage2.data, sample_config_stage2.temporal
-            )
+            validate_entsoe_data(bad, sample_config_stage2.data)
 
     def test_naive_timestamp_raises(self, sample_df, sample_config_stage2):
         """Negative: tz-naive timestamp raises ValueError."""
         bad = sample_df.copy()
         bad["timestamp"] = bad["timestamp"].dt.tz_localize(None)
         with pytest.raises(ValueError, match="timezone"):
-            validate_entsoe_data(
-                bad, sample_config_stage2.data, sample_config_stage2.temporal
-            )
+            validate_entsoe_data(bad, sample_config_stage2.data)
 
     def test_gap_detection_warns_not_raises(
         self, sample_df, sample_config_stage2, caplog
     ):
         """Negative: gap larger than max_gap_periods warns instead of raising.
 
-        The gap-filling stage handles long gaps; validation no longer
-        raises on them (review point 7). Dropping 3 consecutive rows creates
+        The gap-filling stage handles long gaps; validation only warns
+        about them. Dropping 3 consecutive rows creates
         a 4-hour timestamp diff, which with max_gap_periods=2 is an
         unfillable gap (threshold = (2+1)*1h = 3h) and must warn.
         """
@@ -530,12 +522,7 @@ class TestValidateEntsoeData:
         # Remove three consecutive rows to create a 4-hour gap
         bad = bad.drop(index=[5, 6, 7]).reset_index(drop=True)
         with caplog.at_level(logging.WARNING):
-            assert (
-                validate_entsoe_data(
-                    bad, sample_config_stage2.data, sample_config_stage2.temporal
-                )
-                is True
-            )
+            assert validate_entsoe_data(bad, sample_config_stage2.data) is True
         assert "gap" in caplog.text.lower()
         assert "gap-filling" in caplog.text.lower()
 
@@ -549,12 +536,7 @@ class TestValidateEntsoeData:
         """
         bad = sample_df.copy().drop(index=[5, 6]).reset_index(drop=True)
         with caplog.at_level(logging.WARNING):
-            assert (
-                validate_entsoe_data(
-                    bad, sample_config_stage2.data, sample_config_stage2.temporal
-                )
-                is True
-            )
+            assert validate_entsoe_data(bad, sample_config_stage2.data) is True
         assert "gap" not in caplog.text.lower()
 
     def test_max_gap_periods_from_config(self, sample_df):
@@ -569,110 +551,39 @@ class TestValidateEntsoeData:
         )
         # 3-hour gap is NOT a problem when max_gap_periods=24
         bad = sample_df.copy().drop(index=[5, 6]).reset_index(drop=True)
-        assert validate_entsoe_data(bad, data, TemporalConfig()) is True
+        assert validate_entsoe_data(bad, data) is True
 
     @staticmethod
-    def _daily_df():
-        """Daily-spaced UTC data (as temporal.resolution=daily implies)."""
-        timestamps = pd.date_range("2024-01-01", periods=10, freq="D", tz="UTC")
-        return pd.DataFrame(
-            {"timestamp": timestamps, "price_eur_mwh": np.linspace(40, 60, 10)}
-        )
-
-    def test_daily_resolution_gap_warns(self, caplog):
-        """Negative: long gap warns when temporal.resolution=daily.
-
-        Review point 7: the threshold must derive from temporal.resolution,
-        not assume hourly data. Dropping 3 rows gives a 4-day diff; with
-        max_gap_periods=2 the threshold is (2+1)*1d = 3d, so this warns.
-        (Under the old hardcoded 2h threshold this would also warn, but a
-        3-day diff would have been impossible for hourly data.)
-        """
-        bad = self._daily_df().drop(index=[4, 5, 6]).reset_index(drop=True)
-        data = DataConfig.model_validate(
+    def _gap_data(max_gap_periods=2):
+        return DataConfig.model_validate(
             {
                 "target_col": "price_eur_mwh",
                 "train_end": "2023-12-31",
                 "val_end": "2024-01-01",
-                "max_gap_periods": 2,
+                "max_gap_periods": max_gap_periods,
             }
         )
-        temporal = TemporalConfig(resolution="daily")
+
+    def test_daily_spaced_input_warns_as_hourly_gaps(self, caplog):
+        """Negative: raw data is always hourly — daily-spaced rows are gaps.
+
+        Ingest never stores daily/weekly data (resampling happens in
+        featurise), so a 24h diff is a 23-hour gap that must warn whatever
+        ``temporal.resolution`` is.
+        """
+        timestamps = pd.date_range("2024-01-01", periods=5, freq="D", tz="UTC")
+        df = pd.DataFrame(
+            {"timestamp": timestamps, "price_eur_mwh": np.linspace(40, 60, 5)}
+        )
         with caplog.at_level(logging.WARNING):
-            assert validate_entsoe_data(bad, data, temporal) is True
+            assert validate_entsoe_data(df, self._gap_data()) is True
         assert "gap" in caplog.text.lower()
 
-    def test_daily_resolution_fillable_gap_no_warn(self, caplog):
-        """Positive: fillable gap at daily resolution does not warn.
-
-        Dropping 2 rows gives a 3-day diff = exactly (max_gap_periods+1)
-        periods — fillable, so no warning. This exercises the daily branch
-        of the period_map (review point 7).
-        """
-        bad = self._daily_df().drop(index=[4, 5]).reset_index(drop=True)
-        data = DataConfig.model_validate(
-            {
-                "target_col": "price_eur_mwh",
-                "train_end": "2023-12-31",
-                "val_end": "2024-01-01",
-                "max_gap_periods": 2,
-            }
-        )
-        temporal = TemporalConfig(resolution="daily")
+    def test_hour_denominated_threshold(self, sample_df, caplog):
+        """Positive: max_gap_periods counts hours (5 missing hours, limit 5)."""
+        bad = sample_df.copy().drop(index=[5, 6, 7, 8, 9]).reset_index(drop=True)
         with caplog.at_level(logging.WARNING):
-            assert validate_entsoe_data(bad, data, temporal) is True
-        assert "gap" not in caplog.text.lower()
-
-    def test_weekly_resolution_gap_warns(self, caplog):
-        """Negative: long gap warns when temporal.resolution=weekly.
-
-        Exercises the weekly branch of the period_map (review point 7):
-        dropping 3 rows gives a 4-week diff; with max_gap_periods=2 the
-        threshold is (2+1)*1w = 3w — an unfillable 3-period gap that must
-        warn. (Dropping 2 rows would give a 3-week diff = fillable 2-period
-        gap, which correctly does not warn.)
-        """
-        timestamps = pd.date_range("2024-01-01", periods=8, freq="W", tz="UTC")
-        df = pd.DataFrame(
-            {"timestamp": timestamps, "price_eur_mwh": np.linspace(40, 60, 8)}
-        )
-        bad = df.drop(index=[3, 4, 5]).reset_index(drop=True)
-        data = DataConfig.model_validate(
-            {
-                "target_col": "price_eur_mwh",
-                "train_end": "2023-12-31",
-                "val_end": "2024-01-01",
-                "max_gap_periods": 2,
-            }
-        )
-        temporal = TemporalConfig(resolution="weekly")
-        with caplog.at_level(logging.WARNING):
-            assert validate_entsoe_data(bad, data, temporal) is True
-        assert "gap" in caplog.text.lower()
-
-    def test_weekly_resolution_fillable_gap_no_warn(self, caplog):
-        """Positive: fillable gap at weekly resolution does not warn.
-
-        Dropping 2 rows gives a 3-week diff = exactly (max_gap_periods+1)
-        periods — a fillable 2-period gap, so no warning. Completes the
-        weekly branch coverage of the period_map (review point 7).
-        """
-        timestamps = pd.date_range("2024-01-01", periods=8, freq="W", tz="UTC")
-        df = pd.DataFrame(
-            {"timestamp": timestamps, "price_eur_mwh": np.linspace(40, 60, 8)}
-        )
-        bad = df.drop(index=[3, 4]).reset_index(drop=True)
-        data = DataConfig.model_validate(
-            {
-                "target_col": "price_eur_mwh",
-                "train_end": "2023-12-31",
-                "val_end": "2024-01-01",
-                "max_gap_periods": 2,
-            }
-        )
-        temporal = TemporalConfig(resolution="weekly")
-        with caplog.at_level(logging.WARNING):
-            assert validate_entsoe_data(bad, data, temporal) is True
+            assert validate_entsoe_data(bad, self._gap_data(5)) is True
         assert "gap" not in caplog.text.lower()
 
     def test_duplicate_timestamps_raise(self, sample_df, sample_config_stage2):
@@ -680,30 +591,21 @@ class TestValidateEntsoeData:
         bad = sample_df.copy()
         bad.loc[1, "timestamp"] = bad.loc[0, "timestamp"]
         with pytest.raises(ValueError, match="duplicate"):
-            validate_entsoe_data(
-                bad, sample_config_stage2.data, sample_config_stage2.temporal
-            )
+            validate_entsoe_data(bad, sample_config_stage2.data)
 
     def test_non_numeric_load_mw_raises(self, sample_df, sample_config_stage2):
         """Negative: non-numeric load_mw column raises ValueError."""
         bad = sample_df.copy()
         bad["load_mw"] = "not-a-number"
         with pytest.raises(ValueError, match="load_mw"):
-            validate_entsoe_data(
-                bad, sample_config_stage2.data, sample_config_stage2.temporal
-            )
+            validate_entsoe_data(bad, sample_config_stage2.data)
 
     def test_load_mw_with_nans_passes(self, sample_df, sample_config_stage2):
         """Positive: load_mw NaNs are allowed (gap-filling handles them)."""
         bad = sample_df.copy()
         bad["load_mw"] = 1500.0
         bad.loc[0, "load_mw"] = np.nan
-        assert (
-            validate_entsoe_data(
-                bad, sample_config_stage2.data, sample_config_stage2.temporal
-            )
-            is True
-        )
+        assert validate_entsoe_data(bad, sample_config_stage2.data) is True
 
 
 # ---------------------------------------------------------------------------
@@ -723,8 +625,7 @@ class TestForwardFillGaps:
     def test_long_gap_not_filled(self):
         """Negative: a gap longer than max_gap_periods remains NaN (never ffilled).
 
-        This is the core fix for review point 1 — previously ffill() filled
-        gaps of any size. Removing 5 consecutive rows creates a 5-hour gap
+        Removing 5 consecutive rows creates a 5-hour gap
         that must stay NaN with max_gap_periods=2.
         """
         timestamps = pd.date_range("2024-01-01", periods=24, freq="h", tz="UTC")
@@ -897,9 +798,8 @@ class TestWriteManifest:
     ):
         """Positive: manifest records n_imputed/n_dropped when stats provided.
 
-        This is the auditability fix from review point 1b — the data-quality
-        story (how many rows were fabricated by imputation) must be visible
-        in the manifest, not hidden.
+        The data-quality story (how many rows were fabricated by imputation)
+        must be visible in the manifest, not hidden.
         """
         filled, stats = fill_gaps(entsoe_sample_df, max_gap_periods=2)
         stats["n_dropped_rows"] = 3  # simulate a drop of unfilled rows
@@ -929,15 +829,15 @@ class TestWriteManifest:
 
 
 # ---------------------------------------------------------------------------
-# main — empty-data guard (review point 4)
+# main — empty-data guard
 # ---------------------------------------------------------------------------
 class TestMainEmptyDataGuard:
     """main() must fail fast with a clear error on empty ingestion output.
 
     A successful ENTSO-E download can still return zero rows (e.g. no data
-    in the requested date range). Previously main() proceeded with an empty
-    DataFrame and crashed later in reindex_to_grid with an opaque ValueError
-    from df["timestamp"].min() on an empty series (review point 4).
+    in the requested date range). Without the guard main() would proceed
+    with an empty DataFrame and crash later in reindex_to_grid with an
+    opaque ValueError from df["timestamp"].min() on an empty series.
     """
 
     @staticmethod
@@ -1021,37 +921,20 @@ class TestMainEmptyDataGuard:
 
 
 # ---------------------------------------------------------------------------
-# main — config-derived grid frequency (review point 7)
+# main — native hourly grid
 # ---------------------------------------------------------------------------
 class TestMainResolutionGrid:
-    """main() must derive the grid frequency from temporal.resolution.
+    """Ingest always stores the native hourly grid, whatever the resolution.
 
-    Previously main() called reindex_to_grid(df, freq="h") with a hardcoded
-    hourly frequency before fill_gaps. With temporal.resolution=daily that
-    fabricated 23 NaN rows per day, which fill_gaps then misclassified as
-    unfillable long gaps and dropped. fill_gaps reindexes internally with the
-    config-derived freq, so the hardcoded pre-reindex was removed (review
-    point 7).
+    Reindexing hourly ENTSO-E data onto a daily grid would keep one row per
+    day and silently discard the other 23, so ``temporal.resolution=daily``
+    must not change the stored grid. Aggregation to daily/weekly belongs to
+    featurise step 0 (``features.resample``).
     """
 
-    @mock.patch("src.ingestion.main.download_entsoe_data")
-    @mock.patch("src.ingestion.main.load_config")
-    def test_main_daily_resolution_no_hourly_fabrication(
-        self, mock_load_config, mock_download, tmp_path
-    ):
-        """Positive: daily resolution imputes a 2-day gap instead of dropping.
-
-        10 daily rows with rows 4-5 removed (a 2-day gap, fillable at
-        max_gap_periods=2). With the fix, main() reindexes to a daily grid and
-        imputes the gap → 10 output rows. Under the old hardcoded hourly
-        reindex, the grid would have been 217 hourly rows with 48 NaN rows
-        dropped → 169 rows.
-        """
-        timestamps = pd.date_range("2024-01-01", periods=10, freq="D", tz="UTC")
-        daily_df = pd.DataFrame(
-            {"timestamp": timestamps, "price_eur_mwh": np.linspace(40, 60, 10)}
-        )
-        mock_load_config.return_value = PipelineConfig.model_validate(
+    @staticmethod
+    def _cfg(tmp_path, resolution):
+        return PipelineConfig.model_validate(
             {
                 "data": {
                     "raw_path": str(tmp_path / "raw"),
@@ -1061,35 +944,136 @@ class TestMainResolutionGrid:
                     "max_gap_periods": 2,
                     "fill_method": "ffill",
                     "drop_long_gaps": True,
-                    "entsoe": {
-                        "bidding_zone": "PL",
-                        "start_date": "2024-01-01",
-                    },
+                    "entsoe": {"bidding_zone": "PL", "start_date": "2024-01-01"},
                 },
-                "temporal": {"resolution": "daily"},
+                "temporal": {"resolution": resolution},
                 "model": {"type": "sklearn.dummy.DummyRegressor"},
             }
         )
-        mock_download.return_value = daily_df
+
+    @pytest.mark.parametrize("resolution", ["hourly", "daily", "weekly"])
+    @mock.patch("src.ingestion.main.download_entsoe_data")
+    @mock.patch("src.ingestion.main.load_config")
+    def test_hourly_rows_kept_at_every_resolution(
+        self, mock_load_config, mock_download, tmp_path, resolution
+    ):
+        """Positive: 14 days of hourly input -> 336 hourly rows stored."""
+        timestamps = pd.date_range("2024-01-01", periods=336, freq="h", tz="UTC")
+        mock_download.return_value = pd.DataFrame(
+            {"timestamp": timestamps, "price_eur_mwh": np.linspace(40, 60, 336)}
+        )
+        mock_load_config.return_value = self._cfg(tmp_path, resolution)
 
         main()
 
         output = pd.read_csv(
             tmp_path / "raw" / "entsoe_prices.csv", parse_dates=["timestamp"]
         )
-        assert len(output) == 10
-        assert output["price_eur_mwh"].notna().all()
+        assert len(output) == 336
+        assert (output["timestamp"].diff().dropna() == pd.Timedelta(hours=1)).all()
+
+    @mock.patch("src.ingestion.main.download_entsoe_data")
+    @mock.patch("src.ingestion.main.load_config")
+    def test_short_hourly_gap_imputed_at_daily_resolution(
+        self, mock_load_config, mock_download, tmp_path
+    ):
+        """Positive: a 2-hour gap is imputed hourly, not judged in days."""
+        timestamps = pd.date_range("2024-01-01", periods=48, freq="h", tz="UTC")
+        df = pd.DataFrame({"timestamp": timestamps, "price_eur_mwh": 50.0})
+        mock_download.return_value = df.drop(index=[10, 11]).reset_index(drop=True)
+        mock_load_config.return_value = self._cfg(tmp_path, "daily")
+
+        main()
+
+        output = pd.read_csv(tmp_path / "raw" / "entsoe_prices.csv")
+        assert len(output) == 48
+        assert int(output["is_imputed"].sum()) == 2
+
+
+class TestQuarterHourNormalisation:
+    """``normalise_to_hourly`` — 15-minute MTU data becomes hourly means."""
+
+    def test_quarter_hours_averaged(self, caplog):
+        """Positive: four quarter-hours collapse into their hourly mean."""
+        ts = pd.date_range("2025-10-01", periods=8, freq="15min", tz="UTC")
+        df = pd.DataFrame(
+            {"timestamp": ts, "price_eur_mwh": [1.0, 2.0, 3.0, 4.0, 5, 5, 5, 5]}
+        )
+        with caplog.at_level(logging.WARNING, logger="src.ingestion.validation"):
+            out = normalise_to_hourly(df)
+        assert list(out["timestamp"]) == [ts[0], ts[4]]
+        assert list(out["price_eur_mwh"]) == pytest.approx([2.5, 5.0])
+        assert "sub-hourly" in caplog.text.lower()
+
+    def test_hourly_passthrough(self, sample_df):
+        """Negative: hourly data is returned unchanged (same object)."""
+        assert normalise_to_hourly(sample_df) is sample_df
+
+    def test_mixed_resolution_tail(self):
+        """Positive: hourly history + quarter-hour tail -> one row per hour."""
+        hourly = pd.date_range("2025-09-30 22:00", periods=2, freq="h", tz="UTC")
+        quarter = pd.date_range("2025-10-01", periods=4, freq="15min", tz="UTC")
+        df = pd.DataFrame(
+            {
+                "timestamp": hourly.append(quarter),
+                "price_eur_mwh": [10.0, 20.0, 1.0, 2.0, 3.0, 4.0],
+            }
+        )
+        out = normalise_to_hourly(df)
+        assert len(out) == 3
+        assert out["price_eur_mwh"].iloc[-1] == pytest.approx(2.5)
+
+
+class TestPlausibility:
+    """Plausibility checks in ``validate_entsoe_data``."""
+
+    def test_custom_target_col_validated(self, sample_df, sample_config_stage2):
+        """Positive: the configured target column name is honoured."""
+        data = sample_config_stage2.data.model_copy(update={"target_col": "px"})
+        df = sample_df.rename(columns={"price_eur_mwh": "px"})
+        assert validate_entsoe_data(df, data) is True
+
+    def test_custom_target_col_missing_raises(self, sample_df, sample_config_stage2):
+        """Negative: a missing configured target column fails."""
+        data = sample_config_stage2.data.model_copy(update={"target_col": "px"})
+        with pytest.raises(ValueError, match="px"):
+            validate_entsoe_data(sample_df, data)
+
+    @pytest.mark.parametrize("price", [-600.0, 6000.0])
+    def test_extreme_prices_pass(self, sample_df, sample_config_stage2, price):
+        """Positive: prices are not range-checked (SDAC limits move)."""
+        df = sample_df.copy()
+        df.loc[3, "price_eur_mwh"] = price
+        assert validate_entsoe_data(df, sample_config_stage2.data) is True
+
+    @pytest.mark.parametrize("col", ["load_mw", "wind_mw"])
+    def test_negative_physical_quantity_raises(
+        self, sample_df, sample_config_stage2, col
+    ):
+        """Negative: load / generation can never be negative."""
+        df = sample_df.copy()
+        df[col] = 100.0
+        df.loc[2, col] = -1.0
+        with pytest.raises(ValueError, match=col):
+            validate_entsoe_data(df, sample_config_stage2.data)
+
+    def test_non_numeric_generation_raises(self, sample_df, sample_config_stage2):
+        """Negative: generation columns must be numeric, like load_mw."""
+        df = sample_df.copy()
+        df["coal_mw"] = "lots"
+        with pytest.raises(ValueError, match="coal_mw"):
+            validate_entsoe_data(df, sample_config_stage2.data)
 
 
 # ---------------------------------------------------------------------------
-# main — manifest hash provenance (review point 9)
+# main — manifest hash provenance
 # ---------------------------------------------------------------------------
 class TestMainHashProvenance:
-    """main() must persist the on-disk SHA256 in the manifest (review point 9).
+    """main() must persist the on-disk SHA256 in the manifest.
 
     save_raw_data returns the SHA256 of the on-disk CSV and main() passes it
     to write_manifest, so the manifest and the logged summary come from the
-    same source. Each link was previously tested in isolation
+    same source. Each link is also tested in isolation
     (test_sha256_matches_file, test_logged_sha256_matches_file,
     test_manifest_uses_provided_sha256); this class verifies the full
     provenance chain end-to-end through main(), which is what automation

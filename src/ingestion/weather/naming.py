@@ -1,8 +1,7 @@
-"""
-ingestion/weather/naming.py — Weather feature column naming contract.
+"""ingestion/weather/naming.py — Weather feature column naming contract.
 
 Weather columns are always named ``{location}__{variable}`` (e.g.
-``warsaw__temperature_2m``), Workstream 3 decision D9:
+``warsaw__temperature_2m``):
 
 - the double underscore is unambiguous to parse — Open-Meteo variable
   names contain only single underscores;
@@ -14,7 +13,7 @@ Weather columns are always named ``{location}__{variable}`` (e.g.
 
 Flat strings are a hard requirement: XGBoost, MLflow, the serving API,
 and ``feature_schema.json`` all assume string feature names (MultiIndex
-columns were rejected — decision D9).
+columns are not used).
 """
 
 import pandas as pd

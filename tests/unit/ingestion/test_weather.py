@@ -1,11 +1,10 @@
-"""
-Unit tests for the weather ingestion package (Workstream 3).
+"""Unit tests for the weather ingestion package.
 
 Covers the naming contract (``weather.naming``), the Open-Meteo client
 with retries (``weather.openmeteo``, network fully mocked), the synthetic
 generator (``weather.synthetic``), cache orchestration and the
-source-consistency policy (``weather.cache``, decision D7), and the
-UTC-safe merge (``weather.merge``, decisions D5/D6/D9/D10).
+source-consistency policy (``weather.cache``), and the UTC-safe merge
+(``weather.merge``).
 """
 
 import json
@@ -78,7 +77,7 @@ def _archive_payload(frame: pd.DataFrame) -> dict:
 
 
 class TestNaming:
-    """The ``{location}__{variable}`` contract (decision D9)."""
+    """The ``{location}__{variable}`` contract."""
 
     def test_feature_name_format(self):
         assert weather_feature_name("temperature_2m", "warsaw") == (
@@ -213,7 +212,7 @@ class TestDownloadWeather:
 
 
 class TestSyntheticWeather:
-    """Deterministic, plausible synthetic frames (decision D7)."""
+    """Deterministic, plausible synthetic frames."""
 
     def test_deterministic(self):
         first = generate_synthetic_weather(START, END, ["warsaw"], VARIABLES)
@@ -259,7 +258,7 @@ class TestSyntheticWeather:
 
 
 class TestIngestWeatherCache:
-    """Cache orchestration: hits, misses, and source policy (D3/D7)."""
+    """Cache orchestration: hits, misses, and source policy."""
 
     @mock.patch("src.ingestion.weather.cache.download_weather")
     def test_downloads_and_writes_cache_and_manifest(
@@ -290,6 +289,34 @@ class TestIngestWeatherCache:
         ingest_weather(_weather_cfg(), tmp_path, START, END)
 
         assert mock_download.call_count == 1
+
+    @mock.patch("src.ingestion.weather.cache.download_weather")
+    def test_cache_hit_reports_source(self, mock_download, tmp_path):
+        """Positive: a cache hit still reports its source to the caller."""
+        mock_download.return_value = _weather_frame()
+        _, first = ingest_weather(_weather_cfg(), tmp_path, START, END)
+        _, second = ingest_weather(_weather_cfg(), tmp_path, START, END)
+        assert mock_download.call_count == 1
+        assert second == first
+        assert second["warsaw"] != SOURCE_SYNTHETIC
+
+    @mock.patch("src.ingestion.weather.cache.download_weather")
+    def test_cached_synthetic_mixed_with_real_is_rejected(
+        self, mock_download, tmp_path
+    ):
+        """Negative: cached synthetic weather + real ENTSO-E fails the gate.
+
+        A cache hit must report its source, or this mix would pass.
+        """
+        mock_download.side_effect = RuntimeError("API down")
+        cfg = _weather_cfg(allow_synthetic=True)
+        ingest_weather(cfg, tmp_path, START, END)  # writes a synthetic cache
+        _, sources = ingest_weather(cfg, tmp_path, START, END)  # cache hit
+        assert sources == {"warsaw": SOURCE_SYNTHETIC}
+        with pytest.raises(RuntimeError, match="mixes real and synthetic"):
+            ensure_consistent_sources(
+                {"entsoe": "entsoe", **{f"weather/{k}": v for k, v in sources.items()}}
+            )
 
     @mock.patch("src.ingestion.weather.cache.download_weather")
     def test_range_beyond_cache_triggers_redownload(
@@ -343,7 +370,7 @@ class TestIngestWeatherCache:
 
 
 class TestLoadWeatherCache:
-    """Strict cache reader: presence, source policy, coverage (D2/D7)."""
+    """Strict cache reader: presence, source policy, coverage."""
 
     def _seed_cache(self, tmp_path, source="open-meteo"):
         frame = _weather_frame()
@@ -393,7 +420,7 @@ class TestLoadWeatherCache:
 
 
 class TestMergeWeather:
-    """UTC-safe merge: alignment, NaN policy, naming, guards (D5/D6/D9)."""
+    """UTC-safe merge: alignment, NaN policy, naming, guards."""
 
     def test_aligns_naive_price_and_aware_weather(self):
         price = pd.DataFrame(
@@ -409,7 +436,7 @@ class TestMergeWeather:
         assert len(merged) == len(price)
         assert "warsaw__temperature_2m" in merged.columns
         assert "warsaw__wind_speed_100m" in merged.columns
-        # The merge normalizes both join keys to tz-aware UTC (decision D5),
+        # The merge normalizes both join keys to tz-aware UTC,
         # so the output timestamp is always tz-aware even when the price
         # frame was tz-naive — this is required by get_split_masks downstream.
         assert str(merged["timestamp"].dt.tz) == "UTC"
@@ -469,7 +496,7 @@ class TestMergeWeather:
 
 
 class TestEnsureConsistentSources:
-    """The source-consistency gate (decision D7)."""
+    """The source-consistency gate."""
 
     def test_all_synthetic_passes(self):
         ensure_consistent_sources({"entsoe": "synthetic", "w": "synthetic"})

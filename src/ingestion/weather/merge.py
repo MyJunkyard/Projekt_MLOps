@@ -1,10 +1,8 @@
-"""
-ingestion/weather/merge.py — UTC-safe weather merge into the price frame.
+"""ingestion/weather/merge.py — UTC-safe weather merge into the price frame.
 
-Alignment layer between acquisition and featurisation (Workstream 3,
-decisions D5/D6/D9/D10): normalizes both join keys to tz-aware UTC,
-renames weather columns to the ``{location}__{variable}`` contract, and
-left-joins one location's weather onto the price frame.
+Alignment layer between acquisition and featurisation: normalizes both join
+keys to tz-aware UTC, renames weather columns to the ``{location}__{variable}``
+contract, and left-joins one location's weather onto the price frame.
 """
 
 import logging
@@ -28,7 +26,7 @@ def _as_utc_aware(series: pd.Series) -> pd.Series:
 
     Both the featurise input frame (parsed from CSV, tz-aware UTC) and the
     weather frames (tz-aware UTC internally) are normalized to a single
-    representation so the join key is unambiguous (decision D5, revised).
+    representation so the join key is unambiguous.
     Naive values are assumed to already be UTC (project convention — no DST
     handling) and are localized to UTC. The output is always tz-aware UTC,
     consistent with the rest of the pipeline (``get_split_masks`` in
@@ -46,12 +44,11 @@ def merge_weather(
 ) -> pd.DataFrame:
     """Left-join one location's weather onto the price frame by UTC time.
 
-    Weather columns are renamed to ``{location}__{variable}`` (decision
-    D9). Missing weather hours produce NaN rows (count INFO-logged) that
-    the featurise stage's ``dropna()`` later removes (decision D6). If a
-    ``wind_mw`` column is present (Workstream 4+), the
-    ``wind_speed_100m``/``wind_mw`` correlation is logged as a
-    timezone/merge sanity check (decision D10).
+    Weather columns are renamed to ``{location}__{variable}``. Missing
+    weather hours produce NaN rows (count INFO-logged) that the downstream
+    NaN policy drops. If a ``wind_mw`` column is present (generation mix
+    enabled), the ``wind_speed_100m``/``wind_mw`` correlation is logged as
+    a timezone/merge sanity check.
 
     Args:
         price_df: Price/load frame with a ``timestamp`` column (tz-aware
@@ -111,8 +108,8 @@ def merge_weather(
             location,
         )
 
-    # Sanity check (decision D10): meaningful wind correlation is expected
-    # once real generation data (Workstream 4) is present; near-zero means
+    # Sanity check: meaningful wind correlation is expected when real
+    # generation data is present; near-zero means
     # the weather merge is likely misaligned.
     wind_columns = select_weather_columns(merged, variable="wind_speed_100m")
     if "wind_mw" in merged.columns and wind_columns:

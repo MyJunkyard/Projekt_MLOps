@@ -1,19 +1,19 @@
-"""
-ingestion/entsoe.py — ENTSO-E data acquisition.
+"""ingestion/entsoe.py — ENTSO-E data acquisition.
 
 Downloads day-ahead prices, actual load, and actual generation per type
 for the Polish (PL) bidding zone from the ENTSO-E Transparency Platform
 via the entsoe-py client. Falls back to synthetic data generation when
 no API key is available.
 
-Workstream 4 (generation mix) — deployment-leakage note: the actual
+Generation mix — deployment-leakage note: the actual
 generation per type is only published with a real-time lag (~1h). The
 raw ``{source}_mw`` columns stored here are therefore **aligned to
 their availability** by the featurise stage (``features.availability_lags``
 → ``{source}_mw_lag{L}h``) before they can become model features; the
-raw current-hour values never reach ``features.parquet``. The ENTSO-E
-day-ahead generation *forecast* is the Stage 4 alternative (EXP-005)
-for a like-for-like comparison of forecast- vs. lagged-actual features.
+raw current-hour values never reach the feature superset.
+
+TODO: download the ENTSO-E day-ahead generation *forecast* as an alternative
+to the lagged actuals, for a like-for-like comparison (EXP-005).
 """
 
 import json
@@ -56,8 +56,8 @@ _GENERATION_MANIFEST_NAME = "manifest.json"
 class InvalidBiddingZoneError(ValueError):
     """Configured ``data.entsoe.bidding_zone`` is not a valid ENTSO-E Area.
 
-    Subclasses ``ValueError`` so existing ``except ValueError`` fallback
-    paths keep matching, while letting callers distinguish a config error
+    Subclasses ``ValueError`` so generic ``except ValueError`` fallback
+    paths match it, while letting callers distinguish a config error
     (must never fall back to synthetic data) from a missing API key via
     ``except InvalidBiddingZoneError`` before the generic handler.
     """
@@ -66,8 +66,8 @@ class InvalidBiddingZoneError(ValueError):
 class MissingApiKeyError(ValueError):
     """No usable ENTSO-E API key found for the current runtime.
 
-    Subclasses ``ValueError`` so existing ``except ValueError`` handlers
-    keep matching, while letting callers trigger the synthetic-data
+    Subclasses ``ValueError`` so generic ``except ValueError`` handlers
+    match it, while letting callers trigger the synthetic-data
     fallback *only* for this cause. Query/network failures raise plain
     ``ValueError`` and must never fall back to synthetic data — silently
     fabricating training data on a transient outage would poison runs.
@@ -195,7 +195,7 @@ def _entsoe_query_bounds(
     UTC end-to-end. Naive inputs are assumed to already be UTC.
     """
     if start is None:
-        # Config dates are calendar days in UTC (old behavior): midnight UTC,
+        # Config dates are calendar days in UTC: midnight UTC,
         # expressed in the area tz (== 01:00 Warsaw in winter).
         query_start = pd.Timestamp(default_start, tz="UTC").tz_convert(area_tz)
     else:
@@ -321,7 +321,7 @@ def generate_synthetic_data(
         seed: Random seed for reproducibility.
         include_load: Whether to also generate a synthetic ``load_mw`` column.
         include_generation: Whether to also generate synthetic
-            ``{source}_mw`` generation columns (Workstream 4) so the
+            ``{source}_mw`` generation columns so the
             fallback stays schema-compatible with generation-mix runs.
         generation_sources: Sources to generate when
             ``include_generation`` is true; defaults to all known sources.
@@ -461,8 +461,8 @@ def download_entsoe_data(entsoe: EntsoeConfig) -> pd.DataFrame:
     # ingest_generation_mix() (min/max) never carries a mixed offset.
     df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
 
-    # Download actual load and merge it as a load_mw column (review point 3:
-    # the result is no longer discarded). Gated by include_load.
+    # Download actual load and merge it as a load_mw column. Gated by
+    # include_load.
     if entsoe.include_load:
         logger.debug("Downloading ENTSO-E actual load for zone %s", bidding_zone)
         try:
@@ -502,7 +502,7 @@ def download_entsoe_data(entsoe: EntsoeConfig) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# Generation mix (Workstream 4)
+# Generation mix
 # ---------------------------------------------------------------------------
 
 

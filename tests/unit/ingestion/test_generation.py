@@ -1,5 +1,4 @@
-"""
-Unit tests for the generation-mix ingestion (Workstream 4).
+"""Unit tests for the generation-mix ingestion.
 
 Covers ``map_generation_sources`` (PSR-type → ``{source}_mw`` mapping,
 MultiIndex flattening, missing-source NaN policy), the year-chunked

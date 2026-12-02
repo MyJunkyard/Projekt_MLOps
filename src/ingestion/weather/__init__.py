@@ -1,5 +1,4 @@
-"""
-ingestion/weather/ — Open-Meteo historical weather acquisition.
+"""ingestion/weather/ — Open-Meteo historical weather acquisition.
 
 Submodules (role-based, mirroring the project's package structure):
 
@@ -16,18 +15,19 @@ Policies (see ``docs/stage3_ws3_design_decisions.md``):
 
 - **Timestamps** are tz-aware UTC inside this package; the featurise
   input frame may be tz-naive, so the merge normalizes both join keys to
-  naive UTC instants (decision D5).
+  tz-aware UTC instants.
 - **Missing weather** becomes NaN rows (count INFO-logged); the
-  featurise stage's ``dropna()`` removes them (decision D6).
+  downstream NaN policy drops them.
 - **Synthetic data** is never generated automatically: a failed download
   raises unless ``features.weather.allow_synthetic`` is true, synthetic
   frames are marked ``source="synthetic"`` in the manifest, and
-  :func:`load_weather_cache` refuses them unless that flag is set
-  (decision D7).
-- **Leakage note (Stage 5 TODO):** historical (actual) weather is
-  legitimate for training, but a deployed forecaster needs *forecast*
-  weather at inference time. At serving, weather features must come from
-  a forecast API, not this historical archive.
+  :func:`load_weather_cache` refuses them unless that flag is set.
+- **Leakage note:** historical (actual) weather is legitimate for
+  training, but a deployed forecaster needs *forecast* weather at
+  inference time.
+
+TODO: Stage 5 - at serving, take weather features from a forecast API, not
+this historical archive.
 """
 
 from src.ingestion.weather.cache import ingest_weather, load_weather_cache
