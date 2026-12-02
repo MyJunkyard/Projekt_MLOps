@@ -1,5 +1,4 @@
-"""
-Unit tests — common/superset.py (paths, manifest, materialisation hash).
+"""Unit tests — common/superset.py (paths, manifest, materialisation hash).
 
 Coverage: path derivation, manifest write/read round-trip, corrupt-manifest
 handling, and the materialisation-hash scope (it must not depend on
@@ -15,6 +14,7 @@ import pandas as pd
 from src.common.superset import (
     build_manifest,
     compute_materialisation_hash,
+    existing_manifest_path,
     read_manifest,
     superset_paths,
     write_manifest,
@@ -53,7 +53,10 @@ class TestSupersetPaths:
         paths = superset_paths(cfg)
         assert paths.parquet == tmp_path / "superset" / "features_hourly.parquet"
         assert paths.schema == tmp_path / "superset" / "features_hourly_schema.json"
-        assert paths.manifest == tmp_path / "superset" / "manifest.json"
+        assert paths.manifest == (
+            tmp_path / "superset" / "features_hourly_manifest.json"
+        )
+        assert paths.legacy_manifest == tmp_path / "superset" / "manifest.json"
 
     def test_resolution_changes_filename(self, tmp_path):
         hourly = superset_paths(_minimal_cfg(tmp_path, "hourly"))
@@ -120,3 +123,82 @@ class TestMaterialisationHash:
             }
         )
         assert compute_materialisation_hash(cfg) == compute_materialisation_hash(cfg2)
+
+
+def _write_frame_and_schema(paths):
+    """Materialise a tiny parquet + schema sidecar at ``paths``."""
+    from src.common.schema import schema_from_dataframe
+
+    paths.ensure_dir()
+    frame = pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01", periods=5, freq="h", tz="UTC"),
+            "price_eur_mwh": [1.0, 2.0, 3.0, 4.0, 5.0],
+        }
+    )
+    frame.to_parquet(paths.parquet, index=False)
+    schema_from_dataframe(frame, target_col="price_eur_mwh").save(paths.schema)
+
+
+class TestLegacyManifestFallback:
+    """A pre per-resolution ``manifest.json`` is read only when it matches."""
+
+    def test_matching_legacy_manifest_is_read(self, tmp_path, caplog):
+        """Positive: an hourly legacy manifest serves the hourly superset."""
+        cfg = _minimal_cfg(tmp_path)
+        paths = superset_paths(cfg)
+        _write_frame_and_schema(paths)
+        manifest = build_manifest(paths, cfg, raw_csv_path=None)
+        paths.legacy_manifest.write_text(
+            manifest.model_dump_json(), encoding="utf-8"
+        )
+        assert not paths.manifest.exists()
+        with caplog.at_level(logging.WARNING, logger="src.common.superset"):
+            loaded = read_manifest(paths)
+        assert loaded is not None and loaded.resolution == "hourly"
+        assert any("legacy" in r.message.lower() for r in caplog.records)
+
+    def test_other_resolution_legacy_manifest_ignored(self, tmp_path):
+        """Negative: an hourly legacy manifest never describes the daily one."""
+        hourly_cfg = _minimal_cfg(tmp_path, "hourly")
+        hourly_paths = superset_paths(hourly_cfg)
+        _write_frame_and_schema(hourly_paths)
+        hourly_paths.legacy_manifest.write_text(
+            build_manifest(hourly_paths, hourly_cfg, raw_csv_path=None)
+            .model_dump_json(),
+            encoding="utf-8",
+        )
+        daily_paths = superset_paths(_minimal_cfg(tmp_path, "daily"))
+        assert existing_manifest_path(daily_paths) is None
+        assert read_manifest(daily_paths) is None
+
+    def test_per_resolution_manifest_wins(self, tmp_path):
+        """Positive: the per-resolution file is preferred over the legacy one."""
+        cfg = _minimal_cfg(tmp_path)
+        paths = superset_paths(cfg)
+        _write_frame_and_schema(paths)
+        write_manifest(paths, build_manifest(paths, cfg, raw_csv_path=None))
+        paths.legacy_manifest.write_text("{corrupt", encoding="utf-8")
+        assert existing_manifest_path(paths) == paths.manifest
+
+
+class TestSupersetHashKeys:
+    """The hashed keys must all be real ``FeaturesConfig`` fields."""
+
+    def test_keys_are_features_config_fields(self):
+        """Positive: no phantom key (e.g. the removed 'rolling')."""
+        from src.common.superset import _MATERIALISATION_KEYS
+        from src.config.models import FeaturesConfig
+
+        assert set(_MATERIALISATION_KEYS) <= set(FeaturesConfig.model_fields)
+        assert "select" not in _MATERIALISATION_KEYS
+
+    def test_rolling_window_change_changes_hash(self, tmp_path):
+        """Negative: rolling windows (under lags) still invalidate the cache."""
+        a = PipelineConfig.model_validate(
+            {**_base_data(tmp_path), "features": {"lags": {"rolling_windows": [24]}}}
+        )
+        b = PipelineConfig.model_validate(
+            {**_base_data(tmp_path), "features": {"lags": {"rolling_windows": [48]}}}
+        )
+        assert compute_materialisation_hash(a) != compute_materialisation_hash(b)

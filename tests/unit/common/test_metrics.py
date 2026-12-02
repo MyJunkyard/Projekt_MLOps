@@ -1,10 +1,8 @@
-"""
-Unit tests for src/common/metrics.py — the Stage-4 metric set (WS7 step 1).
+"""Unit tests for src/common/metrics.py — the metric set.
 
-Pins the contract in docs/stage4_ws7_implementation_plan.md §4.1/§5:
-sMAPE bounded and finite on zero targets, rMAE on the evaluation window,
-MASE in-sample, actionable raises instead of NaN, and the removed MAPE
-vocabulary failing loudly. The MAPE-era tests live in git history.
+Pins the metric contract: sMAPE bounded and finite on zero targets, rMAE on
+the evaluation window, MASE in-sample, actionable raises instead of NaN, and
+the unsupported MAPE name failing loudly.
 """
 
 import numpy as np
@@ -14,7 +12,7 @@ from src.common.metrics import SUPPORTED, compute_metrics
 
 
 class TestComputeMetrics:
-    """Basic metrics + the Stage-4 additions."""
+    """Basic metrics + the scaled ones."""
 
     @pytest.mark.parametrize(
         "metric,expected",
@@ -38,7 +36,7 @@ class TestComputeMetrics:
 
 
 class TestSMAPE:
-    """sMAPE: bounded in [0, 200], denominator-epsilon, no dropped rows (G8)."""
+    """sMAPE: bounded in [0, 200], denominator-epsilon, no dropped rows."""
 
     def test_bounded_in_0_200(self):
         """Positive: sign-flipped forecasts sit at the 200 % ceiling."""
@@ -90,12 +88,12 @@ class TestRMAE:
             compute_metrics([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], ["rmae"])
 
     def test_window_shorter_than_naive_raises(self):
-        """Negative (G9): window <= period raises instead of emitting NaN."""
+        """Negative: window <= period raises instead of emitting NaN."""
         with pytest.raises(ValueError, match="longer than naive_period"):
             compute_metrics([1.0, 2.0], [1.0, 2.0], ["rmae"], naive_period=2)
 
     def test_zero_denominator_raises(self):
-        """Negative: a constant window makes rMAE undefined (G9)."""
+        """Negative: a constant window makes rMAE undefined."""
         with pytest.raises(ValueError, match="undefined"):
             compute_metrics(
                 [5.0, 5.0, 5.0], [1.0, 2.0, 3.0], ["rmae"], naive_period=1
@@ -120,7 +118,7 @@ class TestMASE:
         assert value == pytest.approx(2.0 / 3.0)
 
     def test_requires_y_train_and_naive_period(self):
-        """Negative: both inputs are mandatory (D2)."""
+        """Negative: both inputs are mandatory."""
         y = [1.0, 2.0, 3.0]
         with pytest.raises(ValueError, match="y_train"):
             compute_metrics(y, y, ["mase"], naive_period=1)
@@ -128,7 +126,7 @@ class TestMASE:
             compute_metrics(y, y, ["mase"], y_train=[1.0, 2.0, 3.0, 4.0])
 
     def test_train_shorter_than_naive_raises(self):
-        """Negative (G9): degenerate in-sample window raises."""
+        """Negative: degenerate in-sample window raises."""
         with pytest.raises(ValueError, match="longer than naive_period"):
             compute_metrics(
                 [1.0, 2.0],
@@ -140,28 +138,28 @@ class TestMASE:
 
 
 class TestRemovedAndUnknownMetrics:
-    """D1: removed/unknown names fail loudly, never silently."""
+    """Unsupported/unknown names fail loudly, never silently."""
 
     def test_mape_raises_naming_the_reason(self):
-        """Negative: 'mape' raises and the message says why it is gone."""
+        """Negative: 'mape' raises and the message says why."""
         with pytest.raises(ValueError, match="mape"):
             compute_metrics([1.0, 2.0], [1.0, 2.0], ["mape"])
 
     def test_unknown_metric_raises(self):
-        """Negative: a typo raises instead of being skipped (old contract)."""
+        """Negative: a typo raises instead of being skipped."""
         with pytest.raises(ValueError, match="not_a_metric"):
             compute_metrics([1.0, 2.0], [1.0, 2.0], ["not_a_metric"])
 
-    def test_supported_set_is_the_stage4_vocabulary(self):
-        """Contract: the module set matches the Stage-4 metric vocabulary."""
+    def test_supported_set_is_the_metric_vocabulary(self):
+        """Contract: the module set matches the metric vocabulary."""
         assert SUPPORTED == {"mae", "rmse", "smape", "rmae", "mase", "r2"}
 
 
 class TestAdversarialTargets:
-    """§0.5 data realities: negative prices and near-zero targets (G8)."""
+    """Data realities: negative prices and near-zero targets."""
 
     def test_all_metrics_finite_on_negatives_and_near_zeros(self):
-        """Positive: every Stage-4 metric stays finite on hard targets."""
+        """Positive: every metric stays finite on hard targets."""
         y_true = np.array([-20.0, 0.0, 1e-9, 5.0, 100.0])
         y_pred = np.array([-18.0, 0.5, -1e-9, 4.0, 90.0])
         result = compute_metrics(

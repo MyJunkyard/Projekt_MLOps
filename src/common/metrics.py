@@ -1,25 +1,20 @@
-"""
-common/metrics.py — Regression metric computation (Stage-4 metric set).
+"""common/metrics.py — Regression metric computation.
 
-Rewritten in WS7 step 1 for the Stage-4 metric contract
-(``docs/metrics_research.md``; ``docs/stage4_ws7_implementation_plan.md``
-§4.1). The Stage-2/3 implementation — including MAPE and its
-``y_true != 0`` mask — is gone (parent-plan D9): MAPE explodes on the
-near-zero and negative electricity prices this pipeline scores, and no
-window guard can rescue it.
+The metric set is documented in ``docs/metrics_research.md``. MAPE is not
+supported: it explodes on the near-zero and negative electricity prices this
+pipeline scores, and no window guard can rescue it.
 
-Contract (WS7 local D1/D2):
+Contract:
 
 - ``compute_metrics(y_true, y_pred, metrics_list, *, y_train=None,
-  naive_period=None)`` — the keyword-only additions are backward
-  compatible; existing positional call sites keep working.
+  naive_period=None)`` — the window inputs are keyword-only.
 - Unknown names (``mape`` included) **raise** ``ValueError`` instead of
   being silently skipped — a typo must never read as "metric omitted".
 - ``rmae`` requires ``naive_period``; ``mase`` requires ``y_train`` *and*
   ``naive_period``; a window no longer than the period raises instead of
-  emitting ``NaN`` (parent G9).
-- Rows are never dropped: sMAPE floors the *denominator* only (parent
-  G8), so near-zero targets stay finite instead of being masked out.
+  emitting ``NaN``.
+- Rows are never dropped: sMAPE floors the *denominator* only, so
+  near-zero targets stay finite instead of being masked out.
 """
 
 from collections.abc import Sequence
@@ -37,7 +32,7 @@ SUPPORTED: frozenset[str] = frozenset(
 )
 
 #: Denominator floor for sMAPE. Keeps the metric finite when both
-#: ``y_true`` and ``y_pred`` are ~0 without masking any row (G8).
+#: ``y_true`` and ``y_pred`` are ~0 without masking any row.
 _EPS = 1e-12
 
 
@@ -75,12 +70,12 @@ def compute_metrics(
 
     Raises:
         ValueError: If any requested name is not in ``SUPPORTED`` (the
-            message names the supported set and why ``mape`` is gone); if
+            message names the supported set and why ``mape`` is not); if
             ``rmae`` is requested without ``naive_period``; if ``mase`` is
             requested without ``y_train``/``naive_period``; or if a
             window is no longer than ``naive_period`` (or its seasonal
             denominator is exactly 0), where the metric would otherwise
-            be undefined (parent G9 — actionable error, never ``NaN``).
+            be undefined (an actionable error, never ``NaN``).
     """
     y_true = np.asarray(y_true, dtype=float)
     y_pred = np.asarray(y_pred, dtype=float)
@@ -89,7 +84,7 @@ def compute_metrics(
     if unknown:
         raise ValueError(
             f"Unsupported metric(s) {unknown}. Supported metrics: "
-            f"{sorted(SUPPORTED)}. Note: 'mape' was removed in WS7 — it "
+            f"{sorted(SUPPORTED)}. Note: 'mape' is not supported — it "
             "explodes on near-zero/negative electricity prices "
             "(docs/metrics_research.md §2)."
         )
@@ -121,8 +116,7 @@ def compute_metrics(
                 raise ValueError(
                     f"rmae requires an evaluation window longer than "
                     f"naive_period={naive_period} (got {len(y_true)} "
-                    "rows) — the seasonal-naive denominator would be empty "
-                    "(parent G9)."
+                    "rows) — the seasonal-naive denominator would be empty."
                 )
             # Denominator on the EVALUATION window (metrics_research §4.3):
             # the naive benchmark scored on the same rows as the model,
@@ -150,7 +144,7 @@ def compute_metrics(
                 raise ValueError(
                     f"mase requires y_train longer than naive_period="
                     f"{naive_period} (got {len(y_train_arr)} rows) — the "
-                    "in-sample denominator would be empty (parent G9)."
+                    "in-sample denominator would be empty."
                 )
             # In-sample seasonal-naive MAE: mean |y_t - y_{t-k}| over the
             # training window (lag-k differences, Hyndman-Koehler) — the

@@ -1,6 +1,6 @@
 """common/superset.py — paths, manifest, and staleness for the feature superset.
 
-WS0 (stage 4, scheme B): ``make featurise`` materialises ONE feature superset
+``make featurise`` materialises ONE feature superset
 covering every enabled feature block, retaining warm-up NaNs. Training and
 evaluation read it and apply a per-run ``features.select`` subset; neither
 stage may import the other, so the artifact contract lives here.
@@ -9,7 +9,11 @@ The superset directory holds three sibling files per resolution::
 
     {superset_dir}/features_hourly.parquet        <- the artifact
     {superset_dir}/features_hourly_schema.json    <- FeatureSchema sidecar
-    {superset_dir}/manifest.json                  <- hashes + provenance
+    {superset_dir}/features_hourly_manifest.json  <- hashes + provenance
+
+Each resolution has its own manifest, so a daily featurise cannot overwrite
+the hourly superset's provenance. A legacy shared ``manifest.json`` is
+accepted as a fallback, with a warning, when its ``resolution`` matches.
 
 All three are REQUIRED for training/evaluation. A missing file is an
 actionable error ("run ``make featurise``"), never a silent fallback — a
@@ -18,8 +22,8 @@ half-materialised superset must not train a model on the wrong columns.
 ``materialisation_hash`` fingerprints the configuration that defines WHAT the
 superset contains (target, resolution, feature toggles and windows). It
 deliberately excludes ``features.select``: editing an experiment selection
-must not invalidate the cache. The full ``params.yaml`` hash is still recorded
-as provenance (WS6 logs it to MLflow alongside the run).
+must not invalidate the cache. The full ``params.yaml`` hash is recorded as
+provenance (``training.registry`` logs it to MLflow alongside the run).
 
 Strict leaf like ``common/schema.py``: stdlib + pydantic only, so any package
 may import it without a layering question.
@@ -48,9 +52,11 @@ MODULE_LOGGER_NAME = "src.common.superset"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 #: Keys of ``features`` that change the superset content. ``select`` is
-#: excluded on purpose (see module docstring); ``weather.derivatives`` is
-#: excluded while it remains unimplemented (WS3), so wiring it up later does
-#: not retroactively invalidate supersets written before that workstream lands.
+#: excluded on purpose (see module docstring). Note: the whole ``weather``
+#: block is hashed, including the unimplemented ``weather.derivatives``
+#: sub-block, so editing it marks the superset stale even though the content
+#: does not change. Rolling windows live under ``lags.rolling_windows``.
+#: TODO: WS3 - the weather derivatives will change the content once built.
 _MATERIALISATION_KEYS = (
     "calendar",
     "weather",
@@ -58,9 +64,11 @@ _MATERIALISATION_KEYS = (
     "cross_border_flows",
     "availability_lags",
     "lags",
-    "rolling",
     "derivatives",
 )
+
+#: Legacy shared (not per-resolution) manifest file name.
+LEGACY_MANIFEST_NAME = "manifest.json"
 
 
 @dataclass(frozen=True)
@@ -70,12 +78,18 @@ class SupersetPaths:
     Attributes:
         parquet: The feature frame (identifier + target + all features).
         schema: ``FeatureSchema`` sidecar describing every column.
-        manifest: Hashes and provenance for the materialisation.
+        manifest: Hashes and provenance for the materialisation (written
+            per resolution).
+        resolution: The temporal resolution these paths belong to.
+        legacy_manifest: The legacy shared ``manifest.json``;
+            read only as a fallback when ``manifest`` is absent.
     """
 
     parquet: Path
     schema: Path
     manifest: Path
+    resolution: str = ""
+    legacy_manifest: Path | None = None
 
     def ensure_dir(self) -> None:
         """Create the superset directory (and parents) if missing."""
@@ -136,7 +150,9 @@ def superset_paths(cfg: PipelineConfig) -> SupersetPaths:
     return SupersetPaths(
         parquet=directory / f"{stem}.parquet",
         schema=directory / f"{stem}_schema.json",
-        manifest=directory / "manifest.json",
+        manifest=directory / f"{stem}_manifest.json",
+        resolution=cfg.temporal.resolution,
+        legacy_manifest=directory / LEGACY_MANIFEST_NAME,
     )
 
 
@@ -176,7 +192,7 @@ def compute_materialisation_hash(cfg: PipelineConfig) -> str:
 def build_manifest(
     paths: SupersetPaths,
     cfg: PipelineConfig,
-    config_path: str = "params.yaml",
+    config_path: str | None = None,
     raw_csv_path: Path | None = None,
 ) -> SupersetManifest:
     """Assemble a manifest for an already-written superset.
@@ -185,7 +201,8 @@ def build_manifest(
         paths: Paths of the materialised files (parquet and schema must
             already exist so their digests can be taken).
         cfg: Loaded pipeline configuration.
-        config_path: ``params.yaml`` location for the provenance hash.
+        config_path: Config file for the provenance hash (``None`` = the
+            active config).
         raw_csv_path: Raw price CSV to fingerprint when available.
 
     Returns:
@@ -236,12 +253,55 @@ def write_manifest(paths: SupersetPaths, manifest: SupersetManifest) -> None:
     )
 
 
+def _parse_manifest(path: Path) -> SupersetManifest | None:
+    """Parse one manifest file; ``None`` (with a WARNING) when corrupt."""
+    try:
+        return SupersetManifest.model_validate_json(path.read_text(encoding="utf-8"))
+    except (ValueError, OSError) as exc:  # pydantic ValidationError is a ValueError
+        logger.warning(
+            "Superset manifest %s is corrupt and will be ignored: %s", path, exc
+        )
+        return None
+
+
+def existing_manifest_path(paths: SupersetPaths) -> Path | None:
+    """The manifest file to read for this superset, if any.
+
+    The per-resolution manifest wins. Otherwise a legacy shared
+    ``manifest.json`` is used only when it parses and its ``resolution``
+    matches ``paths.resolution`` (it may belong to another resolution).
+
+    Args:
+        paths: Superset file paths.
+
+    Returns:
+        The manifest path, or ``None`` when no usable manifest exists.
+    """
+    if paths.manifest.exists():
+        return paths.manifest
+    legacy = paths.legacy_manifest
+    if legacy is None or not legacy.exists():
+        return None
+    parsed = _parse_manifest(legacy)
+    if parsed is None or parsed.resolution != paths.resolution:
+        return None
+    logger.warning(
+        "Using legacy superset manifest %s (resolution=%s); re-run "
+        "`make featurise` to write %s",
+        legacy,
+        parsed.resolution,
+        paths.manifest.name,
+    )
+    return legacy
+
+
 def read_manifest(paths: SupersetPaths) -> SupersetManifest | None:
     """Read the manifest, tolerating absence or corruption.
 
     Returns ``None`` (with a WARNING when the file exists but is broken) so
     callers can decide whether that is fatal. Training treats a missing
-    manifest as fatal; a stale one only warns.
+    manifest as fatal; a stale one only warns. Falls back to a matching
+    legacy ``manifest.json`` (see :func:`existing_manifest_path`).
 
     Args:
         paths: Superset file paths.
@@ -249,19 +309,8 @@ def read_manifest(paths: SupersetPaths) -> SupersetManifest | None:
     Returns:
         The parsed manifest, or ``None``.
     """
-    if not paths.manifest.exists():
-        return None
-    try:
-        return SupersetManifest.model_validate_json(
-            paths.manifest.read_text(encoding="utf-8")
-        )
-    except (ValueError, OSError) as exc:  # pydantic ValidationError is a ValueError
-        logger.warning(
-            "Superset manifest %s is corrupt and will be ignored: %s",
-            paths.manifest,
-            exc,
-        )
-        return None
+    path = existing_manifest_path(paths)
+    return None if path is None else _parse_manifest(path)
 
 
 def selection_summary(select: FeatureSelection | None, feature_names: list[str]) -> str:

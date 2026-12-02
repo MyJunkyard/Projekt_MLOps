@@ -1,9 +1,7 @@
-"""
-Unit tests for the common package — setup_logging and get_split_masks.
+"""Unit tests for the common package — setup_logging and get_split_masks.
 
 Config loading/validation tests live in ``tests/unit/config/``;
-``compute_metrics`` has its own module since WS7 in
-``tests/unit/common/test_metrics.py``.
+``compute_metrics`` is tested in ``tests/unit/common/test_metrics.py``.
 """
 
 import logging

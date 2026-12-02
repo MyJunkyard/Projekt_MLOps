@@ -1,5 +1,4 @@
-"""
-Unit tests for the column metadata registry (``common/schema.py``).
+"""Unit tests for the column metadata registry (``common/schema.py``).
 
 Covers ``ColumnSpec``/``FeatureSchema`` construction, lookups
 (``feature_names``/``select``), the drift guard

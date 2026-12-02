@@ -1,8 +1,6 @@
-"""
-common/splits.py — Train/val/test split-mask logic.
+"""common/splits.py — Train/val/test split-mask logic.
 
-Moved verbatim from ``utils.py`` (Workstream 0 module restructure): the
-chronological split policy has a single source of truth, shared by
+The chronological split policy has a single source of truth here, shared by
 featurisation, training, and evaluation.
 
 Takes the ``DataConfig`` sub-model (the narrowest config it consumes).

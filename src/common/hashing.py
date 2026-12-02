@@ -1,9 +1,7 @@
-"""
-common/hashing.py — Hash helpers for run provenance.
+"""common/hashing.py — Hash helpers for run provenance.
 
-Moved from ``train.py`` (Workstream 0 module restructure): the params
-hash is provenance metadata, not training logic. WS0 moved
-``get_git_commit_hash`` here as well so every stage (including
+The config hash, file digests and git commit hash are provenance metadata,
+not training logic. They live in ``common`` so every stage (including
 ``features``, which must not import ``training``) can record provenance.
 """
 
@@ -11,9 +9,11 @@ import hashlib
 import subprocess
 from pathlib import Path
 
+from src.config.loader import get_active_config_path
 
-def compute_params_hash(config_path: str = "params.yaml") -> str:
-    """Compute SHA256 hash of the params.yaml file.
+
+def compute_params_hash(config_path: str | None = None) -> str:
+    """Compute SHA256 hash of the active config file.
 
     The hash serves as a quick fingerprint for comparing runs — two runs
     with the same hash used identical configuration. For full reproducibility,
@@ -21,20 +21,21 @@ def compute_params_hash(config_path: str = "params.yaml") -> str:
     ``training.registry.log_to_mlflow``).
 
     Args:
-        config_path: Path to the params.yaml file.
+        config_path: Path to the config file; ``None`` = the active config
+            (``config.loader.get_active_config_path``).
 
     Returns:
         The SHA256 hex digest of the file contents, or "unknown" if the
         file does not exist.
     """
-    path_obj = Path(config_path)
+    path_obj = Path(get_active_config_path(config_path))
     if not path_obj.exists():
         return "unknown"
     return hashlib.sha256(path_obj.read_bytes()).hexdigest()
 
 
 def compute_sha256_file(path: str | Path) -> str:
-    """SHA256 hex digest of a file's bytes (WS0 superset provenance).
+    """Return the SHA256 hex digest of a file's bytes (superset provenance).
 
     Args:
         path: File to hash (superset parquet, schema sidecar, raw CSV...).
@@ -49,11 +50,15 @@ def compute_sha256_file(path: str | Path) -> str:
 
 
 def get_git_commit_hash() -> str:
-    """Get the current git commit hash, or 'unknown' if not in a git repo.
+    """Get the current git commit hash.
 
-    Moved here from ``training/loader.py`` (WS0): ``features`` records it
-    in the superset manifest and must not import ``training``.
-    ``training.loader.get_git_commit_hash`` re-exports this function.
+    ``features`` records it in the superset manifest and must not import
+    ``training``. ``training.loader.get_git_commit_hash`` re-exports this
+    function.
+
+    Returns:
+        The ``HEAD`` commit hash, or ``"unknown"`` outside a git repo or
+        when git is not installed.
     """
     try:
         result = subprocess.run(

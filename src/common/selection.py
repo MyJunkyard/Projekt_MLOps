@@ -1,15 +1,10 @@
 """common/selection.py — superset access, column selection, and per-subset dropna.
 
-WS4 (stage 4, step 0 / decision D4-h): the superset *read* path and the
-``features.select`` resolution lived in ``training/loader.py``, which forced the
-``evaluation`` package to import ``training`` (``evaluation.main`` for
-``open_superset``/``drop_selected_nan_rows``, ``evaluation.reporting`` for
-``resolve_selection``). WS4 adds the reverse edge — ``training.main`` calls the
-residual analysis in ``evaluation`` — so a bidirectional ``training ⇄
-evaluation`` package coupling was about to form. These functions are superset
-*data-access* primitives, not model-fitting, so they move here: ``common`` is the
-neutral home (the artifact *contract* already lives in ``common/superset.py``;
-this is its read/select counterpart).
+These functions are superset *data-access* primitives, not model fitting.
+``training.main`` calls the residual analysis in ``evaluation``, so they live
+in ``common`` to keep ``evaluation`` from importing ``training``. The artifact
+*contract* lives in ``common/superset.py``; this module is its read/select
+counterpart.
 
 ``training`` and ``evaluation`` both import from here; neither imports the other.
 ``common/superset.py`` is a strict stdlib+pydantic leaf, but this module reads
@@ -26,6 +21,7 @@ from src.common.schema import FeatureSchema
 from src.common.superset import (
     SupersetManifest,
     compute_materialisation_hash,
+    existing_manifest_path,
     read_manifest,
     superset_paths,
 )
@@ -148,7 +144,8 @@ def open_superset(cfg: PipelineConfig) -> tuple[pd.DataFrame, FeatureSchema]:
     paths = superset_paths(cfg)
     _require_superset_file(paths.parquet, "parquet")
     _require_superset_file(paths.schema, "schema sidecar")
-    _require_superset_file(paths.manifest, "manifest")
+    if existing_manifest_path(paths) is None:
+        _require_superset_file(paths.manifest, "manifest")
 
     frame = pd.read_parquet(paths.parquet)
     schema = FeatureSchema.from_file(paths.schema)

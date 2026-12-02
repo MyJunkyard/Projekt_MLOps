@@ -1,10 +1,7 @@
-"""
-common/logsetup.py — Logging setup shared by all pipeline modules.
+"""common/logsetup.py — Logging setup shared by all pipeline modules.
 
-Moved verbatim from ``utils.py`` (Workstream 0 module restructure): the
-role-separation argument applied to our own helpers — logging belongs in
-its own module. Named ``logsetup`` (not ``logging``) to avoid shadowing
-the stdlib module.
+Logging setup lives in its own module, apart from the pipeline code. Named
+``logsetup`` (not ``logging``) to avoid shadowing the stdlib module.
 
 Takes the ``LoggingConfig`` sub-model (the narrowest config it
 consumes).

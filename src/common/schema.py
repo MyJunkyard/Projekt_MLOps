@@ -1,5 +1,4 @@
-"""
-common/schema.py — Column metadata registry (``ColumnSpec``/``FeatureSchema``).
+"""common/schema.py — Column metadata registry (``ColumnSpec``/``FeatureSchema``).
 
 The structured counterpart to flat column names. Feature-engineering
 blocks *declare* what they produce as ``ColumnSpec`` records; the
@@ -269,7 +268,7 @@ def load_schema_or_none(path: str | Path) -> FeatureSchema | None:
     """Load a schema file, returning ``None`` (with a WARNING) on failure.
 
     Graceful-read helper for consumers that can operate without the
-    schema (backward compatibility with pre-WS4 parquets): a missing or
+    schema (e.g. parquets written without a sidecar): a missing or
     malformed file must never crash the caller.
 
     Args:
