@@ -1,5 +1,4 @@
-"""
-cli.py — Single entry point for all pipeline commands.
+"""cli.py — Single entry point for all pipeline commands.
 
 Usage: ``python -m src <command>`` with one of:
 
@@ -10,12 +9,21 @@ Usage: ``python -m src <command>`` with one of:
                   specific run via --run-id) (src.evaluation.main)
 - ``report``    — compare MLflow runs as a markdown table (src.evaluation.report)
 
+A global ``--config PATH`` (before the command) selects the config file
+for every stage — e.g. an experiment config under ``configs/`` — without
+touching ``params.yaml``. It is exported as ``$ENERGY_FORECAST_CONFIG``,
+which ``config.load_config()`` and the provenance hashes resolve.
+
 Pipeline order is expressed here (and in the Makefile), not in the
-directory tree. Extensible in later stages (``promote``).
+directory tree.
+
+TODO: add a ``promote`` command.
 """
 
 import argparse
+import os
 
+from src.config.loader import CONFIG_ENV_VAR
 from src.evaluation.main import main as evaluate_main
 from src.evaluation.report import main as report_main
 from src.features.main import main as featurise_main
@@ -28,6 +36,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="src",
         description="Energy price forecasting pipeline (MLOps project).",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        metavar="PATH",
+        help="Config YAML for this run (default: $ENERGY_FORECAST_CONFIG, "
+        "else params.yaml).",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
@@ -52,22 +67,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     report_parser = subparsers.add_parser(
-        "report", help="Compare MLflow runs as a markdown table (WS6)."
+        "report", help="Compare MLflow runs as a markdown table."
     )
     report_parser.add_argument(
         "--run-id", default=None, help="Report a single run (wins over filters)."
     )
     report_parser.add_argument(
-        "--series", default=None, help="Filter runs by the mlflow.series tag."
+        "--series", default=None, help="Filter runs by the series run tag."
     )
     report_parser.add_argument(
-        "--exp-id", default=None, help="Filter runs by the mlflow.exp_id tag."
+        "--exp-id", default=None, help="Filter runs by the exp_id run tag."
     )
     report_parser.add_argument(
         "--dm",
         action="store_true",
         default=None,
-        help="Compare runs to the DM reference run (WS7).",
+        help="Compare runs to the DM reference run.",
     )
     report_parser.add_argument(
         "--reference",
@@ -93,15 +108,22 @@ COMMANDS = {
 }
 
 
-def main() -> None:
-    """Parse the command line and dispatch to the selected stage's main().
+def main(argv: list[str] | None = None) -> None:
+    """Parse the command line and dispatch to the selected stage's entry point.
 
     ``evaluate`` and ``report`` are the only mains that take an optional
     ``run_id``; it is passed through as a keyword so the other stages keep
     their zero-arg signatures.
+
+    Args:
+        argv: Arguments to parse (default: ``sys.argv[1:]``).
     """
     parser = build_parser()
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.config:
+        if not os.path.isfile(args.config):
+            parser.error(f"--config file not found: {args.config}")
+        os.environ[CONFIG_ENV_VAR] = args.config
     if args.command == "evaluate":
         evaluate_main(run_id=args.run_id)
     elif args.command == "report":

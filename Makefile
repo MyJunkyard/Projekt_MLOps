@@ -23,6 +23,9 @@
 # RUN_ID / SERIES / EXP_ID let `make evaluate` and `make report` target a
 # specific run or a tagged subset (WS6). Empty by default: `make evaluate`
 # scores the champion alias, `make report` shows the whole experiment.
+# CONFIG selects the config file for every stage (e.g. an experiment config
+# under configs/) without copying it over params.yaml.
+CONFIG ?= params.yaml
 RUN_ID ?=
 SERIES ?=
 EXP_ID ?=
@@ -45,26 +48,26 @@ endif
 endif
 
 ingest: check-env
-	python -m src ingest
+	python -m src --config $(CONFIG) ingest
 
 featurise:
-	python -m src featurise
+	python -m src --config $(CONFIG) featurise
 
 train:
-	python -m src train
+	python -m src --config $(CONFIG) train
 
 evaluate:
-	python -m src evaluate $(if $(RUN_ID),--run-id $(RUN_ID))
+	python -m src --config $(CONFIG) evaluate $(if $(RUN_ID),--run-id $(RUN_ID))
 
 # --- Cross-run comparison (WS6): read the tracking store, print a table ---
 
 report:
-	python -m src report $(if $(RUN_ID),--run-id $(RUN_ID)) \
+	python -m src --config $(CONFIG) report $(if $(RUN_ID),--run-id $(RUN_ID)) \
 		$(if $(SERIES),--series $(SERIES)) $(if $(EXP_ID),--exp-id $(EXP_ID))
 
 # --- Cross-run DM comparison (WS7): candidate vs reference runs ---
 report-dm:
-	python -m src report --dm \
+	python -m src --config $(CONFIG) report --dm \
 		$(if $(CANDIDATE),--run-id $(CANDIDATE)) \
 		$(if $(REFERENCE),--reference $(REFERENCE)) \
 		$(if $(SERIES),--series $(SERIES)) $(if $(EXP_ID),--exp-id $(EXP_ID)) \
@@ -100,7 +103,7 @@ test:
 	pytest tests/ -v
 
 lint:
-	ruff check src/ tests/
+	ruff check src/ tests/ scripts/
 	mypy
 
 # --- Full pipeline ---
