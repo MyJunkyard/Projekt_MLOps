@@ -1,5 +1,4 @@
-"""
-Unit tests for the availability-alignment mechanism (Workstream 4).
+"""Unit tests for the availability-alignment mechanism.
 
 Covers ``features.main.align_availability`` (pure helper), the
 availability block in ``build_features`` (config gating, schema

@@ -1,5 +1,4 @@
-"""
-features/lags.py — Lag and rolling features of the target variable.
+"""features/lags.py — Lag and rolling features of the target variable.
 
 No-leakage contract (pinned by ``tests/unit/features/test_lags.py``):
 
@@ -11,12 +10,14 @@ No-leakage contract (pinned by ``tests/unit/features/test_lags.py``):
   and silently change the training data — the ordering is a regression
   test, not just a convention (see ``TestNoLeakageAcrossSplits``).
 
-Naming note: the ``h`` suffix in ``lag_{p}h`` / ``rolling_*_{w}h``
-assumes hourly resolution. Periods are native time steps; rescaling for
-daily/weekly resolution is Stage 4 (EXP-012/013) scope.
+Naming: periods and windows are native time steps, and the column suffix
+encodes the resolution (``lag_1h`` hourly, ``lag_1d`` daily, ``lag_1w``
+weekly) — built by ``features.naming``.
 """
 
 import pandas as pd
+
+from src.features.naming import make_lag_name, make_rolling_name
 
 #: Fallback windows for direct library callers. The pipeline path always
 #: passes ``features.lags.rolling_windows`` explicitly (see
@@ -25,7 +26,10 @@ DEFAULT_ROLLING_WINDOWS: tuple[int, int] = (24, 168)
 
 
 def add_lag_features(
-    df: pd.DataFrame, target_col: str, periods: list[int]
+    df: pd.DataFrame,
+    target_col: str,
+    periods: list[int],
+    resolution: str = "hourly",
 ) -> pd.DataFrame:
     """Add lag features of the target variable.
 
@@ -35,18 +39,22 @@ def add_lag_features(
         target_col: Name of the target column to lag.
         periods: Past offsets in native time steps, e.g. [1, 2, 3, 24,
             48, 168]. Duplicates are ignored; order is normalized.
+        resolution: Temporal resolution, selecting the name suffix.
 
     Returns:
         The same DataFrame (mutated in place and returned) with float
-        lag columns ``lag_{p}h`` added (NaN for the first ``p`` rows).
+        lag columns ``lag_{p}{suffix}`` added (NaN for the first ``p`` rows).
     """
     for period in sorted(set(periods)):
-        df[f"lag_{period}h"] = df[target_col].shift(period)
+        df[make_lag_name(period, resolution)] = df[target_col].shift(period)
     return df
 
 
 def add_rolling_features(
-    df: pd.DataFrame, target_col: str, windows: list[int] | None = None
+    df: pd.DataFrame,
+    target_col: str,
+    windows: list[int] | None = None,
+    resolution: str = "hourly",
 ) -> pd.DataFrame:
     """Add rolling statistics of the target variable.
 
@@ -61,19 +69,20 @@ def add_rolling_features(
             falls back to ``DEFAULT_ROLLING_WINDOWS`` (direct-call
             convenience; the pipeline always passes config explicitly).
             Duplicates are ignored; order is normalized.
+        resolution: Temporal resolution, selecting the name suffix.
 
     Returns:
         The same DataFrame (mutated in place and returned) with float
-        columns ``rolling_mean_{w}h`` and ``rolling_std_{w}h`` added for
-        each window ``w``.
+        columns ``rolling_mean_{w}{suffix}`` and ``rolling_std_{w}{suffix}``
+        added for each window ``w``.
     """
     if windows is None:
         windows = list(DEFAULT_ROLLING_WINDOWS)
     for window in sorted(set(windows)):
-        df[f"rolling_mean_{window}h"] = (
+        df[make_rolling_name("mean", window, resolution)] = (
             df[target_col].rolling(window=window, min_periods=1).mean()
         )
-        df[f"rolling_std_{window}h"] = (
+        df[make_rolling_name("std", window, resolution)] = (
             df[target_col].rolling(window=window, min_periods=1).std()
         )
 

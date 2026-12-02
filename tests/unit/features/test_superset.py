@@ -1,5 +1,4 @@
-"""
-Unit tests — WS0 feature superset materialisation contract.
+"""Unit tests — feature superset materialisation contract.
 
 Verifies that ``materialize_superset`` (the ``make featurise`` artifact) is
 exactly ``build_features(drop_na=False)`` modulo NaN rows, that warm-up

@@ -1,5 +1,4 @@
-"""
-features/naming.py — Single home for feature-name construction/parsing.
+"""features/naming.py — Single home for feature-name construction/parsing.
 
 Every feature-name string in the project is built here and only here.
 Blocks call the ``make_*`` constructors; tests (and only tests) may use
@@ -12,13 +11,14 @@ Conventions (pinned by ``tests/unit/features/test_naming.py``):
 
 - ``lag_{p}h`` — target lag, p hours back.
 - ``rolling_{stat}_{w}h`` — trailing rolling statistic of the target.
-- ``{col}_lag{L}h`` — availability-lagged external column (e.g.
-  ``load_mw_lag1h``): the value of ``col`` as it was known L hours
-  before the row's timestamp. Distinct from ``lag_{p}h`` (target lags)
-  so the two mechanisms stay distinguishable in contracts.
-- ``{location}__{variable}`` — weather (Workstream 3, decision D9;
-  kept in ``ingestion/weather/naming.py`` — this module does not
-  duplicate it).
+- ``{col}_lag{L}{h|d|w}`` — availability-lagged external column (e.g.
+  ``load_mw_lag1h``, ``load_mw_lag1d``): the value of ``col`` as it was
+  known L native periods before the row's timestamp. Distinct from
+  ``lag_{p}h`` (target lags) so the two mechanisms stay distinguishable.
+- Every suffix encodes the resolution (``h`` hourly, ``d`` daily, ``w``
+  weekly); the number counts native periods.
+- ``{location}__{variable}`` — weather (built in
+  ``ingestion/weather/naming.py``; this module does not duplicate it).
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from __future__ import annotations
 import re
 
 # ---------------------------------------------------------------------------
-# Target lag / rolling names (existing WS2 convention, now centralized)
+# Target lag / rolling names
 # ---------------------------------------------------------------------------
 
 _RESOLUTION_SUFFIX: dict[str, str] = {"hourly": "h", "daily": "d", "weekly": "w"}
@@ -38,8 +38,17 @@ _ROLLING_RE = re.compile(r"^rolling_(mean|std)_(\d+)([hdw])$")
 def make_lag_name(period: int, resolution: str = "hourly") -> str:
     """``lag_{p}{suffix}`` — target lag name with resolution suffix.
 
-    Default ``resolution="hourly"`` keeps the existing ``lag_{p}h``
-    convention and every existing column name/test unchanged.
+    The default ``resolution="hourly"`` gives ``lag_{p}h``.
+
+    Args:
+        period: Lag in native periods.
+        resolution: ``"hourly"``, ``"daily"`` or ``"weekly"``.
+
+    Returns:
+        The column name.
+
+    Raises:
+        ValueError: If ``resolution`` is unknown.
     """
     if resolution not in _RESOLUTION_SUFFIX:
         raise ValueError(
@@ -75,8 +84,18 @@ def make_rolling_name(
 ) -> str:
     """``rolling_{stat}_{w}{suffix}`` — rolling statistic name.
 
-    Default ``resolution="hourly"`` keeps the existing
-    ``rolling_{stat}_{w}h`` convention.
+    The default ``resolution="hourly"`` gives ``rolling_{stat}_{w}h``.
+
+    Args:
+        stat: ``"mean"`` or ``"std"``.
+        window: Window length in native periods.
+        resolution: ``"hourly"``, ``"daily"`` or ``"weekly"``.
+
+    Returns:
+        The column name.
+
+    Raises:
+        ValueError: If ``stat`` or ``resolution`` is unknown.
     """
     if stat not in ("mean", "std"):
         raise ValueError(f"stat must be 'mean' or 'std', got {stat!r}")
@@ -104,34 +123,43 @@ def parse_rolling_name(name: str) -> tuple[str, int, str]:
 
 
 # ---------------------------------------------------------------------------
-# Availability-lagged external columns (WS4)
+# Availability-lagged external columns
 # ---------------------------------------------------------------------------
 
-_AVAILABILITY_LAG_RE = re.compile(r"^(.+)_lag(\d+)h$")
+_AVAILABILITY_LAG_RE = re.compile(r"^(.+)_lag(\d+)([hdw])$")
 
 
-def make_availability_lag_name(col: str, lag_hours: int) -> str:
-    """``{col}_lag{L}h`` — availability-lagged external column name.
+def make_availability_lag_name(
+    col: str, lag_periods: int, resolution: str = "hourly"
+) -> str:
+    """``{col}_lag{L}{suffix}`` — availability-lagged external column name.
 
     Args:
         col: Raw external column name (e.g. ``load_mw``, ``wind_mw``).
-        lag_hours: Publication lag in hours (≥ 1).
+        lag_periods: Publication lag in native periods (≥ 1); hours at the
+            default hourly resolution.
+        resolution: Temporal resolution, selecting the suffix (h/d/w).
 
     Raises:
-        ValueError: If ``lag_hours`` < 1 (a 0-hour "lag" would be the raw
+        ValueError: If ``lag_periods`` < 1 (a 0-period "lag" would be the raw
             column itself — the leaky form this mechanism exists to
-            prevent).
+            prevent) or the resolution is unknown.
     """
-    if lag_hours < 1:
+    if lag_periods < 1:
         raise ValueError(
-            f"availability lag must be >= 1 hour, got {lag_hours} "
+            f"availability lag must be >= 1 period, got {lag_periods} "
             f"(for {col!r})"
         )
-    return f"{col}_lag{lag_hours}h"
+    if resolution not in _RESOLUTION_SUFFIX:
+        raise ValueError(
+            f"resolution must be one of {sorted(_RESOLUTION_SUFFIX)}, "
+            f"got {resolution!r}"
+        )
+    return f"{col}_lag{lag_periods}{_RESOLUTION_SUFFIX[resolution]}"
 
 
 def parse_availability_lag_name(name: str) -> tuple[str, int]:
-    """Parse ``{col}_lag{L}h`` back to ``(col, L)``.
+    """Parse ``{col}_lag{L}{suffix}`` back to ``(col, L)`` (L in periods).
 
     Raises:
         ValueError: If the name does not match the pattern.
@@ -139,6 +167,6 @@ def parse_availability_lag_name(name: str) -> tuple[str, int]:
     match = _AVAILABILITY_LAG_RE.match(name)
     if not match:
         raise ValueError(
-            f"{name!r} is not a '<col>_lag<L>h'-style name"
+            f"{name!r} is not a '<col>_lag<L><suffix>'-style name"
         )
     return match.group(1), int(match.group(2))

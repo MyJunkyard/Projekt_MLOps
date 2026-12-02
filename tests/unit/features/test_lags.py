@@ -1,5 +1,4 @@
-"""
-Unit tests for lag/rolling features and their orchestration.
+"""Unit tests for lag/rolling features and their orchestration.
 
 Covers ``features.lags`` (pure helpers), ``features.main.build_features``
 (the pre-split orchestration), and the no-leakage ordering guarantee:
@@ -252,7 +251,7 @@ def _weather_frame(n=72, start="2023-06-01"):
 
 
 class TestBuildFeaturesWeather:
-    """Weather merge gating in ``build_features`` (Workstream 3, D4)."""
+    """Weather merge gating in ``build_features``."""
 
     def test_disabled_yields_no_weather_columns(self, sample_df, sample_config):
         """Positive: ``weather.enabled: false`` adds no weather columns."""
@@ -285,7 +284,7 @@ class TestBuildFeaturesWeather:
         ]
 
     def test_enabled_without_data_raises(self, sample_df, sample_config):
-        """Negative: enabled flag with no weather frames fails fast (D4)."""
+        """Negative: enabled flag with no weather frames fails fast."""
         sample_config.features.weather.enabled = True
         with pytest.raises(ValueError, match="no weather data was supplied"):
             build_features(

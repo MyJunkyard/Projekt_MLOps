@@ -1,6 +1,4 @@
-"""
-Unit tests for the features package — feature engineering and splitting.
-"""
+"""Unit tests for the features package — feature engineering and splitting."""
 
 import numpy as np
 import pandas as pd
@@ -202,10 +200,10 @@ class TestAddHolidayProximityFeatures:
         assert result["days_since_last_holiday"].iloc[0] == 0
 
     def test_late_evening_before_holiday(self):
-        """Regression (review point 5): 23:00 before a holiday gives 1, not 0.
+        """Regression: 23:00 before a holiday gives 1, not 0.
 
-        The old implementation used Timedelta.days, which truncated
-        23 hours down to 0 — indistinguishable from being on the holiday.
+        Counting with Timedelta.days would truncate 23 hours down to 0 —
+        indistinguishable from being on the holiday.
         """
         df = pd.DataFrame(
             {"timestamp": [pd.Timestamp("2024-04-30 23:00", tz="UTC")]}
@@ -350,7 +348,7 @@ class TestAddDerivativeFeatures:
         ]
 
     def test_unsuffixed_columns_are_not_produced(self):
-        """Negative: the pre-WS0 unsuffixed names must never appear."""
+        """Negative: unsuffixed derivative names must never appear."""
         df = pd.DataFrame(
             {
                 "timestamp": pd.date_range("2024-01-01", periods=5, freq="h", tz="UTC"),
@@ -396,7 +394,7 @@ class TestSaveReferenceData:
         assert list(ref.columns) == list(sample_df.columns)
 
     def test_no_features_parquet_written(self, tmp_path, sample_df):
-        """Negative: WS0 scheme B — no whole-pipeline features.parquet."""
+        """Negative: no whole-pipeline features.parquet is written."""
         reference = tmp_path / "reference.parquet"
         save_reference_data(sample_df, str(reference))
         siblings = {p.name for p in tmp_path.iterdir()}
@@ -405,7 +403,7 @@ class TestSaveReferenceData:
 
 
 class TestMaterializeSuperset:
-    """WS0: the superset is the artifact; NaNs are retained by design."""
+    """The superset is the artifact; NaNs are retained by design."""
 
     def _frame(self, config) -> tuple[pd.DataFrame, object]:
         """Build a small superset frame + schema for the given config."""

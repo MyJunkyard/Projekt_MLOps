@@ -1,6 +1,4 @@
-"""
-Unit tests for features/resample.py (Workstream 1).
-"""
+"""Unit tests for features/resample.py."""
 
 import pandas as pd
 import pytest
@@ -18,7 +16,7 @@ class TestResampleFrame:
                 "is_imputed": [False, False, False, False, False],
             }
         )
-        result = resample_frame(df, resolution, "price_eur_mwh")
+        result = resample_frame(df, resolution)
         assert "timestamp" in result.columns
 
     def test_hourly_is_identity(self):
@@ -30,7 +28,7 @@ class TestResampleFrame:
                 "is_imputed": [False, True, False, True, False],
             }
         )
-        result = resample_frame(df, "hourly", "price_eur_mwh")
+        result = resample_frame(df, "hourly")
         pd.testing.assert_frame_equal(result, df)
 
     def test_daily_mean_over_24_hours(self):
@@ -43,7 +41,7 @@ class TestResampleFrame:
                 "is_imputed": [False] * 48,
             }
         )
-        result = resample_frame(df, "daily", "price_eur_mwh")
+        result = resample_frame(df, "daily")
         assert len(result) == 2  # 2 days
         # Day 1: mean of 0..23 = 11.5; Day 2: mean of 24..47 = 35.5
         assert result["price_eur_mwh"].iloc[0] == pytest.approx(11.5)
@@ -59,7 +57,7 @@ class TestResampleFrame:
                 "is_imputed": [False] * 168,
             }
         )
-        result = resample_frame(df, "weekly", "price_eur_mwh")
+        result = resample_frame(df, "weekly")
         assert len(result) == 1
         assert result["price_eur_mwh"].iloc[0] == pytest.approx(1.0)
 
@@ -73,7 +71,7 @@ class TestResampleFrame:
                 "is_imputed": [False, True, False],
             }
         )
-        result = resample_frame(df, "daily", "price_eur_mwh")
+        result = resample_frame(df, "daily")
         assert bool(result["is_imputed"].iloc[0]) is True  # any hour imputed
 
     def test_sorted_tz_aware_utc_index(self):
@@ -85,7 +83,7 @@ class TestResampleFrame:
                 "is_imputed": [False, False, False],
             }
         )
-        result = resample_frame(df, "daily", "price_eur_mwh")
+        result = resample_frame(df, "daily")
         assert result["timestamp"].dt.tz is not None
         assert str(result["timestamp"].dt.tz) == "UTC"
 
@@ -98,7 +96,37 @@ class TestResampleFrame:
             }
         )
         with pytest.raises(ValueError, match="temporal.resolution"):
-            resample_frame(df, "quarterly", "price_eur_mwh")
+            resample_frame(df, "quarterly")
+
+
+class TestWeeklyMondayLabel:
+    """Weekly bins are ISO weeks (Mon 00:00 .. Mon 00:00) labelled by Monday."""
+
+    def test_monday_to_sunday_in_one_bin(self):
+        """Positive: 2024-01-01 (Mon) .. 2024-01-07 (Sun) form one bin."""
+        ts = pd.date_range("2024-01-01", periods=14 * 24, freq="h", tz="UTC")
+        prices = [1.0] * (7 * 24) + [3.0] * (7 * 24)
+        df = pd.DataFrame({"timestamp": ts, "price_eur_mwh": prices})
+        result = resample_frame(df, "weekly")
+        assert list(result["timestamp"]) == [
+            pd.Timestamp("2024-01-01", tz="UTC"),
+            pd.Timestamp("2024-01-08", tz="UTC"),
+        ]
+        assert list(result["price_eur_mwh"]) == pytest.approx([1.0, 3.0])
+
+    def test_labels_are_mondays_not_sundays(self):
+        """Negative: no bin is labelled by its Sunday (pandas 'W' default)."""
+        ts = pd.date_range("2024-01-03", periods=30 * 24, freq="h", tz="UTC")
+        df = pd.DataFrame({"timestamp": ts, "price_eur_mwh": 1.0})
+        result = resample_frame(df, "weekly")
+        assert set(result["timestamp"].dt.dayofweek) == {0}
+
+    def test_daily_bins_are_utc_days(self):
+        """Positive: daily bins start at 00:00 UTC."""
+        ts = pd.date_range("2024-01-01 05:00", periods=72, freq="h", tz="UTC")
+        df = pd.DataFrame({"timestamp": ts, "price_eur_mwh": 1.0})
+        result = resample_frame(df, "daily")
+        assert (result["timestamp"].dt.hour == 0).all()
 
 
 class TestVwap:

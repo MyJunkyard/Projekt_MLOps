@@ -1,5 +1,4 @@
-"""
-Unit tests for feature-name construction/parsing (``features/naming.py``).
+"""Unit tests for feature-name construction/parsing (``features/naming.py``).
 
 The round-trip property tests are the anti-fragility guarantee: as long
 as ``make ↔ parse`` agree for every constructed name, the single home

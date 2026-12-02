@@ -1,5 +1,4 @@
-"""
-Integration tests — raw CSV → featurise flow.
+"""Integration tests — raw CSV → featurise flow.
 
 Exercises the interaction between the ingestion and features packages
 using temporary files and in-memory config (no real data or params.yaml).
@@ -56,8 +55,8 @@ class TestIngestToFeaturise:
         save_reference_data(train, str(reference))
 
         # --- Assertions ---
-        # WS0: featurise materialises the superset + a select-agnostic
-        # reference split; the concatenated features.parquet is gone.
+        # Featurise materialises the superset + a select-agnostic
+        # reference split; no concatenated features.parquet is written.
         assert reference.exists()
 
         features = loaded
@@ -112,7 +111,7 @@ class TestEntsoeToFeaturise:
         assert "timestamp" in df.columns
         assert "price_eur_mwh" in df.columns
         # include_load defaults to true: the fetched load is merged as
-        # load_mw instead of being discarded (review point 3)
+        # load_mw
         assert "load_mw" in df.columns
         assert len(df) == 200
 
@@ -169,3 +168,58 @@ class TestEntsoeToFeaturise:
         assert "is_holiday" in loaded.columns
         assert "days_to_next_holiday" in loaded.columns
         assert "days_since_last_holiday" in loaded.columns
+
+
+class TestDailyFromHourly:
+    """ingest main() -> featurise main() at daily resolution (real stages).
+
+    Ingest keeps every hourly row and featurise aggregates, so the daily
+    target is the mean of the day's 24 hours, never a single hour's price.
+    """
+
+    def test_daily_target_is_mean_of_24_hours(self, tmp_path):
+        """Positive: superset daily price == mean of the 24 hourly prices."""
+        import numpy as np
+
+        from src.common.superset import superset_paths
+        from src.config.models import PipelineConfig
+        from src.features import main as featurise_mod
+        from src.ingestion import main as ingest_mod
+
+        hours = pd.date_range("2024-01-01", periods=10 * 24, freq="h", tz="UTC")
+        hourly = pd.DataFrame(
+            {"timestamp": hours, "price_eur_mwh": np.arange(len(hours), dtype=float)}
+        )
+        cfg = PipelineConfig.model_validate(
+            {
+                "data": {
+                    "raw_path": str(tmp_path / "raw") + "/",
+                    "superset_dir": str(tmp_path / "superset") + "/",
+                    "reference_path": str(tmp_path / "ref" / "reference.parquet"),
+                    "target_col": "price_eur_mwh",
+                    "train_end": "2024-01-05",
+                    "val_end": "2024-01-08",
+                    "entsoe": {"start_date": "2024-01-01"},
+                },
+                "temporal": {"resolution": "daily"},
+                "features": {"lags": {"enabled": True, "periods": [1]}},
+                "model": {"type": "sklearn.dummy.DummyRegressor"},
+            }
+        )
+        with (
+            mock.patch.object(ingest_mod, "load_config", return_value=cfg),
+            mock.patch.object(
+                ingest_mod, "download_entsoe_data", return_value=hourly
+            ),
+        ):
+            ingest_mod.main()
+        raw = pd.read_csv(tmp_path / "raw" / "entsoe_prices.csv")
+        assert len(raw) == 240  # every hourly row stored
+
+        with mock.patch.object(featurise_mod, "load_config", return_value=cfg):
+            featurise_mod.main()
+        superset = pd.read_parquet(superset_paths(cfg).parquet)
+        assert len(superset) == 10
+        expected = [np.arange(d * 24, (d + 1) * 24).mean() for d in range(10)]
+        assert list(superset["price_eur_mwh"]) == expected
+        assert "lag_1d" in superset.columns

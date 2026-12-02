@@ -2,7 +2,7 @@
 
 Raw price derivatives amplify noise, so the target is smoothed with a short
 rolling mean before differencing. Because the useful smoothing horizon is not
-one-size-fits-all, WS0 made the window a *list*: every ``(order, window)``
+one-size-fits-all, the window is a *list*: every ``(order, window)``
 pair yields its own column, and the run book selects the variant that works
 via ``features.select`` (EXP-008/009).
 

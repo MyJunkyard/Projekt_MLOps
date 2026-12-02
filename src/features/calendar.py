@@ -1,7 +1,12 @@
-"""
-features/calendar.py — Calendar and holiday features.
+"""features/calendar.py — Calendar and holiday features.
 
-Extracted verbatim from ``featurise.py`` (Workstream 0 module restructure).
+Known limitation (deliberate): every field is
+derived from the **UTC** timestamp, not Europe/Warsaw local time. Local
+time is UTC+1 (winter) / UTC+2 (summer), so ``hour`` is offset by 1-2 hours
+and shifts with DST, and holiday/day boundaries are off by 1-2 hours (e.g.
+22:00-23:59 UTC on 30 April is already 1 May locally). No leakage results;
+it only blurs the calendar signal. Switching to local time would change
+every hourly feature and invalidate comparability with existing runs.
 """
 
 import numpy as np
@@ -55,7 +60,7 @@ def _get_holiday_dates(df: pd.DataFrame, country: str = "Poland") -> pd.Datetime
     start/end of the data (e.g. Dec 31 needs the next year's New Year).
 
     This is the single place where the holiday calendar is built; all
-    holiday feature functions receive it precomputed (review point 6).
+    holiday feature functions receive it precomputed.
 
     Args:
         df: DataFrame with a ``timestamp`` datetime column (its year
@@ -114,8 +119,8 @@ def add_holiday_proximity_features(
     - days_since_last_holiday: integer days since the most recent past holiday
 
     Both are computed on whole calendar days, so every hour of a day gets
-    the same value (e.g. 23:00 on the day before a holiday gives 1, not 0 —
-    review point 5). On a holiday itself both are 0. If there is no holiday
+    the same value (e.g. 23:00 on the day before a holiday gives 1, not 0).
+    On a holiday itself both are 0. If there is no holiday
     in range at all, the value is NaN rather than an ambiguous 0.
 
     These capture price spikes that often appear in the days before a long
@@ -139,7 +144,7 @@ def add_holiday_proximity_features(
     holiday_days = np.array([d.toordinal() for d in holidays.date], dtype=np.int64)
 
     # Vectorised binary search: O(n log m) instead of a full scan per
-    # timestamp (review point 5). side="right" - 1 gives the last holiday
+    # timestamp. side="right" - 1 gives the last holiday
     # on or before ts; side="left" gives the first holiday on or after ts.
     # On a holiday both point at the holiday itself, yielding 0 by
     # construction.

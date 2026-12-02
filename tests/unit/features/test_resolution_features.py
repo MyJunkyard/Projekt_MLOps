@@ -1,0 +1,132 @@
+"""Resolution-aware feature construction.
+
+At daily/weekly resolution every name suffix must encode the resolution
+(``lag_1d``, ``rolling_mean_7d``, ``load_mw_lag1d``), availability lags
+configured in hours must convert to native periods (rounded up), and the
+calendar block must honour ``features.calendar.include`` and drop columns
+that carry no information at the resolution.
+"""
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.config.models import PipelineConfig
+from src.features.main import availability_lag_periods, build_features
+
+
+def _hourly(n_days=40, start="2024-01-01"):
+    """Hourly raw frame (target + load), as ingest always stores it."""
+    ts = pd.date_range(start, periods=n_days * 24, freq="h", tz="UTC")
+    return pd.DataFrame(
+        {
+            "timestamp": ts,
+            "price_eur_mwh": np.arange(len(ts), dtype=float),
+            "load_mw": np.full(len(ts), 1000.0),
+        }
+    )
+
+
+def _cfg(resolution, **features):
+    base = {
+        "lags": {"enabled": True, "periods": [1, 7], "rolling_windows": [7]},
+        "availability_lags": {"load_mw": 1},
+    }
+    base.update(features)
+    return PipelineConfig.model_validate(
+        {
+            "data": {
+                "target_col": "price_eur_mwh",
+                "train_end": "2024-01-20",
+                "val_end": "2024-01-30",
+            },
+            "temporal": {"resolution": resolution},
+            "features": base,
+            "model": {"type": "sklearn.dummy.DummyRegressor"},
+        }
+    )
+
+
+def _build(cfg, df=None):
+    return build_features(
+        _hourly() if df is None else df,
+        cfg.features,
+        cfg.data.target_col,
+        temporal=cfg.temporal,
+        drop_na=False,
+    )
+
+
+class TestResolutionSuffix:
+    """Lag / rolling / availability names carry the resolution suffix."""
+
+    @pytest.mark.parametrize(
+        ("resolution", "suffix"), [("hourly", "h"), ("daily", "d"), ("weekly", "w")]
+    )
+    def test_suffixes(self, resolution, suffix):
+        """Positive: names encode the resolution of their periods."""
+        df, schema = _build(_cfg(resolution))
+        for name in (f"lag_1{suffix}", f"lag_7{suffix}", f"rolling_mean_7{suffix}"):
+            assert name in df.columns
+            assert name in schema.feature_names()
+        assert f"load_mw_lag1{suffix}" in df.columns
+
+    def test_daily_has_no_hourly_names(self):
+        """Negative: a daily superset never carries ``...h`` lag names."""
+        df, _ = _build(_cfg("daily"))
+        assert not [c for c in df.columns if c.startswith("lag_") and c.endswith("h")]
+
+    def test_daily_lag_is_one_day(self):
+        """Positive: lag_1d of day D equals the daily mean of day D-1."""
+        df, _ = _build(_cfg("daily"))
+        assert df["lag_1d"].iloc[5] == pytest.approx(df["price_eur_mwh"].iloc[4])
+
+
+class TestResolutionAwareLagSteps:
+    """``features.availability_lags`` hours -> native periods (ceil)."""
+
+    @pytest.mark.parametrize(
+        ("hours", "resolution", "periods"),
+        [(1, "hourly", 1), (3, "hourly", 3), (1, "daily", 1), (25, "daily", 2),
+         (1, "weekly", 1), (169, "weekly", 2)],
+    )
+    def test_conversion(self, hours, resolution, periods):
+        """Positive: a lag of h hours is ceil(h / hours_per_period) periods."""
+        assert availability_lag_periods(hours, resolution) == periods
+
+    def test_schema_records_effective_hours(self):
+        """Positive: the schema records the lag actually applied, in hours."""
+        _, schema = _build(_cfg("daily"))
+        spec = schema.columns["load_mw_lag1d"]
+        assert spec.availability_lag_hours == 24
+        assert spec.group == "availability_lag"
+
+    def test_hourly_unchanged(self):
+        """Negative: hourly output keeps the historical ``_lag1h`` / 1 hour."""
+        _, schema = _build(_cfg("hourly"))
+        assert schema.columns["load_mw_lag1h"].availability_lag_hours == 1
+
+
+class TestCalendarIncludeFilter:
+    """``features.calendar.include`` filters the emitted calendar columns."""
+
+    def test_only_included_columns_emitted(self):
+        """Positive: include=[hour, month] emits exactly those two."""
+        cfg = _cfg("hourly", calendar={"enabled": True, "include": ["hour", "month"]})
+        _, schema = _build(cfg)
+        assert sorted(schema.select(group="calendar")) == ["hour", "month"]
+
+    def test_weekly_drops_constant_columns(self):
+        """Negative: weekly bins start on Monday -> no dow/workday/hour."""
+        cfg = _cfg("weekly", calendar={"enabled": True})
+        df, _ = _build(cfg)
+        for name in ("hour", "day_of_week", "is_workday"):
+            assert name not in df.columns
+        assert "month" in df.columns
+
+    def test_daily_keeps_day_of_week(self):
+        """Positive: daily keeps day_of_week, drops hour."""
+        cfg = _cfg("daily", calendar={"enabled": True})
+        df, _ = _build(cfg)
+        assert "day_of_week" in df.columns and "hour" not in df.columns
+        assert df["day_of_week"].nunique() == 7
