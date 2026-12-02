@@ -1,11 +1,12 @@
-"""Unit tests for training/registry.py — the WS6 experiment-hygiene logging.
+"""Unit tests for training/registry.py — the experiment-hygiene logging.
 
 These pin the flat experiment params, the run_tags application, the stage tag,
 the superset-manifest provenance, per-split row counts, the param-collision
 guard, the superset/feature group params, and the evaluate run-id override.
-All MLflow is mocked — no tracking server in tier 1 (plan §8).
+All MLflow is mocked — no tracking server in unit tests.
 """
 
+from pathlib import Path
 from unittest import mock
 
 import pytest
@@ -48,7 +49,7 @@ def _subset_schema() -> FeatureSchema:
 
 
 class TestExperimentParams:
-    """The §2 flat params: temporal strategy, derivatives, selection echo."""
+    """The flat experiment params: temporal strategy, derivatives, selection."""
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -68,7 +69,7 @@ class TestExperimentParams:
 
         params = _logged_params(mock_mlflow)
         assert params["temporal_strategy"] == sample_config.temporal.strategy
-        # D2: lists are comma-joined, not str(list).
+        # Lists are comma-joined, not str(list).
         assert params["derivative_order"] == "1,2"
         assert params["derivative_smooth_windows"] == "3,6,12"
         assert params["weather_derivative_order"] == "1"
@@ -158,7 +159,7 @@ class TestExperimentParams:
 
 
 class TestJoin:
-    """The D2 list-serialisation helper in isolation."""
+    """The list-serialisation helper in isolation."""
 
     def test_join_ints(self):
         """Positive: ints are comma-joined without brackets."""
@@ -171,7 +172,7 @@ class TestJoin:
 
 
 class TestRunTags:
-    """``mlflow.run_tags`` are applied as tags (D4)."""
+    """``mlflow.run_tags`` are applied as tags."""
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -213,12 +214,12 @@ class TestRunTags:
 
 
 class TestStageTag:
-    """``stage`` is written by code as the module constant (D9)."""
+    """``stage`` is written by code as the module constant."""
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
     def test_stage_is_four(self, mock_mlflow, mock_log_model, sample_config):
-        """Positive: every Stage-4 run carries stage='4'."""
+        """Positive: every run carries the ``STAGE`` constant."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
 
@@ -233,7 +234,7 @@ class TestStageTag:
 
 
 class TestSupersetManifest:
-    """Superset provenance: artifact + tags, with graceful absence (D5)."""
+    """Superset provenance: artifact + tags, with graceful absence."""
 
     @mock.patch("src.training.registry.read_manifest")
     @mock.patch("src.training.registry.log_model")
@@ -247,6 +248,7 @@ class TestSupersetManifest:
         mock_read_manifest.return_value = mock.MagicMock(
             materialisation_hash="deadbeefcafe"
         )
+        mock_read_manifest.return_value.model_dump_json.return_value = "{}"
 
         log_to_mlflow(
             mock.MagicMock(),
@@ -256,12 +258,9 @@ class TestSupersetManifest:
         )
 
         # Artifact nested so it cannot overwrite the raw config/manifest.json.
-        superset_calls = [
-            c
-            for c in mock_mlflow.log_artifact.call_args_list
-            if c.kwargs.get("artifact_path") == "config/superset"
-        ]
-        assert superset_calls, "superset manifest artifact not logged"
+        # Logged via log_text under a stable name, whatever the on-disk
+        # (per-resolution or legacy) manifest file is called.
+        mock_mlflow.log_text.assert_any_call("{}", "config/superset/manifest.json")
         mock_mlflow.set_tag.assert_any_call(
             "superset_materialisation_hash", "deadbeefcafe"
         )
@@ -299,7 +298,7 @@ class TestSupersetManifest:
 
 
 class TestRowCounts:
-    """Per-split row counts are params, only when supplied (D6)."""
+    """Per-split row counts are params, only when supplied."""
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -344,7 +343,7 @@ class TestRowCounts:
 
 
 class TestParamGuard:
-    """The _log_param_once collision guard (D1)."""
+    """The _log_param_once collision guard."""
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -438,13 +437,49 @@ class TestGroupParams:
         assert "superset_groups" in params
 
 
+def _capture_logged_files(mock_mlflow) -> dict[str, object]:
+    """Make ``mlflow.log_artifact`` record ``{basename: content}`` at call time.
+
+    The artifact is written in a temporary directory that is gone after the
+    call, so the content is read inside the side effect.
+    """
+    import pandas as pd
+
+    captured: dict[str, object] = {}
+
+    def _record(path, *args, **kwargs):
+        path = Path(path)
+        captured[path.name] = (
+            pd.read_parquet(path) if path.suffix == ".parquet" else path.read_text()
+        )
+
+    mock_mlflow.log_artifact.side_effect = _record
+    return captured
+
+
+def _logged_dicts(mock_mlflow) -> dict[str, object]:
+    """``{artifact_file: payload}`` of every ``mlflow.log_dict`` call."""
+    return {c.args[1]: c.args[0] for c in mock_mlflow.log_dict.call_args_list}
+
+
 class TestTrainingHalfLogging:
     """Optional training-half params and artifacts on ``log_to_mlflow``.
 
-    ``best_iteration``, ``best_score``, ``naive_period_resolved`` are logged
-    as params; ``predictions`` and ``learning_curve`` as artifacts.
-    All new kwargs default to ``None`` so baseline call sites are unchanged.
+    Asserts the exact run-root artifact names (never a random temp-file
+    basename) and the logged content.
     """
+
+    @staticmethod
+    def _preds(n=3):
+        import pandas as pd
+
+        return pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC"),
+                "y_true": [float(i) for i in range(n)],
+                "y_pred": [float(i) + 0.1 for i in range(n)],
+            }
+        )
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -455,16 +490,6 @@ class TestTrainingHalfLogging:
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
 
-        import pandas as pd
-
-        preds = pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=3, freq="h", tz="UTC"),
-                "y_true": [1.0, 2.0, 3.0],
-                "y_pred": [1.1, 2.1, 3.1],
-            }
-        )
-
         log_to_mlflow(
             mock.MagicMock(),
             {"rmse": 1.0},
@@ -472,25 +497,13 @@ class TestTrainingHalfLogging:
             best_iteration=42,
             best_score=0.5,
             naive_period_resolved=168,
-            predictions=preds,
-            learning_curve={"val_0": [{"iteration": 1, "mae": 0.5}]},
-        registered_model_name="xgboost",
+            registered_model_name="xgboost",
         )
 
         params = _logged_params(mock_mlflow)
         assert params["best_iteration"] == 42
         assert params["best_score"] == 0.5
         assert params["naive_period_resolved"] == 168
-
-        artifact_paths = [
-            str(call.args[0]) for call in mock_mlflow.log_artifact.call_args_list
-        ]
-        assert any(
-            "predictions_val_" in p and p.endswith(".parquet") for p in artifact_paths
-        )
-        assert any(
-            "learning_curve_" in p and p.endswith(".json") for p in artifact_paths
-        )
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -500,6 +513,7 @@ class TestTrainingHalfLogging:
         """Negative: all new kwargs None → no new params/artifacts (baselines)."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
+        captured = _capture_logged_files(mock_mlflow)
 
         log_to_mlflow(
             mock.MagicMock(),
@@ -510,67 +524,176 @@ class TestTrainingHalfLogging:
 
         params = _logged_params(mock_mlflow)
         assert "best_iteration" not in params
-        assert "best_score" not in params
         assert "naive_period_resolved" not in params
-        artifact_paths = [
-            str(call.args[0]) for call in mock_mlflow.log_artifact.call_args_list
-        ]
-        assert not any(
-            "predictions_val_" in p and p.endswith(".parquet") for p in artifact_paths
-        )
-        assert not any(
-            "learning_curve_" in p and p.endswith(".json") for p in artifact_paths
-        )
+        assert "predictions_val.parquet" not in captured
+        assert "learning_curve.json" not in _logged_dicts(mock_mlflow)
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
     def test_predictions_logged_as_val_parquet(
         self, mock_mlflow, mock_log_model, sample_config
     ):
-        """Positive: predictions logged as predictions_val.parquet at run root."""
-        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
-        _run_ctx(mock_mlflow)
-
+        """Positive: predictions_val.parquet at the run root, with content."""
         import pandas as pd
 
-        preds = pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=2, freq="h", tz="UTC"),
-                "y_true": [1.0, 2.0],
-                "y_pred": [1.1, 2.1],
-            }
-        )
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+        captured = _capture_logged_files(mock_mlflow)
+        preds = self._preds()
 
         log_to_mlflow(
             mock.MagicMock(),
             {"rmse": 1.0},
             sample_config,
             predictions=preds,
-        registered_model_name="xgboost",
+            registered_model_name="xgboost",
         )
 
-        paths = [str(call.args[0]) for call in mock_mlflow.log_artifact.call_args_list]
-        assert any("predictions_val_" in p and p.endswith(".parquet") for p in paths)
+        assert "predictions_val.parquet" in captured
+        pd.testing.assert_frame_equal(captured["predictions_val.parquet"], preds)
+        root_calls = [
+            c
+            for c in mock_mlflow.log_artifact.call_args_list
+            if Path(c.args[0]).name == "predictions_val.parquet"
+        ]
+        assert root_calls[0].kwargs.get("artifact_path") is None  # run root
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
     def test_learning_curve_logged_as_json(
         self, mock_mlflow, mock_log_model, sample_config
     ):
-        """Positive: learning curve logged as learning_curve.json at run root."""
+        """Positive: learning_curve.json at the run root, contract shape."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
+        curve = {"val_0": [{"iteration": 1, "mae": 0.5}]}
 
         log_to_mlflow(
             mock.MagicMock(),
             {"rmse": 1.0},
             sample_config,
-            learning_curve={"val_0": [{"iteration": 1, "mae": 0.5}]},
-        registered_model_name="xgboost",
+            learning_curve=curve,
+            registered_model_name="xgboost",
         )
 
-        paths = [str(call.args[0]) for call in mock_mlflow.log_artifact.call_args_list]
-        assert any("learning_curve_" in p and p.endswith(".json") for p in paths)
+        assert _logged_dicts(mock_mlflow)["learning_curve.json"] == curve
+
+
+class TestTrainingHistoryArtifact:
+    """Wrapper ``training_history`` logged by ``log_to_mlflow``."""
+
+    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.training.registry.mlflow")
+    def test_history_becomes_learning_curve(
+        self, mock_mlflow, mock_log_model, sample_config
+    ):
+        """Positive: history alone is THE learning curve."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+        history = [{"iteration": 1, "loss": 0.5, "val_loss": 0.6}]
+
+        log_to_mlflow(
+            mock.MagicMock(),
+            {},
+            sample_config,
+            registered_model_name="lstm",
+            training_history=history,
+        )
+
+        assert _logged_dicts(mock_mlflow)["learning_curve.json"] == {"val_0": history}
+
+    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.training.registry.mlflow")
+    def test_history_does_not_overwrite_learning_curve(
+        self, mock_mlflow, mock_log_model, sample_config
+    ):
+        """Negative: with both given, history goes to training_history.json."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+        curve = {"val_0": [{"iteration": 1, "mae": 0.5}]}
+        history = [{"iteration": 1, "loss": 0.5}]
+
+        log_to_mlflow(
+            mock.MagicMock(),
+            {},
+            sample_config,
+            registered_model_name="xgboost",
+            learning_curve=curve,
+            training_history=history,
+        )
+
+        logged = _logged_dicts(mock_mlflow)
+        assert logged["learning_curve.json"] == curve
+        assert logged["training_history.json"] == {"val_0": history}
+
+
+class TestModelVersionTags:
+    """``model_tags`` land on the run and on the registered version."""
+
+    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.training.registry.mlflow")
+    def test_tags_written_to_version_and_run(
+        self, mock_mlflow, mock_log_model, sample_config
+    ):
+        """Positive: serving can read requires_context from the version."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=3)
+        _run_ctx(mock_mlflow)
+
+        log_to_mlflow(
+            mock.MagicMock(),
+            {},
+            sample_config,
+            registered_model_name="tft",
+            model_tags={"requires_context": "true", "output_horizon": "24"},
+        )
+
+        client = mock_mlflow.MlflowClient.return_value
+        client.set_model_version_tag.assert_any_call(
+            "tft", "3", "requires_context", "true"
+        )
+        client.set_model_version_tag.assert_any_call("tft", "3", "output_horizon", "24")
+        mock_mlflow.set_tag.assert_any_call("requires_context", "true")
+
+    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.training.registry.mlflow")
+    def test_no_version_no_version_tags(
+        self, mock_mlflow, mock_log_model, sample_config
+    ):
+        """Negative: an unregistered model gets no version tags."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+
+        log_to_mlflow(
+            mock.MagicMock(),
+            {},
+            sample_config,
+            registered_model_name="tft",
+            model_tags={"requires_context": "true"},
+        )
+
+        mock_mlflow.MlflowClient.return_value.set_model_version_tag.assert_not_called()
+
+    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.training.registry.mlflow")
+    def test_baseline_tagged_with_own_model_type(
+        self, mock_mlflow, mock_log_model, sample_config
+    ):
+        """Positive: a baseline run's model_type tag is the baseline name."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+
+        log_to_mlflow(
+            mock.MagicMock(),
+            {},
+            sample_config,
+            registered_model_name="baseline_persistence",
+            is_baseline=True,
+        )
+
+        mock_mlflow.set_tag.assert_any_call("model_type", "baseline_persistence")
+        assert not any(
+            c.args[0] == "objective" for c in mock_mlflow.set_tag.call_args_list
+        )
 
 
 class TestFeatureSchemaArtifact:

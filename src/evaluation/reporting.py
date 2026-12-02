@@ -1,12 +1,8 @@
-﻿"""
-evaluation/reporting.py — MLflow result reporting and test-feature loading.
-
-Moved verbatim from ``evaluate.py`` (Workstream 0 module restructure).
-"""
+﻿"""evaluation/reporting.py — MLflow result reporting and test-feature loading."""
 
 import logging
-import os
 import tempfile
+from pathlib import Path
 
 import mlflow
 import numpy as np
@@ -32,29 +28,26 @@ def load_model_from_registry(
 ):
     """Load a model from MLflow — the champion alias by default, or a given run.
 
-    With no ``run_id`` (default) the champion alias from ``serving.model_alias``
-    is used. An alias points to exactly one registered version, so the loaded
-    model is unambiguous. The alias stays the serving-time "live pointer" to
-    the current champion.
+    With no ``run_id`` (default) the alias ``serving.model_alias`` of
+    ``model_type`` (default ``serving.default_model_type``) is used; an alias
+    points to exactly one registered version. With ``run_id`` the
+    model comes from that run's own artifact via ``runs:/{run_id}/model`` —
+    how a non-champion run (a baseline, one arm of EXP-022) is scored.
 
-    When ``run_id`` is given (WS6 D10), the model is loaded from that run's own
-    artifact via ``runs:/{run_id}/model``. This is what lets a non-champion run
-    — a baseline, or one arm of EXP-022 — be scored on the test split.
-    (``runs:/`` addresses an unregistered run's model artifact; a
-    ``models:/<run_id>`` URI would misread the id as a registered model name
-    and fail.)
+    The **raw estimator** is returned (``mlflow.sklearn.load_model``; every
+    model is logged with the sklearn flavour), not a pyfunc wrapper: the
+    pipeline's capability probes (``requires_context``, ``native_horizon``,
+    ``DirectEnsemble``) and keyword arguments to ``predict`` (sequence-model
+    history) only work on the real object.
 
     Args:
-        cfg: The validated ``PipelineConfig`` (uses ``mlflow`` and.
-        model_type: Optional model type (short key, doubles as registered-model.
-            name). Defaults to ``serving.default_model_type``.
-            ``serving`` sections).
+        cfg: The validated ``PipelineConfig`` (``mlflow`` and ``serving``).
         run_id: Optional MLflow run ID to score directly, bypassing the alias.
-        model_type: Optional model type (short key, doubles as registered-model.
-            name). Defaults to ``serving.default_model_type``.
+        model_type: Optional registered-model name (short model-type key).
+            Defaults to ``serving.default_model_type``.
 
     Returns:
-        A loaded MLflow pyfunc model.
+        The loaded estimator.
     """
     mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
     if run_id is not None:
@@ -64,8 +57,50 @@ def load_model_from_registry(
         name = model_type or cfg.serving.default_model_type
         model_uri = f"models:/{name}@{alias}"
     logger.info("Loading model from %s", model_uri)
-    model = mlflow.pyfunc.load_model(model_uri)
-    return model
+    return mlflow.sklearn.load_model(model_uri)
+
+
+def get_run_temporal(cfg: PipelineConfig, run_id: str | None) -> tuple[str, int]:
+    """Return the ``(strategy, horizon)`` a run was trained with.
+
+    Read from the run's params (``temporal_strategy``, ``horizon``) so a
+    champion trained under another strategy is scored the way it was
+    trained; falls back to ``cfg.temporal`` when the run or the params are
+    unavailable (e.g. runs logged without these params).
+
+    Args:
+        cfg: The validated config.
+        run_id: The scored run, or ``None``.
+
+    Returns:
+        ``(strategy, horizon)``.
+    """
+    strategy, horizon = cfg.temporal.strategy, cfg.temporal.horizon
+    if run_id is None:
+        return strategy, horizon
+    try:
+        params = mlflow.MlflowClient().get_run(run_id).data.params
+    except Exception as exc:  # noqa: BLE001 - provenance lookup is best-effort
+        logger.warning(
+            "Could not read run %s params (%s); using temporal.strategy=%s",
+            run_id,
+            exc,
+            strategy,
+        )
+        return strategy, horizon
+    run_strategy = params.get("temporal_strategy", strategy)
+    run_horizon = int(params.get("horizon", horizon))
+    if (run_strategy, run_horizon) != (strategy, horizon):
+        logger.info(
+            "Run %s was trained with strategy=%s horizon=%d (config says %s/%d); "
+            "scoring it as trained",
+            run_id,
+            run_strategy,
+            run_horizon,
+            strategy,
+            horizon,
+        )
+    return run_strategy, run_horizon
 
 
 def get_model_run_id(cfg: PipelineConfig, model_type: str | None = None) -> str | None:
@@ -114,7 +149,7 @@ def log_evaluation_results(
     logging outside any active run would silently create an orphan
     anonymous run.
 
-    When ``run_id`` is given (WS6 D10) the metrics are attached to *that*
+    When ``run_id`` is given the metrics are attached to *that*
     run instead — so scoring a non-champion run via ``make evaluate RUN_ID=``
     lands on the run that was actually scored, never the champion. ``None``
     keeps the default champion-alias resolution.
@@ -160,11 +195,12 @@ def log_predictions(
     """Write a predictions DataFrame to a temp parquet and return its path.
 
     Mirrors the artifact-path flow used by ``log_evaluation_results``: the
-    frame is written to a temporary parquet file whose path is returned so
-    the caller can append it to an artifact list and hand it to
-    ``log_evaluation_results`` (which performs the actual ``mlflow.log_artifact``
-    call). The caller is responsible for unlinking the temp file after the
-    artifacts have been logged.
+    frame is written into a fresh temporary directory **under its exact
+    artifact name** (``log_artifact`` keeps the basename, so a random
+    ``mkstemp`` name would mean ``predictions_test.parquet`` never exists).
+    The caller appends the path to its artifact list, hands it
+    to ``log_evaluation_results`` and then removes the temporary directory
+    (``shutil.rmtree(Path(path).parent)``).
 
     Args:
         predictions: Frame with ``timestamp``, ``y_true``, ``y_pred`` columns
@@ -173,15 +209,12 @@ def log_predictions(
             ``predictions_test.parquet``).
 
     Returns:
-        The path of the temporary parquet file (not yet logged; the caller
-        hands it to ``log_evaluation_results`` and then unlinks it).
+        ``<tempdir>/<artifact_name>`` (not yet logged).
     """
-    fd, tmp = tempfile.mkstemp(suffix=".parquet", prefix=artifact_name + "_")
-    os.close(fd)
-    predictions.to_parquet(tmp, index=False)
-    logger.debug("Predictions written to temp parquet: %s", tmp)
-    return tmp
-    return tmp
+    path = Path(tempfile.mkdtemp(prefix="predictions_")) / artifact_name
+    predictions.to_parquet(path, index=False)
+    logger.debug("Predictions written to temp parquet: %s", path)
+    return str(path)
 
 
 def resolve_evaluate_columns(
@@ -189,14 +222,14 @@ def resolve_evaluate_columns(
 ) -> tuple[list[str], FeatureSchema]:
     """Resolve which feature columns the scored model expects.
 
-    WS0 decision D-c: the model-instance link is the *subset schema logged
+    The model-instance link is the *subset schema logged
     with the run*, not a copy of the data. Evaluation therefore reads the
     scored run's ``config/features_schema.json`` artifact and uses exactly
     those columns, falling back to the config ``features.select`` when the
     artifact cannot be found.
 
     With no ``run_id`` (default) the champion run is resolved via the alias;
-    when ``run_id`` is given (WS6 D10) the columns come from *that* run's own
+    when ``run_id`` is given the columns come from *that* run's own
     schema artifact, so a ``RUN_ID=`` evaluation reads the scored run's input
     contract — never the champion's, never the config's.
 
@@ -280,7 +313,9 @@ def resolve_evaluate_columns(
             selection_summary(cfg.features.select, feature_cols),
         )
 
-    missing = [c for c in feature_cols if c not in available]
+    # ``horizon_step`` is an input of ``shared`` models built by stacking at
+    # score time (training.horizon.HORIZON_STEP_COL) — never a superset column.
+    missing = [c for c in feature_cols if c not in available and c != "horizon_step"]
     if missing:
         raise ValueError(
             f"The champion model expects {len(missing)} column(s) that are not "
@@ -290,11 +325,13 @@ def resolve_evaluate_columns(
             "against a different superset (re-train)."
         )
 
-    subset = schema.subset(feature_cols)
+    subset = schema.subset([c for c in feature_cols if c != "horizon_step"])
     logger.info(
         "Evaluation selection: %s", selection_summary(cfg.features.select, feature_cols)
     )
-    return subset.feature_names(), subset
+    # The run's own column list (training order, incl. ``horizon_step`` for
+    # shared runs); the schema covers the superset columns only.
+    return list(feature_cols), subset
 
 
 def load_test_features(

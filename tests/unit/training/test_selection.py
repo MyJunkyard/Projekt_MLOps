@@ -1,5 +1,4 @@
-"""
-Unit tests — training selection against a materialised superset.
+"""Unit tests — training selection against a materialised superset.
 
 Covers groups, explicit columns, the ``lags`` group alias, canonical
 (schema) ordering, actionable errors for missing groups / missing superset,
@@ -255,7 +254,7 @@ class TestMissingArtifacts:
         cfg = _make_cfg(tmp_path, {"calendar": {"enabled": True}})
         directory = tmp_path / "superset"
         _materialise_into(cfg, sample_df, directory)
-        (directory / "manifest.json").unlink()
+        (directory / "features_hourly_manifest.json").unlink()
         with pytest.raises(FileNotFoundError, match="manifest"):
             load_superset_features(cfg)
 

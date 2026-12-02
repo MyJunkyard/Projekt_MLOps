@@ -1,6 +1,7 @@
-﻿"""
-Unit tests for the evaluation package — test feature loading, results
-table, plots, residual breakdown, and MLflow result logging.
+﻿"""Unit tests for the evaluation package.
+
+Covers test feature loading, the results table, plots, residual breakdown,
+and MLflow result logging.
 """
 
 import logging
@@ -203,7 +204,7 @@ class TestResidualBreakdown:
         assert isinstance(result, pd.DataFrame)
 
     def test_price_quantile_grouping(self):
-        """Positive (WS4): quantiles=4 bins the actual price into 4 bins."""
+        """Positive: quantiles=4 bins the actual price into 4 bins."""
         y_true = np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0])
         y_pred = y_true + 1.0
         evaluation = EvaluationConfig(residual_breakdown=[])
@@ -216,7 +217,7 @@ class TestResidualBreakdown:
         assert (q_rows["count"] == 2).all()
 
     def test_quantiles_zero_disables_grouping(self):
-        """Negative (WS4): quantiles=0 adds no price_quantile rows."""
+        """Negative: quantiles=0 adds no price_quantile rows."""
         y_true = np.array([10.0, 20.0, 30.0, 40.0])
         y_pred = y_true
         evaluation = EvaluationConfig(residual_breakdown=[])
@@ -228,7 +229,7 @@ class TestResidualBreakdown:
         assert (result["grouping"] == "direction").any()
 
     def test_direction_classification(self):
-        """Positive (WS4): rising/falling/flat from the actual's own change."""
+        """Positive: rising/falling/flat from the actual's own change."""
         # diffs: nan, +1, +1, 0, -1  → rising(2), flat(1), falling(1)
         y_true = np.array([10.0, 11.0, 12.0, 12.0, 11.0])
         y_pred = y_true
@@ -245,7 +246,7 @@ class TestResidualBreakdown:
 
 
 class TestResidualAnalysisPlots:
-    """WS4 step 1 — the three new residual-analysis plot functions."""
+    """The three residual-analysis plot functions."""
 
     def test_residuals_over_time_creates_png(self, tmp_path):
         """Positive: writes a non-empty PNG for a multi-row series."""
@@ -379,7 +380,7 @@ class TestLogEvaluationResults:
 
 
 class TestLogPredictions:
-    """§4.7: log_predictions writes a temp parquet and returns its path."""
+    """``log_predictions`` writes a temp parquet and returns its path."""
 
     @mock.patch("src.evaluation.reporting.mlflow")
     def test_writes_temp_parquet_and_returns_path(self, mock_mlflow, tmp_path):
@@ -447,3 +448,24 @@ class TestLogPredictions:
         finally:
             os.unlink(path)
 
+
+
+class TestLogPredictionsName:
+    """``reporting.log_predictions`` writes the exact artifact basename."""
+
+    def test_exact_basename(self):
+        """Positive: the file is named predictions_test.parquet (not random)."""
+        import shutil
+        from pathlib import Path
+
+        import pandas as pd
+
+        from src.evaluation.reporting import log_predictions
+
+        frame = pd.DataFrame({"timestamp": [1], "y_true": [1.0], "y_pred": [1.0]})
+        path = Path(log_predictions(frame, artifact_name="predictions_test.parquet"))
+        try:
+            assert path.name == "predictions_test.parquet"
+            pd.testing.assert_frame_equal(pd.read_parquet(path), frame)
+        finally:
+            shutil.rmtree(path.parent, ignore_errors=True)

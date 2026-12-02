@@ -1,11 +1,9 @@
-"""
-Unit tests for the WS4 residual-analysis orchestrator
-(``src/evaluation/analysis.py``).
+"""Unit tests for the residual-analysis orchestrator (evaluation/analysis.py).
 
-Covers the import guard (D4-a/D4-h: the evaluation package must pull in no
-``src.training``), the split-prefixed artifact contract (D4-c), the
+Covers the import guard (the evaluation package must pull in no
+``src.training``), the split-prefixed artifact contract, the
 ``generate_plots: false`` hermiticity contract, and the single-owner rule for
-the sample-week window (D4-d).
+the sample-week window.
 """
 
 import logging
@@ -44,7 +42,7 @@ def _split_frame(df, cfg, split: str):
 
 class TestEvaluationImportGuard:
     def test_evaluation_package_imports_no_src_training(self):
-        """Regression guard (D4-a/D4-h): no ``evaluation -> training`` edge.
+        """Regression guard: no ``evaluation -> training`` import edge.
 
         Runs in a subprocess so a ``src.training`` module imported by an
         earlier test in this process cannot mask a real violation.
@@ -69,7 +67,7 @@ class TestEvaluationImportGuard:
 
 class TestAnalysisResult:
     def test_is_frozen(self):
-        """D4-b: the result is an immutable frozen dataclass."""
+        """Positive: the result is an immutable frozen dataclass."""
         import dataclasses
 
         result = AnalysisResult(
@@ -120,7 +118,7 @@ class TestRunAnalysis:
     def test_predictions_have_correct_columns(
         self, tmp_path, sample_config, sample_df_with_features
     ):
-        """§4.6: predictions DataFrame has timestamp, y_true, y_pred columns."""
+        """Positive: predictions DataFrame has timestamp, y_true, y_pred columns."""
         df = _split_frame(sample_df_with_features, sample_config, "test")
 
         result = run_analysis(
@@ -144,7 +142,7 @@ class TestRunAnalysis:
     ):
         """Negative: plots off -> metrics returned, no ``reports/`` writes.
 
-        §4.6: predictions frame is still built unconditionally.
+        The predictions frame is still built unconditionally.
         """
         sample_config.evaluation.generate_plots = False
         df = _split_frame(sample_df_with_features, sample_config, "test")
@@ -162,14 +160,14 @@ class TestRunAnalysis:
         assert result.artifact_paths == ()
         assert sorted(result.metrics) == ["mae", "rmse"]
         assert not out.exists()
-        # §4.6: predictions are built even when plots are off (hermetic path).
+        # Predictions are built even when plots are off (hermetic path).
         assert list(result.predictions.columns) == ["timestamp", "y_true", "y_pred"]
         assert len(result.predictions) == len(df)
 
     def test_sample_week_inside_split_emits_window(
         self, tmp_path, sample_config, sample_df_with_features
     ):
-        """Positive (D4-d): ``sample_week`` in this split -> window artifact."""
+        """Positive: ``sample_week`` in this split -> window artifact."""
         sample_config.evaluation.sample_week = date(2024, 1, 1)
         df = _split_frame(sample_df_with_features, sample_config, "test")
         out = tmp_path / "reports"
@@ -190,7 +188,7 @@ class TestRunAnalysis:
     def test_sample_week_outside_split_warns_and_skips(
         self, tmp_path, caplog, sample_config, sample_df_with_features
     ):
-        """Negative (D4-d): window outside the split -> WARNING, no artifact.
+        """Negative: window outside the split -> WARNING, no artifact.
 
         The val split ends before ``sample_week`` starts, so only the test
         split may own the window; val must warn and emit none.
@@ -217,7 +215,7 @@ class TestRunAnalysis:
     def test_naive_period_passthrough_to_compute_metrics(
         self, tmp_path, sample_config, sample_df_with_features
     ):
-        """§4.7: naive_period forwarded to compute_metrics (rMAE at evaluate time)."""
+        """Positive: naive_period reaches compute_metrics (rMAE at evaluate time)."""
         df = _split_frame(sample_df_with_features, sample_config, "test")
         out = tmp_path / "reports"
 

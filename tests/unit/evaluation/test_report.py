@@ -1,8 +1,9 @@
-"""Unit tests for evaluation/report.py — the cross-run comparison table (WS6).
+"""Unit tests for evaluation/report.py — the cross-run comparison table.
 
-The builder is a pure reader of the MLflow store; all MLflow is mocked so no
-tracking server is needed in tier 1 (plan §8). These pin the filter string, the
-run selection, the table shape, and the --dm reservation (D12).
+The plain table builder is a pure reader of the MLflow store (``--dm`` records
+its result on candidate runs); all MLflow is mocked so no tracking server is
+needed in unit tests. These pin the filter string, the run selection, the
+table shape, and the ``--dm`` comparison.
 """
 
 from unittest import mock
@@ -53,23 +54,23 @@ class TestBuildFilterString:
         assert _build_filter_string(series=None, exp_id=None) is None
 
     def test_series_only(self):
-        """Positive: series maps to the mlflow.series tag."""
+        """Positive: series maps to the series run tag."""
         assert (
             _build_filter_string(series="B", exp_id=None)
-            == "tags.`mlflow.series` = 'B'"
+            == "tags.`series` = 'B'"
         )
 
     def test_exp_id_only(self):
-        """Positive: exp_id maps to the mlflow.exp_id tag."""
+        """Positive: exp_id maps to the exp_id run tag."""
         assert (
             _build_filter_string(series=None, exp_id="EXP-010")
-            == "tags.`mlflow.exp_id` = 'EXP-010'"
+            == "tags.`exp_id` = 'EXP-010'"
         )
 
     def test_both_combined_with_and(self):
         """Positive: both selectors combine with 'and'."""
         result = _build_filter_string(series="B", exp_id="EXP-010")
-        assert "mlflow.series" in result and "mlflow.exp_id" in result
+        assert "`series`" in result and "`exp_id`" in result
         assert " and " in result
 
 
@@ -80,16 +81,28 @@ class TestFormatRow:
         """Positive: params and metrics land in the row; metrics are 4dp."""
         run = _fake_run(
             "r1",
-            "xgboost-v1",
+            "xgboost-single_step",
             params={"temporal_strategy": "single_step", "derivative_order": "1,2"},
             metrics={"rmse": 1.23456},
         )
         row = _format_row(run, ["rmse", "mae"])
-        assert row["run_name"] == "xgboost-v1"
+        assert row["run_name"] == "xgboost-single_step"
         assert row["temporal_strategy"] == "single_step"
         assert row["derivative_order"] == "1,2"
         assert row["rmse"] == "1.2346"
         assert row["mae"] == ""  # missing metric → blank, not 0
+
+    def test_multi_step_mean_shown_under_metric(self):
+        """Positive: a direct/shared run's ``mae_h_mean`` fills the mae column."""
+        run = _fake_run(
+            "r3", "xgboost-direct-h24", metrics={"mae_h_mean": 2.5, "mae_h1": 1.0}
+        )
+        assert _format_row(run, ["mae"])["mae"] == "2.5000"
+
+    def test_plain_metric_wins_over_mean(self):
+        """Negative: a single-step metric is never replaced by a mean."""
+        run = _fake_run("r4", "x", metrics={"mae": 1.0, "mae_h_mean": 9.0})
+        assert _format_row(run, ["mae"])["mae"] == "1.0000"
 
     def test_missing_params_blank(self):
         """Positive: a param the run did not log shows as blank."""
@@ -133,8 +146,8 @@ class TestBuildReport:
         build_report(sample_config, series="B", exp_id="EXP-010")
 
         _, kwargs = client.search_runs.call_args
-        assert "mlflow.series" in kwargs["filter_string"]
-        assert "mlflow.exp_id" in kwargs["filter_string"]
+        assert "`series`" in kwargs["filter_string"]
+        assert "`exp_id`" in kwargs["filter_string"]
 
     @mock.patch("src.evaluation.report.mlflow")
     def test_table_has_header_and_metric_columns(self, mock_mlflow, sample_config):
@@ -152,7 +165,7 @@ class TestBuildReport:
         header = table.splitlines()[0]
         assert "run_name" in header
         assert "rmse" in header and "mae" in header
-        # The §2 experiment params are columns too.
+        # The experiment params are columns too.
         assert "temporal_strategy" in header
 
     @mock.patch("src.evaluation.report.mlflow")
@@ -205,10 +218,10 @@ class TestBuildReport:
         assert "candidate better" in table
         assert "_F8:" in table
 
-    def test_dm_no_reference_raises_naming_d14(self, sample_config):
-        """Negative: no --reference and no config value → error naming D14."""
+    def test_dm_no_reference_raises(self, sample_config):
+        """Negative: no --reference and no config value → actionable error."""
         sample_config.evaluation.dm_reference_run_id = None
-        with pytest.raises(ValueError, match="D14"):
+        with pytest.raises(ValueError, match="dm_reference_run_id"):
             build_report(sample_config, dm=True)
 
     def test_dm_config_reference_used(self, sample_config):
@@ -234,7 +247,7 @@ class TestBuildReport:
         assert mock_cmp.call_args[0][2] == "r-cfg-ref"
 
     def test_dm_reference_missing_predictions_raises(self, sample_config):
-        """Negative: reference without predictions → whole command raises (§3 guard)."""
+        """Negative: reference without predictions → whole command raises."""
         sample_config.evaluation.dm_reference_run_id = "r-ref-no-pred"
         with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
             client = mock_mlflow.MlflowClient.return_value

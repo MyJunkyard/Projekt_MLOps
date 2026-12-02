@@ -1,12 +1,10 @@
-﻿"""
-training/registry.py — MLflow logging, registration, and promotion (WS4 D4-h).
+﻿"""training/registry.py — MLflow logging, registration, and promotion.
 
-Moved verbatim from ``train.py`` (Workstream 0 module restructure): the
-MLflow mechanics are a separate role from the training orchestration.
+The MLflow mechanics are a separate role from the training orchestration.
 """
 
-import json
 import logging
+import tempfile
 from pathlib import Path
 
 import mlflow
@@ -17,14 +15,42 @@ from src.common.hashing import compute_params_hash, get_git_commit_hash
 from src.common.schema import FeatureSchema
 from src.common.schema_artifact import SCHEMA_ARTIFACT_NAME
 from src.common.superset import read_manifest, superset_paths
+from src.config.loader import get_active_config_path
 from src.config.models import PipelineConfig
 
 MODULE_LOGGER_NAME = "src.training.registry"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
-#: Stage-4 tree. Bumped per stage; Stage-2/3 runs keep their own ``stage``
-#: value (WS6 decision D9). Written by code — never authorable in config.
+#: Project stage, logged as the ``stage`` run tag so runs from different
+#: stages stay distinguishable. Written by code — never authorable in config.
 STAGE = "4"
+
+#: Run-root artifact names (docs/contracts.md §6). Exact names matter:
+#: ``training.comparison.load_predictions`` reads ``predictions_{split}``.
+PREDICTIONS_VAL_ARTIFACT = "predictions_val.parquet"
+LEARNING_CURVE_ARTIFACT = "learning_curve.json"
+TRAINING_HISTORY_ARTIFACT = "training_history.json"
+FEATURE_IMPORTANCES_ARTIFACT = "feature_importances/feature_importances.json"
+
+
+def log_predictions_artifact(predictions: pd.DataFrame, artifact_name: str) -> None:
+    """Log a predictions frame as ``<artifact_name>`` at the run root.
+
+    ``log_artifact`` keeps the local file's basename, so the parquet is
+    written under its exact final name inside a temporary directory (a
+    ``mkstemp`` file would carry a random name, and
+    ``predictions_val.parquet`` would never exist).
+
+    Args:
+        predictions: Frame with ``timestamp``, ``y_true``, ``y_pred`` (plus
+            ``origin_timestamp`` / ``horizon_step`` for multi-step runs).
+        artifact_name: Final artifact file name, e.g.
+            ``predictions_val.parquet``.
+    """
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        path = Path(tmp_dir) / artifact_name
+        predictions.to_parquet(path, index=False)
+        mlflow.log_artifact(str(path))
 
 
 def _log_param_once(key: str, value: object, seen: set[str]) -> None:
@@ -54,7 +80,7 @@ def _log_param_once(key: str, value: object, seen: set[str]) -> None:
 
 
 def _join(values: list) -> str:
-    """Comma-join a list of scalars for a flat MLflow param (WS6 D2).
+    """Comma-join a list of scalars for a flat MLflow param.
 
     ``str(list)`` would render ``"[3, 6, 12]"`` — unreadable in the compare
     table and un-sortable — so ``order: [1, 2]`` becomes ``"1,2"`` and
@@ -91,16 +117,7 @@ def log_feature_importances(model, feature_names: list[str]) -> None:
     importance_dict = dict(
         sorted(importance_dict.items(), key=lambda x: x[1], reverse=True)
     )
-
-    # Log as JSON artifact
-    import tempfile
-
-    with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False) as f:
-        json.dump(importance_dict, f, indent=2)
-        temp_path = f.name
-
-    mlflow.log_artifact(temp_path, artifact_path="feature_importances")
-    Path(temp_path).unlink()
+    mlflow.log_dict(importance_dict, FEATURE_IMPORTANCES_ARTIFACT)
 
 
 def log_to_mlflow(
@@ -121,28 +138,27 @@ def log_to_mlflow(
     learning_curve: dict | None = None,
     training_history: list[dict] | None = None,
     is_baseline: bool = False,
-    model_artifact_blob: bytes | None = None,
-    model_artifact_name: str | None = None,
+    model_tags: dict[str, str] | None = None,
 ) -> str:
     """Log model, params, and metrics to MLflow.
 
     Logs:
     - Model parameters (from ``model.params``)
     - Model type and temporal config (resolution, horizon)
-    - WS6 experiment params: temporal strategy, derivative order/smoothing
+    - Experiment params: temporal strategy, derivative order/smoothing
       windows (comma-joined), the resolved column selection
       (``select_groups``/``select_columns_n``), the superset contents
       (``superset_groups``) and — only when ``feature_schema`` is passed — the
       run's own selection (``feature_groups``, ``n_features``). Every param
-      goes through :func:`_log_param_once` (WS6 D1) so a ``model.params``
+      goes through :func:`_log_param_once` so a ``model.params``
       collision fails loudly here, not inside MLflow.
-    - Per-split row counts as ``n_rows_train/_val/_test`` (WS6 D6) when given
-    - ``run_tags`` from config as MLflow tags (WS6 D4); ``stage`` (``STAGE``)
+    - Per-split row counts as ``n_rows_train/_val/_test`` when given
+    - ``run_tags`` from config as MLflow tags; ``stage`` (``STAGE``)
     - The resolved subset feature schema as ``config/features_schema.json``
     - Full ``params.yaml``, the raw-data manifest (``config/manifest.json`` +
       ``manifest_sha256`` tag) and the superset manifest
       (``config/superset/manifest.json`` + ``superset_path`` /
-      ``superset_materialisation_hash`` tags) for provenance (WS6 D5)
+      ``superset_materialisation_hash`` tags) for provenance
     - Tags: ``params_hash`` (SHA256 fingerprint), ``git_commit``, ``stage``
 
     If ``promote_to_production`` is True and the model was registered, the
@@ -162,18 +178,32 @@ def log_to_mlflow(
         feature_schema: The RESOLVED SUBSET ``FeatureSchema`` actually trained
             on. Logged as ``config/features_schema.json`` so serving and
             evaluation can resolve this model's exact input contract from its
-            own run (WS0 decision D-c). When ``None`` the artifact is skipped
+            own run. When ``None`` the artifact is skipped
             with a warning and the schema-derived params (``feature_groups``,
             ``n_features``) are omitted.
         row_counts: Optional ``{"train": n, "val": n, "test": n}`` of rows per
             split *after* the NaN/warm-up policy — the number the model
-            actually saw (WS6 D6). Logged as ``n_rows_train/_val/_test`` so a
+            actually saw. Logged as ``n_rows_train/_val/_test`` so a
             silent row-set shift is visible in the compare table. ``None``
             logs no row-count params.
         run_name: Optional name for the MLflow run.
         promote_to_production: Whether to set the champion alias on the
             newly registered version. Defaults to False (safe default —
             baselines are registered but never promoted).
+        best_iteration: Early-stopping best iteration (param), if any.
+        best_score: Early-stopping best validation score (param), if any.
+        naive_period_resolved: The seasonal-naive period actually used.
+        predictions: Val-split predictions, logged as
+            ``predictions_val.parquet`` at the run root.
+        learning_curve: ``{"val_0": [{"iteration": i, "<eval_metric>": v}]}``,
+            logged as ``learning_curve.json``.
+        training_history: Wrapper per-epoch history; logged as
+            ``learning_curve.json`` (``{"val_0": history}``) when no
+            ``learning_curve`` is given, else as ``training_history.json``.
+        is_baseline: Baseline runs carry no feature schema (debug log only).
+        model_tags: Extra tags written to the run AND the registered model
+            version (e.g. ``requires_context``, ``output_horizon`` — read by
+            serving to refuse models it cannot serve).
 
     Returns:
         The MLflow run ID as a string.
@@ -185,14 +215,14 @@ def log_to_mlflow(
     with mlflow.start_run(run_name=run_name) as run:
         run_id = run.info.run_id
 
-        # WS6 (D4): apply run_tags immediately, before any other tag, so the
+        # Apply run_tags immediately, before any other tag, so the
         # EXPERIMENTS.md convention keys are the first thing written. An
         # invalid key never reaches here — MlflowConfig.run_tags is validated
         # at load (RESERVED_RUN_TAGS) — so there is no WARNING branch.
         for tag_key, tag_value in cfg.mlflow.run_tags.items():
             mlflow.set_tag(tag_key, str(tag_value))
 
-        # WS6 (D1): every param flows through one guard so a model.params key
+        # Every param flows through one guard so a model.params key
         # colliding with a pipeline-prefixed key fails here with a clear
         # message, instead of inside MLflow's "Changing param values" error.
         seen: set[str] = set()
@@ -201,17 +231,16 @@ def log_to_mlflow(
         for key, value in cfg.model.params.items():
             _log_param_once(key, value, seen)
 
-        # Log model type and temporal config (existing keys — Stage-2/3 runs
-        # depend on them, so they keep their names).
+        # Log model type and temporal config.
         _log_param_once("model_type", cfg.model.type, seen)
         _log_param_once("resolution", cfg.temporal.resolution, seen)
         _log_param_once("horizon", cfg.temporal.horizon, seen)
 
-        # WS6 experiment params: the settings that define an experiment, as
-        # flat scalars so the compare table can filter/sort on them (§2 table).
-        # Lists are comma-joined (D2); weather-derivative params are logged
-        # unconditionally (the block is inert in config but WS3 will select on
-        # it, keeping EXP-011 comparable without a WS6 follow-up).
+        # Experiment params: the settings that define an experiment, as
+        # flat scalars so the compare table can filter/sort on them. Lists
+        # are comma-joined; weather-derivative params are logged
+        # unconditionally, although the block is not built yet, so EXP-011
+        # runs stay comparable once it is.
         _log_param_once("temporal_strategy", cfg.temporal.strategy, seen)
         _log_param_once("derivative_order", _join(cfg.features.derivatives.order), seen)
         _log_param_once(
@@ -249,22 +278,25 @@ def log_to_mlflow(
         # Log per-split row counts
         _log_row_counts(row_counts, seen)
 
-        # Log WS7 training-half params
-        _log_ws7_params(best_iteration, best_score, naive_period_resolved, seen)
+        # Log early-stopping and seasonal-naive params
+        _log_fit_params(best_iteration, best_score, naive_period_resolved, seen)
 
         # Log params hash for quick run comparison
         params_hash = compute_params_hash()
         mlflow.set_tag("params_hash", params_hash)
 
-        # Log full params.yaml as artifact for reproducibility
-        params_path = Path("params.yaml")
+        # Log the active config file as ``config/params.yaml`` (stable name
+        # whatever file --config pointed at) for reproducibility.
+        params_path = Path(get_active_config_path())
         if params_path.exists():
-            mlflow.log_artifact(str(params_path), artifact_path="config")
+            mlflow.log_text(
+                params_path.read_text(encoding="utf-8"), "config/params.yaml"
+            )
 
         # Log provenance: raw-data manifest + sha256 tag
         _log_manifest_provenance(cfg)
 
-        # Log the superset manifest (WS6 D5): the provenance of the feature
+        # Log the superset manifest: the provenance of the feature
         # superset this run trained on. Nested under ``config/superset/`` so
         # its ``manifest.json`` basename does not overwrite the raw-data
         # ``config/manifest.json`` (same basename, verified collision).
@@ -273,8 +305,11 @@ def log_to_mlflow(
         superset_paths_for_run = superset_paths(cfg)
         superset_manifest = read_manifest(superset_paths_for_run)
         if superset_manifest is not None:
-            mlflow.log_artifact(
-                str(superset_paths_for_run.manifest), artifact_path="config/superset"
+            # Stable artifact name whatever the on-disk (per-resolution or
+            # legacy) manifest file is called.
+            mlflow.log_text(
+                superset_manifest.model_dump_json(indent=2),
+                "config/superset/manifest.json",
             )
             mlflow.set_tag("superset_path", str(superset_paths_for_run.parquet))
             mlflow.set_tag(
@@ -289,8 +324,8 @@ def log_to_mlflow(
             )
 
         # Log the feature schema sidecar: the metadata registry describing
-        # every column of the superset. WS0 logs the RESOLVED SUBSET schema
-        # (the per-run model-instance link, decision D-c) rather than the
+        # every column of the superset. It logs the RESOLVED SUBSET schema
+        # (the per-run model-instance link) rather than the
         # whole-superset file, so serving/evaluation can resolve a model's
         # exact input contract from its own run's artifacts.
         if feature_schema is not None:
@@ -300,8 +335,7 @@ def log_to_mlflow(
             # path read_feature_schema (and serving's load_feature_schema) always
             # looks up. No temp file is needed: unlike log_artifact, which needs a
             # real local file to copy and appends its basename, log_text takes a
-            # destination path, so the random NamedTemporaryFile basename was
-            # unnecessary and was the bug.
+            # destination path.
             mlflow.log_text(
                 feature_schema.model_dump_json(indent=2),
                 artifact_file="config/" + SCHEMA_ARTIFACT_NAME,
@@ -329,57 +363,23 @@ def log_to_mlflow(
         for name, value in metrics.items():
             mlflow.log_metric(name, value)
 
-        # WS7 (4.5b): optional training-half artifacts.
-        # predictions -> predictions_val.parquet (temp file + log_artifact,
-        # same pattern as feature_schema). The temp file is named after the
-        # artifact so MLflow stores it under the right basename at run root.
+        # Training artifacts at exact run-root names.
         if predictions is not None:
-            import os
-            import tempfile
-
-            fd, temp_path = tempfile.mkstemp(
-                suffix=".parquet", prefix="predictions_val_"
-            )
-            os.close(fd)
-            try:
-                mlflow.log_artifact(
-                    temp_path, artifact_path=os.path.basename(temp_path)
-                )
-            finally:
-                Path(temp_path).unlink(missing_ok=True)
-            logger.info("Logged val-split predictions as predictions_val.parquet")
-
-        # WS7 (4.5b): learning curve -> learning_curve.json.
+            log_predictions_artifact(predictions, PREDICTIONS_VAL_ARTIFACT)
+            logger.info("logged val-split predictions as %s", PREDICTIONS_VAL_ARTIFACT)
         if learning_curve is not None:
-            import os
-            import tempfile
-
-            fd, temp_path = tempfile.mkstemp(suffix=".json", prefix="learning_curve_")
-            os.close(fd)
-            try:
-                mlflow.log_artifact(
-                    temp_path, artifact_path=os.path.basename(temp_path)
-                )
-            finally:
-                Path(temp_path).unlink(missing_ok=True)
-            logger.info("Logged learning curve as learning_curve.json")
-
-        # WS5: wrapper training history -> learning_curve.json.
+            mlflow.log_dict(learning_curve, LEARNING_CURVE_ARTIFACT)
+            logger.info("logged learning curve as %s", LEARNING_CURVE_ARTIFACT)
         if training_history:
-            import os
-            import tempfile
-
-            fd, temp_path = tempfile.mkstemp(suffix=".json", prefix="learning_curve_")
-            os.close(fd)
-            try:
-                with open(temp_path, "w", encoding="utf-8") as f:
-                    json.dump({"val_0": training_history}, f, indent=2)
-                mlflow.log_artifact(
-                    temp_path, artifact_path=os.path.basename(temp_path)
-                )
-            finally:
-                Path(temp_path).unlink(missing_ok=True)
-            logger.info("Logged wrapper training history as learning_curve.json")
+            # One producer per file: the wrapper history is THE learning
+            # curve unless an early-stopping curve was logged already.
+            history_name = (
+                TRAINING_HISTORY_ARTIFACT
+                if learning_curve is not None
+                else LEARNING_CURVE_ARTIFACT
+            )
+            mlflow.log_dict({"val_0": training_history}, history_name)
+            logger.info("logged wrapper training history as %s", history_name)
 
         # Log model to MLflow, register, and optionally promote to champion
         _log_model_and_promote(
@@ -387,9 +387,7 @@ def log_to_mlflow(
             cfg,
             registered_model_name,
             promote_to_production,
-            model_artifact_blob,
-            model_artifact_name,
-            seen,
+            model_tags or {},
         )
         promote = promote_to_production and cfg.mlflow.promote_to_production
 
@@ -398,7 +396,9 @@ def log_to_mlflow(
             log_feature_importances(model, feature_names)
 
         # Log run tags (git_commit, stage, model_type, is_baseline, etc.)
-        _log_run_tags(cfg, is_baseline, promote)
+        _log_run_tags(cfg, registered_model_name, is_baseline, promote)
+        for tag_key, tag_value in (model_tags or {}).items():
+            mlflow.set_tag(tag_key, str(tag_value))
 
         logger.debug("MLflow tracking URI: %s", cfg.mlflow.tracking_uri)
         logger.debug("MLflow experiment: %s", cfg.mlflow.experiment_name)
@@ -421,36 +421,6 @@ def _log_manifest_provenance(cfg: PipelineConfig) -> None:
                 mlflow.set_tag("manifest_sha256", manifest_sha)
         except (_json.JSONDecodeError, OSError) as exc:
             logger.warning("Could not read %s: %s", raw_manifest_path, exc)
-
-
-def _log_pipeline_config_params(
-    cfg: PipelineConfig, seen: set[str]
-) -> None:
-    """Log pipeline config params: feature blocks, lags, target, resolution."""
-    _log_param_once(
-        "features.select_groups", _join(cfg.features.select_groups), seen
-    )
-    if cfg.features.select_columns_n is not None:
-        _log_param_once(
-            "features.select_columns_n", cfg.features.select_columns_n, seen
-        )
-
-    availability_lags = cfg.data.availability_lags
-    if availability_lags:
-        _log_param_once(
-            "data.availability_lags", str(availability_lags), seen
-        )
-
-    _log_param_once("data.target_col", cfg.data.target_col, seen)
-    _log_param_once("data.resolution", cfg.data.resolution, seen)
-    _log_param_once("data.horizon", cfg.data.horizon, seen)
-
-
-def _log_model_params(cfg: PipelineConfig, seen: set[str]) -> None:
-    """Log model.params entries flattened into the param namespace."""
-    if cfg.model.params:
-        for key, value in cfg.model.params.items():
-            _log_param_once(f"model.{key}", value, seen)
 
 
 def _log_superset_params(cfg: PipelineConfig, seen: set[str]) -> None:
@@ -486,13 +456,13 @@ def _log_row_counts(
             _log_param_once(f"n_rows_{split}", int(count), seen)
 
 
-def _log_ws7_params(
+def _log_fit_params(
     best_iteration: int | None,
     best_score: float | None,
     naive_period_resolved: int | None,
     seen: set[str],
 ) -> None:
-    """Log WS7 training-half params."""
+    """Log the early-stopping result and the resolved seasonal-naive period."""
     if best_iteration is not None:
         _log_param_once("best_iteration", int(best_iteration), seen)
     if best_score is not None:
@@ -506,75 +476,69 @@ def _log_model_and_promote(
     cfg: PipelineConfig,
     registered_model_name: str,
     promote_to_production: bool,
-    model_artifact_blob: bytes | None,
-    model_artifact_name: str | None,
-    seen: set[str],
+    model_tags: dict[str, str],
 ) -> None:
-    """Log model to MLflow, register, and optionally promote to champion."""
-    model_info = None
-    if model_artifact_blob is not None:
-        # Log raw artifact blob for non-sklearn models
-        import tempfile
-        import os
+    """Log the model, register it, tag the version, optionally promote it.
 
-        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as tmp:
-            tmp.write(model_artifact_blob)
-            tmp_path = tmp.name
-        mlflow.log_artifact(tmp_path, artifact_path="model")
-        os.unlink(tmp_path)
-    else:
-        # Use cloudpickle serialization: MLflow 3.x defaults to skops,
-        # which refuses to serialize XGBoost models and the custom
-        # baseline classes unless they are explicitly whitelisted.
-        model_info = log_model(
-            sk_model=model,
-            name="model",
-            registered_model_name=registered_model_name,
-            serialization_format="cloudpickle",
+    Every model — including the ``DirectEnsemble`` of the ``direct`` strategy
+    and the sequence wrappers — goes through ``mlflow.sklearn.log_model``
+    with cloudpickle, so it is always registered (no raw-blob side path).
+    """
+    # Use cloudpickle serialization: MLflow 3.x defaults to skops, which
+    # refuses to serialize XGBoost models and the custom baseline/wrapper
+    # classes unless they are explicitly whitelisted.
+    model_info = log_model(
+        sk_model=model,
+        name="model",
+        registered_model_name=registered_model_name,
+        serialization_format="cloudpickle",
+    )
+    version = getattr(model_info, "registered_model_version", None)
+    if not version:
+        logger.debug("model logged without a registered version")
+        return
+
+    client = mlflow.MlflowClient()
+    for tag_key, tag_value in model_tags.items():
+        client.set_model_version_tag(
+            registered_model_name, str(version), tag_key, str(tag_value)
         )
 
     promote = promote_to_production and cfg.mlflow.promote_to_production
-    if promote and model_info is not None and model_info.registered_model_version:
-        client = mlflow.MlflowClient()
+    if promote:
         alias = cfg.mlflow.champion_alias
         client.set_registered_model_alias(
-            name=registered_model_name,
-            alias=alias,
-            version=str(model_info.registered_model_version),
+            name=registered_model_name, alias=alias, version=str(version)
         )
-        logger.info(
-            "Model version %s set as '%s' alias",
-            model_info.registered_model_version,
-            alias,
-        )
+        logger.info("Model version %s set as '%s' alias", version, alias)
     else:
-        if model_info is not None:
-            logger.debug(
-                "Model version %s registered without promotion "
-                "(promote_to_production=%s, config=%s)",
-                model_info.registered_model_version,
-                promote_to_production,
-                cfg.mlflow.promote_to_production,
-            )
-        else:
-            logger.debug(
-                "Model artifact blob logged without promotion "
-                "(promote_to_production=%s, config=%s)",
-                promote_to_production,
-                cfg.mlflow.promote_to_production,
-            )
+        logger.debug(
+            "Model version %s registered without promotion "
+            "(promote_to_production=%s, config=%s)",
+            version,
+            promote_to_production,
+            cfg.mlflow.promote_to_production,
+        )
 
 
 def _log_run_tags(
     cfg: PipelineConfig,
+    registered_model_name: str,
     is_baseline: bool,
     promote: bool,
 ) -> None:
-    """Log MLflow run tags: git_commit, stage, model_type, etc."""
+    """Log MLflow run tags: git_commit, stage, model_type, etc.
+
+    ``model_type`` is the registered-model name of THIS run (baselines are
+    ``baseline_*``, not the configured primary model type).
+    """
     mlflow.set_tag("git_commit", get_git_commit_hash())
     mlflow.set_tag("stage", STAGE)
-    mlflow.set_tag("model_type", cfg.model.model_type)
+    mlflow.set_tag("model_type", registered_model_name)
     mlflow.set_tag("is_baseline", "true" if is_baseline else "false")
+    mlflow.set_tag("promoted", "true" if promote else "false")
+    if is_baseline:
+        return  # the primary model's objective/eval_metric do not apply
 
     obj = cfg.model.params.get("objective")
     if obj is not None:

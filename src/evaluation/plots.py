@@ -1,12 +1,8 @@
-"""
-evaluation/plots.py — Plot generation for evaluation reporting.
+"""evaluation/plots.py — Plot generation for evaluation reporting.
 
-Moved verbatim from ``evaluate.py`` (Workstream 0 module restructure).
-
-WS4 (stage 4) adds the residual-analysis plot family —
+Holds ``plot_actual_vs_predicted`` and the residual-analysis plot family —
 ``plot_residuals_over_time``, ``plot_actual_vs_predicted_window`` and
-``plot_residual_breakdown`` — alongside the existing
-``plot_actual_vs_predicted``. Every function keeps the same shape: arrays /
+``plot_residual_breakdown``. Every function keeps the same shape: arrays /
 timestamps + output path in, saved path out; no config, no MLflow, no superset.
 Only ``src/evaluation/analysis.py`` composes them.
 """
@@ -94,7 +90,7 @@ def residual_breakdown(
             (list of grouping column names) and ``residual_quantiles``
             (default price-quantile bin count when ``quantiles`` is ``None``).
         quantiles: Number of price-quantile bins for an extra ``price_quantile``
-            grouping (WS4). ``None`` (default) uses
+            grouping. ``None`` (default) uses
             ``evaluation.residual_quantiles``; ``0`` disables the quantile
             grouping. Ties/duplicate bin edges are dropped (``duplicates="drop"``).
 
@@ -127,7 +123,7 @@ def residual_breakdown(
                 }
             )
 
-    # Price-quantile grouping (WS4): bin the ACTUAL price with qcut and group
+    # Price-quantile grouping: bin the ACTUAL price with qcut and group
     # the residuals by bin. ``quantiles=None`` defers to the config default;
     # ``0`` disables. Duplicate bin edges (heavy ties) are dropped; a fully
     # degenerate series still raises inside qcut, so guard it as a no-op.
@@ -155,9 +151,9 @@ def residual_breakdown(
                 exc,
             )
 
-    # Price-change direction grouping (WS4, Series B): sign of the actual's
+    # Price-change direction grouping (Series B): sign of the actual's
     # period-over-period change, computed WITHIN the split so the first row
-    # (NaN) is excluded and no leakage crosses the split boundary (D4-f).
+    # (NaN) is excluded and no leakage crosses the split boundary.
     direction = np.sign(pd.Series(y_true) - pd.Series(y_true).shift(1))
     for sign_value, label in ((1.0, "rising"), (-1.0, "falling"), (0.0, "flat")):
         mask = (direction == sign_value).to_numpy()

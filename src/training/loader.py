@@ -1,12 +1,11 @@
-"""
-training/loader.py — model loading and the split-feature assembly (WS4 D4-h).
+"""training/loader.py — model loading and the split-feature assembly.
 
-WS0 (stage 4, scheme B): training reads the materialised feature superset
-(``{superset_dir}/features_{resolution}.parquet``) instead of a pre-split
-``features.parquet``. All three superset files (parquet, schema sidecar,
-manifest) are REQUIRED — a missing artifact is an actionable error pointing at
-``make featurise``, never a silent fallback, because a half-materialised
-superset must not train a model on the wrong columns.
+Training reads the materialised feature superset
+(``{superset_dir}/features_{resolution}.parquet``). All three superset files
+(parquet, schema sidecar, manifest) are REQUIRED — a missing artifact is an
+actionable error pointing at ``make featurise``, never a silent fallback,
+because a half-materialised superset must not train a model on the wrong
+columns.
 
 The superset covers every enabled feature block. Each experiment narrows it
 via ``features.select`` (groups and/or explicit columns), so the dropna
@@ -18,7 +17,9 @@ weekly-scale lags keep rows a union-dropna artifact would discard.
 import importlib
 import logging
 from dataclasses import dataclass
+from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from src.common.hashing import get_git_commit_hash
@@ -32,9 +33,9 @@ from src.common.splits import get_split_masks
 from src.common.superset import selection_summary
 from src.config.models import ModelConfig, PipelineConfig
 from src.training.horizon import (
+    STEP_BY_RESOLUTION,
     build_horizon_targets,
-    drop_split_tail,
-    stack_shared_horizon,
+    horizon_valid_mask,
 )
 
 MODULE_LOGGER_NAME = "src.training.loader"
@@ -43,6 +44,7 @@ logger = logging.getLogger(MODULE_LOGGER_NAME)
 __all__ = [
     "FitOptions",
     "HorizonBundle",
+    "build_horizon_bundle",
     "get_git_commit_hash",
     "load_model",
     "load_superset_features",
@@ -69,8 +71,8 @@ def resolve_naive_period(resolution: str, naive_period: int | None = None) -> in
     one weekly season is chosen per resolution (168 h / 7 d / 1 wk).
 
     Guards: a zero/negative lag would make the rMAE/mASE denominator empty,
-    so non-positive values raise instead of silently yielding NaN downstream
-    (parent G9). An unknown resolution raises unless an explicit period is
+    so non-positive values raise instead of silently yielding NaN
+    downstream. An unknown resolution raises unless an explicit period is
     given.
 
     Args:
@@ -99,7 +101,7 @@ def resolve_naive_period(resolution: str, naive_period: int | None = None) -> in
     if naive_period <= 0:
         raise ValueError(
             f"naive_period must be a positive int (got {naive_period!r}) — "
-            "the seasonal-naive denominator would be empty (parent G9)."
+            "the seasonal-naive denominator would be empty."
         )
     return naive_period
 
@@ -109,19 +111,15 @@ class FitOptions:
     """Options returned by :func:`load_model` for the caller to pass to ``fit``.
 
     ``early_stopping_rounds`` and ``eval_metric`` are popped from
-    ``model_cfg.params`` before dynamic class construction (§4.5a / F1) so a
-    future non-XGBoost experiment is never handed XGBoost-specific kwargs.
-    ``objective`` is left in the params dict and forwarded by the model's own
-    param handling (F6).
+    ``model_cfg.params`` before dynamic class construction so a non-XGBoost
+    model is never handed XGBoost-specific kwargs. ``objective`` is left in
+    the params dict and forwarded by the model's own param handling.
 
-    ``main()`` consumes these options in its XGBoost training branch: when
-    ``early_stopping_rounds`` is set it trains through the native Booster API
-    (``xgboost.train`` with ``evals``/``early_stopping_rounds``/``eval_metric``
-    in the params) and re-attaches the fitted state onto the sklearn wrapper
-    (``_Booster``, ``best_iteration_``, ``best_score_``, ``evals_result_``);
-    otherwise it falls back to the generic ``model.fit(X_train, y_train)``.
+    ``training.fitting.fit_model`` consumes these options and dispatches
+    early stopping per model family; without ``early_stopping_rounds`` it
+    calls the generic ``model.fit(X_train, y_train)``.
 
-    Args:
+    Attributes:
         early_stopping_rounds: ES rounds popped from params, or ``None``.
         eval_metric: ES metric popped from params, or ``None``.
     """
@@ -132,44 +130,120 @@ class FitOptions:
 
 @dataclass(frozen=True)
 class HorizonBundle:
-    """Container for multi-step horizon targets (WS1).
+    """Multi-step data for the ``direct`` / ``shared`` / ``native`` strategies.
 
-    Returned by :func:`load_superset_features` when
-    ``cfg.temporal.strategy`` is ``"direct"`` or ``"shared"``. The
-    ``single_step`` strategy keeps the existing 5-tuple return.
+    Returned by :func:`load_superset_features` for every strategy except
+    ``single_step`` (which keeps its 5-tuple). Built by
+    :func:`build_horizon_bundle`, which evaluation reuses for the test split.
 
     Attributes:
-        X: Feature matrix (aligned to horizon targets for ``direct``,
-            or stacked for ``shared``).
-        y_splits: Per-horizon-target splits for ``direct``
-            (list of ``[y_h1, …, y_hH]`` per split), or a single stacked
-            ``y`` for ``shared``.
-        feature_cols: Selected feature column names.
+        X: Per split ``[train, val, test]``: features of the **valid**
+            origins (see ``training.horizon.horizon_valid_mask``), original
+            index kept.
+        Y: Per split: ``y_h1 … y_hH`` targets of those origins.
+        origin_ts: Per split: the origin timestamps.
+        feature_cols: Selected feature columns (no ``horizon_step``).
         subset_schema: Superset schema narrowed to the selection.
-        clean_frame: The full clean frame (for predictions artifacts).
-        strategy: ``"direct"`` or ``"shared"``.
-        horizon: Number of ahead steps (H).
-        split_end_indices: Exclusive end indices of train/val/test in the
-            full frame, used by ``drop_split_tail``.
+        clean_frame: The per-selection NaN-dropped frame (all rows).
+        split_masks: ``(train, val, test)`` boolean masks over ``clean_frame``.
+        valid: Boolean mask over ``clean_frame`` of valid origins.
+        strategy: ``"direct"``, ``"shared"`` or ``"native"``.
+        horizon: Number of steps H.
+        step: One native period.
+        target_by_ts: The full superset target indexed by timestamp (NaN
+            dropped) — the history the naive baselines forecast from.
     """
 
-    X: pd.DataFrame
-    y_splits: list[list[pd.Series]] | pd.Series
+    X: list[pd.DataFrame]
+    Y: list[pd.DataFrame]
+    origin_ts: list[pd.Series]
     feature_cols: list[str]
     subset_schema: FeatureSchema
     clean_frame: pd.DataFrame
+    split_masks: tuple[np.ndarray, np.ndarray, np.ndarray]
+    valid: np.ndarray
     strategy: str
     horizon: int
-    split_end_indices: tuple[int, int, int]
+    step: pd.Timedelta
+    target_by_ts: pd.Series
+
+    @property
+    def row_counts(self) -> dict[str, int]:
+        """Valid origins per split (logged as ``n_rows_*``)."""
+        return {
+            name: int(len(part))
+            for name, part in zip(("train", "val", "test"), self.X, strict=True)
+        }
 
 
-def load_model(model_cfg: ModelConfig) -> tuple[object, FitOptions]:
+def build_horizon_bundle(
+    frame: pd.DataFrame,
+    clean: pd.DataFrame,
+    feature_cols: list[str],
+    subset_schema: FeatureSchema,
+    cfg: PipelineConfig,
+) -> HorizonBundle:
+    """Build the multi-step bundle from a (clean) superset frame.
+
+    Args:
+        frame: The full superset (targets are looked up here, by timestamp,
+            so a future target exists even when that row's features are NaN).
+        clean: ``frame`` after the per-selection NaN drop (the origins).
+        feature_cols: Selected feature columns.
+        subset_schema: Schema of the selection.
+        cfg: Pipeline config (target, splits, resolution, horizon, strategy).
+
+    Returns:
+        The :class:`HorizonBundle`.
+    """
+    horizon = cfg.temporal.horizon
+    step = STEP_BY_RESOLUTION[cfg.temporal.resolution]
+    target_col = cfg.data.target_col
+    target_by_ts = frame.set_index("timestamp")[target_col].dropna()
+
+    origin_ts_all = clean["timestamp"]
+    targets = build_horizon_targets(origin_ts_all, target_by_ts, step, horizon)
+    valid = horizon_valid_mask(origin_ts_all, targets, step, horizon, cfg.data)
+    split_masks = get_split_masks(clean, cfg.data)
+
+    X_parts, Y_parts, ts_parts = [], [], []
+    for mask in split_masks:
+        keep = mask & valid
+        X_parts.append(clean.loc[keep, feature_cols])
+        Y_parts.append(targets.loc[keep])
+        ts_parts.append(origin_ts_all[keep])
+    dropped = int((~valid).sum())
+    logger.info(
+        "Horizon bundle (%s, H=%d): %d valid origins, %d dropped (targets "
+        "missing or crossing a split boundary)",
+        cfg.temporal.strategy,
+        horizon,
+        int(valid.sum()),
+        dropped,
+    )
+    return HorizonBundle(
+        X=X_parts,
+        Y=Y_parts,
+        origin_ts=ts_parts,
+        feature_cols=list(feature_cols),
+        subset_schema=subset_schema,
+        clean_frame=clean,
+        split_masks=split_masks,
+        valid=valid,
+        strategy=cfg.temporal.strategy,
+        horizon=horizon,
+        step=step,
+        target_by_ts=target_by_ts,
+    )
+
+
+def load_model(model_cfg: ModelConfig) -> tuple[Any, FitOptions]:
     """Dynamically load a model class from its fully qualified name.
 
     Pops ``early_stopping_rounds`` and ``eval_metric`` from
-    ``model_cfg.params`` **before** construction (§4.5a / F1), returning them
+    ``model_cfg.params`` **before** construction, returning them
     in a :class:`FitOptions` so the caller decides how to pass them to ``fit``.
-    ``objective`` stays in the params dict (F6).
+    ``objective`` stays in the params dict.
 
     Example: "sklearn.dummy.DummyRegressor" → sklearn.dummy.DummyRegressor
 
@@ -212,9 +286,8 @@ def load_superset_features(
 ] | HorizonBundle:
     """Open the superset, apply the selection, and build the split matrices.
 
-    For ``single_step`` strategy, returns the existing 5-tuple unchanged.
-    For ``direct`` / ``shared`` strategies, returns a :class:`HorizonBundle`
-    with per-horizon targets or the stacked dataset.
+    For ``single_step`` strategy, returns a 5-tuple.
+    For multi-step strategies, returns a :class:`HorizonBundle`.
 
     Args:
         cfg: Loaded pipeline configuration.
@@ -224,8 +297,8 @@ def load_superset_features(
         subset_schema, clean_frame)`` where ``X_splits``/``y_splits`` are
         ``[train, val, test]``.
 
-        For ``direct`` / ``shared``: a :class:`HorizonBundle` with the
-        strategy-specific target layout.
+        For ``direct`` / ``shared`` / ``native``: a :class:`HorizonBundle`
+        (``shared`` stacking happens in ``training.main``).
     """
     frame, schema = open_superset(cfg)
     feature_cols = resolve_selection(schema, cfg.features.select)
@@ -237,10 +310,7 @@ def load_superset_features(
     clean = drop_selected_nan_rows(frame, feature_cols, cfg.data.target_col)
     subset_schema = schema.subset(feature_cols)
 
-    strategy = cfg.temporal.strategy
-    horizon = cfg.temporal.horizon
-
-    if strategy == "single_step":
+    if cfg.temporal.strategy == "single_step":
         train_mask, val_mask, test_mask = get_split_masks(clean, cfg.data)
         X = clean[feature_cols]
         y = clean[cfg.data.target_col]
@@ -252,110 +322,5 @@ def load_superset_features(
 
         return X_splits, y_splits, feature_cols, subset_schema, clean
 
-    # --- Multi-step horizon strategies (WS1) ---
-    # Build horizon targets on the full clean frame before splitting
-    # (mirrors the lag-block ordering rule).
-    clean = build_horizon_targets(clean, cfg.data.target_col, horizon)
-
-    train_mask, val_mask, test_mask = get_split_masks(clean, cfg.data)
-    split_end_indices = (
-        int(train_mask.sum()),
-        int(train_mask.sum() + val_mask.sum()),
-        int(train_mask.sum() + val_mask.sum() + test_mask.sum()),
-    )
-
-    X = clean[feature_cols]
-
-    if strategy == "direct":
-        # Per-horizon targets: y_h1 … y_hH, each split independently.
-        y_cols = [f"y_h{h}" for h in range(1, horizon + 1)]
-        y_cols_splits: list[list[pd.Series]] = []
-        for mask in (train_mask, val_mask, test_mask):
-            y_cols_splits.append([clean.loc[mask, c] for c in y_cols])
-        # Trim split tails so no horizon target crosses a boundary.
-        trimmed_X_splits: list[pd.DataFrame] = []
-        trimmed_y_splits: list[list[pd.Series]] = []
-        for mask, end_idx, y_split in zip(
-            (train_mask, val_mask, test_mask),
-            split_end_indices,
-            y_cols_splits,
-            strict=True,
-        ):
-            X_part = X[mask]
-            for h_idx in range(horizon):
-                X_part, y_split[h_idx] = drop_split_tail(
-                    X_part, y_split[h_idx], end_idx, horizon
-                )
-            trimmed_X_splits.append(X_part)
-            trimmed_y_splits.append(y_split)
-
-        for name, part in zip(("train", "val", "test"), trimmed_X_splits, strict=True):
-            logger.debug("X_%s: %s", name, part.shape)
-
-        return HorizonBundle(
-            X=pd.concat(trimmed_X_splits, ignore_index=True),
-            y_splits=trimmed_y_splits,
-            feature_cols=feature_cols,
-            subset_schema=subset_schema,
-            clean_frame=clean,
-            strategy="direct",
-            horizon=horizon,
-            split_end_indices=split_end_indices,
-        )
-
-    if strategy == "shared":
-        # Stacked dataset: one row per (t, h) with horizon_step feature.
-        stacked = stack_shared_horizon(
-            clean, cfg.data.target_col, horizon
-        )
-        # feature_cols + horizon_step are the model inputs.
-        stacked_feature_cols = list(feature_cols) + ["horizon_step"]
-        X_stacked = stacked[stacked_feature_cols]
-        y_stacked = stacked["y"]
-
-        # Map stacked rows back to splits using timestamp boundaries.
-        train_mask, val_mask, test_mask = get_split_masks(clean, cfg.data)
-        train_end = clean.loc[train_mask, "timestamp"].max()
-        val_end = clean.loc[val_mask, "timestamp"].max()
-
-        def _stack_mask(
-            df_stacked: pd.DataFrame, end_ts: pd.Timestamp | None
-        ) -> pd.Series:
-            ts = df_stacked["timestamp"]
-            if end_ts is None:
-                return ts <= train_end
-            return (ts > train_end) & (ts <= end_ts)
-
-        train_s_mask = _stack_mask(X_stacked, train_end)
-        val_s_mask = _stack_mask(X_stacked, val_end)
-        test_s_mask = ~train_s_mask & ~val_s_mask
-
-        X_splits = [
-            X_stacked[train_s_mask],
-            X_stacked[val_s_mask],
-            X_stacked[test_s_mask],
-        ]
-        y_splits = [
-            y_stacked[train_s_mask],
-            y_stacked[val_s_mask],
-            y_stacked[test_s_mask],
-        ]
-
-        for name, part in zip(("train", "val", "test"), X_splits, strict=True):
-            logger.debug("X_%s: %s", name, part.shape)
-
-        return HorizonBundle(
-            X=pd.concat(X_splits, ignore_index=True),
-            y_splits=pd.concat(y_splits, ignore_index=True),
-            feature_cols=stacked_feature_cols,
-            subset_schema=subset_schema,
-            clean_frame=clean,
-            strategy="shared",
-            horizon=horizon,
-            split_end_indices=split_end_indices,
-        )
-
-    raise ValueError(
-        f"Unknown temporal.strategy {strategy!r}; expected one of "
-        f"'single_step', 'direct', 'shared'"
-    )
+    # Multi-step strategies (direct / shared / native): one bundle shape.
+    return build_horizon_bundle(frame, clean, feature_cols, subset_schema, cfg)

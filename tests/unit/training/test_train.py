@@ -1,6 +1,7 @@
-﻿"""
-Unit tests for the training package — model loading, feature loading, git hash,
-MLflow logging, baselines, params hash, feature importances.
+"""Unit tests for the training package.
+
+Covers model loading, feature loading, git hash, MLflow logging, params hash,
+and feature importances.
 """
 
 import json
@@ -8,18 +9,11 @@ import subprocess
 from unittest import mock
 
 import numpy as np
-import pandas as pd
 import pytest
 
 from src.common.hashing import compute_params_hash
 from src.common.selection import open_superset, resolve_selection
 from src.config.models import ModelConfig
-from src.training.baselines import (
-    PersistenceModel,
-    SeasonalNaiveModel,
-    train_baseline_persistence,
-    train_baseline_seasonal_naive,
-)
 from src.training.loader import (
     get_git_commit_hash,
     load_model,
@@ -60,9 +54,12 @@ class TestLoadModel:
             load_model(model_cfg)
 
     def test_early_stopping_params_popped(self, sample_config_stage2):
-        """Positive: early_stopping_rounds/eval_metric are popped from params
-        and returned in FitOptions; remaining params reach the constructor
-        (F1/F6). The input config's params dict is not mutated."""
+        """Positive: early-stopping params are popped into FitOptions.
+
+        early_stopping_rounds/eval_metric are popped from params and returned
+        in FitOptions; remaining params reach the constructor. The input
+        config's params dict is not mutated.
+        """
         import copy
 
         params = copy.deepcopy(dict(sample_config_stage2.model.params))
@@ -89,11 +86,9 @@ class TestLoadModel:
 
 
 class TestResolveNaivePeriod:
-    """``resolve_naive_period`` (§4.2): resolution-aware seasonal-naive lag.
+    """``resolve_naive_period``: resolution-aware seasonal-naive lag.
 
-    No callers yet at this step; the function is pinned in isolation so the
-    resolution-aware default and its guards are reviewable before step 4
-    threads it into training.
+    Pinned in isolation: the resolution-aware default and its guards.
     """
 
     def test_hourly_default_is_one_week(self):
@@ -125,7 +120,7 @@ class TestResolveNaivePeriod:
 
     @pytest.mark.parametrize("bad", [0, -1, -168])
     def test_non_positive_naive_period_raises(self, bad):
-        """Negative: a zero/negative lag raises (parent G9)."""
+        """Negative: a zero/negative lag raises."""
         with pytest.raises(ValueError, match="naive_period must be a positive int"):
             resolve_naive_period("hourly", bad)
 
@@ -237,12 +232,10 @@ class TestLogFeatureImportances:
         model.feature_importances_ = np.array([0.7, 0.2, 0.1])
         log_feature_importances(model, ["f1", "f2", "f3"])
 
-        mock_mlflow.log_artifact.assert_called_once()
-        args = mock_mlflow.log_artifact.call_args[0]
-        kwargs = mock_mlflow.log_artifact.call_args[1]
-        # The temp file is deleted after logging; verify the call signature
-        assert args[0].endswith(".json")
-        assert kwargs == {"artifact_path": "feature_importances"}
+        mock_mlflow.log_dict.assert_called_once()
+        payload, name = mock_mlflow.log_dict.call_args[0]
+        assert name == "feature_importances/feature_importances.json"
+        assert list(payload) == ["f1", "f2", "f3"]  # sorted by importance
 
     @mock.patch("src.training.registry.mlflow")
     def test_handles_no_importances(self, mock_mlflow):
@@ -254,7 +247,7 @@ class TestLogFeatureImportances:
 
         model = NoImportancesModel()
         log_feature_importances(model, ["f1", "f2"])
-        mock_mlflow.log_artifact.assert_not_called()
+        mock_mlflow.log_dict.assert_not_called()
 
     @mock.patch("src.training.registry.mlflow")
     def test_empty_importances_skipped(self, mock_mlflow):
@@ -262,204 +255,7 @@ class TestLogFeatureImportances:
         model = mock.MagicMock()
         model.feature_importances_ = np.array([])
         log_feature_importances(model, ["f1", "f2"])
-        assert mock_mlflow.log_artifact.call_count == 0
-
-
-class TestPersistenceModel:
-    def test_predict_last_value(self):
-        """Positive: persistence predicts the last observed value."""
-        model = PersistenceModel()
-        X = np.array([[1], [2], [3]])
-        model.fit(X, np.array([10.0, 20.0, 30.0]))
-        preds = model.predict(np.array([[0], [0], [0]]))
-        np.testing.assert_allclose(preds, np.array([30.0, 30.0, 30.0]))
-
-    def test_feature_importances_empty(self):
-        """Positive: returns empty array for feature importances."""
-        model = PersistenceModel()
-        assert len(model.feature_importances_) == 0
-
-    def test_predict_accepts_dataframe(self):
-        """Contract: DataFrame input gives the same predictions as ndarray."""
-        model = PersistenceModel()
-        X = np.array([[1.0], [2.0], [3.0]])
-        model.fit(X, np.array([10.0, 20.0, 30.0]))
-        df = pd.DataFrame({"a": [0.0, 0.0, 0.0, 0.0]})
-        preds = model.predict(df)
-        np.testing.assert_allclose(preds, np.full(4, 30.0))
-        assert isinstance(preds, np.ndarray)
-
-    def test_predict_accepts_list_input(self):
-        """Contract: plain nested-list input is normalized via np.asarray."""
-        model = PersistenceModel()
-        model.fit([[1.0], [2.0]], [10.0, 20.0])
-        preds = model.predict([[0.0], [0.0], [0.0]])
-        np.testing.assert_allclose(preds, np.full(3, 20.0))
-
-
-class TestSeasonalNaiveModel:
-    def test_predicts_seasonal_pattern(self):
-        """Positive: predicts by cycling through the last N values."""
-        model = SeasonalNaiveModel(season_length=3)
-        X = np.array([[1], [2], [3], [4], [5], [6]])
-        model.fit(X, np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0]))
-        preds = model.predict(np.array([[0], [0], [0], [0], [0]]))
-        np.testing.assert_allclose(preds, np.array([40.0, 50.0, 60.0, 40.0, 50.0]))
-
-    def test_empty_history_returns_zeros(self):
-        """Negative: empty history returns zeros."""
-        model = SeasonalNaiveModel(season_length=3)
-        preds = model.predict(np.array([[0], [0]]))
-        np.testing.assert_allclose(preds, np.zeros(2))
-
-    def test_predict_accepts_dataframe(self):
-        """Contract: DataFrame input gives the same cycling as ndarray."""
-        model = SeasonalNaiveModel(season_length=3)
-        X = np.array([[1.0], [2.0], [3.0], [4.0], [5.0], [6.0]])
-        model.fit(X, np.array([10.0, 20.0, 30.0, 40.0, 50.0, 60.0]))
-        df = pd.DataFrame({"a": [0.0] * 5})
-        preds = model.predict(df)
-        np.testing.assert_allclose(preds, np.array([40.0, 50.0, 60.0, 40.0, 50.0]))
-        assert isinstance(preds, np.ndarray)
-
-
-class TestTrainBaselinePersistence:
-    def test_returns_model_and_metrics(self):
-        """Positive: returns a PersistenceModel and metric dict."""
-        X_train = np.random.rand(50, 1)
-        y_train = np.random.rand(50)
-        X_val = np.random.rand(10, 1)
-        y_val = np.random.rand(10)
-
-        model, metrics = train_baseline_persistence(X_train, y_train, X_val, y_val)
-        assert isinstance(model, PersistenceModel)
-        assert "rmse" in metrics
-        assert "mae" in metrics
-
-    def test_custom_metrics_list_is_honoured(self):
-        """Positive: metrics_list restricts the computed metric keys."""
-        X_train = np.random.rand(50, 1)
-        y_train = np.random.rand(50)
-        X_val = np.random.rand(10, 1)
-        y_val = np.random.rand(10)
-
-        _, metrics = train_baseline_persistence(
-            X_train, y_train, X_val, y_val, metrics_list=["mae", "r2"]
-        )
-        assert set(metrics) == {"mae", "r2"}
-
-    def test_naive_period_is_forwarded_to_rmae(self):
-        """Positive: naive_period is forwarded so rmae can be computed."""
-        X_train = np.random.rand(50, 1)
-        y_train = np.random.rand(50)
-        X_val = np.random.rand(20, 1)
-        y_val = np.random.rand(20)
-
-        _, metrics = train_baseline_persistence(
-            X_train,
-            y_train,
-            X_val,
-            y_val,
-            metrics_list=["rmae"],
-            naive_period=2,
-        )
-        assert "rmae" in metrics
-
-    def test_rmae_value_depends_on_naive_period_window(self):
-        """Functional: rMAE is not constant — the naive_period window shapes it.
-
-        Persistence predicts 0 for every row, so model MAE is fixed; the rMAE
-        denominator (seasonal-naive MAE of y_true over the window) changes with
-        naive_period, hence the rMAE value must change with naive_period.
-        """
-        y_val = np.arange(1.0, 11.0)  # [1 .. 10], 10 rows > naive_period
-        X_val = np.zeros_like(y_val)
-        X_train = np.zeros((5, 1))
-        y_train = np.zeros(5)  # persistence stores last value = 0.0
-
-        _, metrics_short = train_baseline_persistence(
-            X_train,
-            y_train,
-            X_val,
-            y_val,
-            metrics_list=["rmae"],
-            naive_period=2,
-        )
-        _, metrics_long = train_baseline_persistence(
-            X_train,
-            y_train,
-            X_val,
-            y_val,
-            metrics_list=["rmae"],
-            naive_period=4,
-        )
-        # model MAE is fixed; the naive-denominator window scales with naive_period.
-        assert metrics_short["rmae"] == pytest.approx(2.75)
-        assert metrics_long["rmae"] == pytest.approx(1.375)
-        assert metrics_short["rmae"] != metrics_long["rmae"]
-
-    def test_metrics_list_is_keyword_only(self):
-        """Negative: metrics_list must be passed as a keyword argument."""
-        X_train = np.random.rand(50, 1)
-        y_train = np.random.rand(50)
-        X_val = np.random.rand(10, 1)
-        y_val = np.random.rand(10)
-
-        with pytest.raises(TypeError):
-            train_baseline_persistence(X_train, y_train, X_val, y_val, ["mae"])
-
-
-class TestTrainBaselineSeasonalNaive:
-    def test_returns_model_and_metrics(self):
-        """Positive: returns a SeasonalNaiveModel and metric dict."""
-        X_train = np.random.rand(200, 1)
-        y_train = np.random.rand(200)
-        X_val = np.random.rand(10, 1)
-        y_val = np.random.rand(10)
-
-        model, metrics = train_baseline_seasonal_naive(X_train, y_train, X_val, y_val)
-        assert isinstance(model, SeasonalNaiveModel)
-        assert "rmse" in metrics
-        assert "mae" in metrics
-
-    def test_custom_metrics_list_is_honoured(self):
-        """Positive: metrics_list restricts the computed metric keys."""
-        X_train = np.random.rand(200, 1)
-        y_train = np.random.rand(200)
-        X_val = np.random.rand(10, 1)
-        y_val = np.random.rand(10)
-
-        _, metrics = train_baseline_seasonal_naive(
-            X_train, y_train, X_val, y_val, metrics_list=["mae", "r2"]
-        )
-        assert set(metrics) == {"mae", "r2"}
-
-    def test_naive_period_is_forwarded_to_rmae(self):
-        """Positive: naive_period is forwarded so rmae can be computed."""
-        X_train = np.random.rand(200, 1)
-        y_train = np.random.rand(200)
-        X_val = np.random.rand(20, 1)
-        y_val = np.random.rand(20)
-
-        _, metrics = train_baseline_seasonal_naive(
-            X_train,
-            y_train,
-            X_val,
-            y_val,
-            metrics_list=["rmae"],
-            naive_period=2,
-        )
-        assert "rmae" in metrics
-
-    def test_metrics_list_is_keyword_only(self):
-        """Negative: metrics_list must be passed as a keyword argument."""
-        X_train = np.random.rand(200, 1)
-        y_train = np.random.rand(200)
-        X_val = np.random.rand(10, 1)
-        y_val = np.random.rand(10)
-
-        with pytest.raises(TypeError):
-            train_baseline_seasonal_naive(X_train, y_train, X_val, y_val, ["mae"])
+        assert mock_mlflow.log_dict.call_count == 0
 
 
 class TestLogToMlflow:
@@ -684,7 +480,7 @@ class TestLogToMlflowPromotion:
 
 
 class TestLogToMlflowProvenance:
-    """Workstream 5: every run links to an exact raw-data snapshot.
+    """Every run links to an exact raw-data snapshot.
 
     Pins ``log_to_mlflow`` to:
     - log ``data/raw/manifest.json`` as a ``config/`` artifact, and

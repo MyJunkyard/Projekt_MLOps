@@ -1,5 +1,4 @@
-"""
-training/comparison.py — Diebold–Mariano pipeline (WS7 step 7, §4.8).
+"""training/comparison.py — Diebold–Mariano pipeline.
 
 Leaf module: imports only numpy, pandas, scipy.stats.t, and mlflow.
 No imports from training/evaluation orchestration (like common.metrics).
@@ -67,8 +66,8 @@ def loss_from_errors(err: np.ndarray, loss: str) -> np.ndarray:
         Per-observation loss array of the same shape.
 
     Raises:
-        ValueError: If ``loss`` is not ``"abs"`` or ``"sq"``
-            (parent D12 — closed binding).
+        ValueError: If ``loss`` is not ``"abs"`` or ``"sq"`` (closed
+            binding).
     """
     if loss == "abs":
         return np.abs(err)
@@ -76,7 +75,7 @@ def loss_from_errors(err: np.ndarray, loss: str) -> np.ndarray:
         return err**2
     raise ValueError(
         f'Unknown DM loss {loss!r}; supported bindings are "abs" (mae) '
-        f'and "sq" (rmse) — closed set, see parent D12.'
+        f'and "sq" (rmse) — closed set.'
     )
 
 
@@ -152,7 +151,7 @@ def dm_test(loss_a: np.ndarray, loss_b: np.ndarray, h: int) -> DMResult:
 
 
 def _loss_for_primary_metric(primary_metric: str) -> str:
-    """Map the config's primary metric to a DM loss binding (parent D9/D12).
+    """Map the config's primary metric to a DM loss binding.
 
     Args:
         primary_metric: ``cfg.evaluation.primary_metric`` value.
@@ -182,7 +181,10 @@ def load_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFra
         split: ``"val"`` or ``"test"`` — selects the artifact name.
 
     Returns:
-        DataFrame with columns ``timestamp``, ``y_true``, ``y_pred``.
+        DataFrame with columns ``timestamp``, ``y_true``, ``y_pred`` (extra
+        columns are kept). Multi-step runs log long-format predictions with a
+        ``horizon_step`` column; only step 1 is returned, so the DM test
+        compares one-step-ahead errors (the convention for mixed strategies).
 
     Raises:
         ValueError: If the artifact is missing (actionable error naming
@@ -208,6 +210,8 @@ def load_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFra
             f"Predictions artifact {artifact_name!r} for run {run_id} is missing "
             f"columns {sorted(missing)}; expected {sorted(required)}."
         )
+    if "horizon_step" in df.columns:
+        df = df[df["horizon_step"] == 1].reset_index(drop=True)
     return df
 
 
@@ -268,7 +272,7 @@ def compare_runs(
             )
             continue
 
-        # §3 alignment guard: timestamps must match exactly.
+        # Alignment guard: timestamps must match exactly.
         cand_ts = cand_df["timestamp"].reset_index(drop=True)
         if not cand_ts.equals(reference_ts):
             raise ValueError(
@@ -312,15 +316,20 @@ def log_dm_result(
 ) -> None:
     """Log a DM comparison result to the candidate's MLflow run.
 
+    The verdict and reference are **tags**, not params: MLflow params are
+    immutable, so a param could not record a re-run of ``report --dm``
+    against a different reference. Tags (and the ``dm_pvalue`` metric)
+    simply record the latest comparison.
+
     Args:
         cfg: Pipeline config (MLflow tracking URI).
-        candidate_run_id: MLflow run ID of the candidate (metrics go here).
-        reference_run_id: MLflow run ID of the reference (logged as a param).
+        candidate_run_id: MLflow run ID of the candidate (results go here).
+        reference_run_id: MLflow run ID of the reference (logged as a tag).
         row: The comparison row from :func:`compare_runs`.
     """
     mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
     with mlflow.start_run(run_id=candidate_run_id):
         if row.p_value is not None:
             mlflow.log_metric("dm_pvalue", row.p_value)
-        mlflow.log_param("dm_verdict", row.verdict)
-        mlflow.log_param("dm_reference_run_id", reference_run_id)
+        mlflow.set_tag("dm_verdict", row.verdict)
+        mlflow.set_tag("dm_reference_run_id", reference_run_id)

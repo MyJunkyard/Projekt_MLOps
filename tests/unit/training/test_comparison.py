@@ -1,7 +1,6 @@
-"""
-Unit tests for training/comparison.py — Diebold–Mariano pipeline (WS7 step 7, §4.8).
+"""Unit tests for training/comparison.py — Diebold–Mariano pipeline.
 
-All MLflow is mocked — no tracking server in tier 1 (plan §8).
+All MLflow is mocked — no tracking server in unit tests.
 """
 
 from __future__ import annotations
@@ -157,6 +156,26 @@ class TestLoadPredictionsHappyPath:
         result = load_predictions(cfg, "run-123", "val")
         assert list(result.columns) == ["timestamp", "y_true", "y_pred"]
         assert len(result) == 3
+
+    @mock.patch("src.training.comparison.mlflow.artifacts.download_artifacts")
+    def test_long_format_keeps_step_one(self, mock_download, tmp_path):
+        """Positive: multi-step predictions are reduced to horizon_step == 1."""
+        local = tmp_path / "preds.parquet"
+        ts = pd.date_range("2024-01-01", periods=2, freq="h", tz="UTC")
+        pd.DataFrame(
+            {
+                "origin_timestamp": [ts[0], ts[0], ts[1], ts[1]],
+                "horizon_step": [1, 2, 1, 2],
+                "timestamp": [ts[0], ts[1], ts[1], ts[1] + pd.Timedelta(hours=1)],
+                "y_true": [1.0, 2.0, 2.0, 3.0],
+                "y_pred": [1.1, 2.2, 2.1, 3.3],
+            }
+        ).to_parquet(local, index=False)
+        mock_download.return_value = str(local)
+        result = load_predictions(_make_cfg(tmp_path), "run-123", "val")
+        assert len(result) == 2
+        assert (result["horizon_step"] == 1).all()
+        assert list(result["y_pred"]) == [1.1, 2.1]
 
 
 # ---------------------------------------------------------------------------
@@ -315,7 +334,7 @@ class TestLogDmResult:
         mock_mlflow.set_tracking_uri.assert_called_once_with("http://localhost:5000")
         mock_mlflow.log_metric.assert_called_once_with("dm_pvalue", 0.03)
         calls = {
-            call.args[0]: call.args[1] for call in mock_mlflow.log_param.call_args_list
+            call.args[0]: call.args[1] for call in mock_mlflow.set_tag.call_args_list
         }
         assert calls["dm_verdict"] == row.verdict
         assert calls["dm_reference_run_id"] == "ref-run"
@@ -339,6 +358,6 @@ class TestLogDmResult:
 
         mock_mlflow.log_metric.assert_not_called()
         calls = {
-            call.args[0]: call.args[1] for call in mock_mlflow.log_param.call_args_list
+            call.args[0]: call.args[1] for call in mock_mlflow.set_tag.call_args_list
         }
         assert calls["dm_verdict"] == "artifact missing"

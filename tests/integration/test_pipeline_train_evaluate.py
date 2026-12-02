@@ -1,5 +1,4 @@
-﻿"""
-Integration tests — feature superset → train → evaluate flow.
+"""Integration tests — feature superset → train → evaluate flow.
 
 Exercises the interaction between the training and evaluation packages
 using temporary files and mocked MLflow (no live MLflow server).
@@ -8,6 +7,7 @@ using temporary files and mocked MLflow (no live MLflow server).
 from unittest import mock
 
 import numpy as np
+import pytest
 
 from src.common.selection import drop_selected_nan_rows, open_superset
 from src.common.splits import get_split_masks
@@ -17,8 +17,9 @@ from src.evaluation.reporting import (
     resolve_evaluate_columns,
 )
 from src.training.baselines import (
-    train_baseline_persistence,
-    train_baseline_seasonal_naive,
+    PersistenceModel,
+    SeasonalNaiveModel,
+    score_baseline,
 )
 from src.training.loader import (
     load_model,
@@ -32,7 +33,7 @@ from src.training.loader import (
 #: splitting (per-selection dropna — behaviour asserted by
 #: ``tests/unit/training/test_selection.py::TestPerSubsetNaN``) and the train
 #: split comes out empty. Narrowing the selection to the NaN-free calendar
-#: columns keeps the train window populated and exercises WS0's
+#: columns keeps the train window populated and exercises the
 #: ``features.select`` mechanism end to end.
 CALENDAR_COLUMNS = [
     "hour",
@@ -48,13 +49,32 @@ def _splits(cfg):
     """Load the superset and return the six train/val/test arrays.
 
     Thin adapter over ``load_superset_features`` (which returns the three
-    splits as lists) so the tests read like the old 6-tuple API
+    splits as lists) so the tests read as a flat 6-tuple
     ``(X_train, y_train, X_val, y_val, X_test, y_test)``.
     """
     X_splits, y_splits, _, _, _ = load_superset_features(cfg)
     X_train, X_val, X_test = X_splits
     y_train, y_val, y_test = y_splits
     return X_train, y_train, X_val, y_val, X_test, y_test
+
+
+def _score_baselines(cfg):
+    """Score both baselines on the val origins of the single-step split.
+
+    The 72-hour fixture has less than a week of history, so the seasonal
+    baseline uses a daily season here.
+    """
+    X_splits, y_splits, _, _, clean = load_superset_features(cfg)
+    _, val_mask, _ = get_split_masks(clean, cfg.data)
+    origin_ts = clean.loc[val_mask, "timestamp"]
+    target_by_ts = clean.set_index("timestamp")[cfg.data.target_col]
+    results = []
+    for model in (PersistenceModel(), SeasonalNaiveModel(season_length=24)):
+        _, metrics = score_baseline(
+            model, origin_ts, target_by_ts, np.asarray(y_splits[1], dtype=float)
+        )
+        results.append(metrics)
+    return tuple(results)
 
 
 class TestTrainEvaluateFlow:
@@ -131,7 +151,9 @@ class TestTrainEvaluateFlow:
         from src.common.metrics import compute_metrics
 
         metrics = compute_metrics(y_val, y_pred, sample_config.evaluation.metrics)
-        run_id = log_to_mlflow(model, metrics, sample_config, registered_model_name="xgboost")
+        run_id = log_to_mlflow(
+            model, metrics, sample_config, registered_model_name="xgboost"
+        )
         assert run_id == "integration-run"
         mock_mlflow.log_metric.assert_any_call("rmse", metrics["rmse"])
 
@@ -154,35 +176,27 @@ class TestXGBoostVsBaselines:
         y_pred_val = model.predict(X_val)
         assert y_pred_val.shape == y_val.shape
 
-        # Baselines also train + predict without error
-        _, persistence_metrics = train_baseline_persistence(
-            X_train, y_train, X_val, y_val
-        )
-        _, seasonal_metrics = train_baseline_seasonal_naive(
-            X_train, y_train, X_val, y_val
-        )
-
+        # Baselines also forecast the val origins without error
+        persistence_metrics, seasonal_metrics = _score_baselines(sample_config_stage2)
         assert np.isfinite(persistence_metrics["rmse"])
         assert np.isfinite(seasonal_metrics["rmse"])
 
     def test_baselines_produce_reasonable_metrics(
         self, superset_dir, sample_config_stage2
     ):
-        """Positive: baselines train and produce finite metrics."""
+        """Positive: persistence MAE equals mean |y_t - y_{t-1}| over val."""
         sample_config_stage2.data.superset_dir = superset_dir
         sample_config_stage2.features.select = FeatureSelection(
             columns=CALENDAR_COLUMNS
         )
-        X_train, y_train, X_val, y_val, _, _ = _splits(sample_config_stage2)
+        persistence_metrics, seasonal_metrics = _score_baselines(sample_config_stage2)
 
-        _, persistence_metrics = train_baseline_persistence(
-            X_train, y_train, X_val, y_val
-        )
-        _, seasonal_metrics = train_baseline_seasonal_naive(
-            X_train, y_train, X_val, y_val
-        )
-
-        assert np.isfinite(persistence_metrics["rmse"])
+        _, _, _, _, clean = load_superset_features(sample_config_stage2)
+        _, val_mask, _ = get_split_masks(clean, sample_config_stage2.data)
+        y = clean[sample_config_stage2.data.target_col].to_numpy(dtype=float)
+        val_pos = np.flatnonzero(val_mask)
+        expected = np.mean(np.abs(y[val_pos] - y[val_pos - 1]))
+        assert persistence_metrics["mae"] == pytest.approx(expected)
         assert np.isfinite(seasonal_metrics["rmse"])
 
     @mock.patch("src.training.registry.log_model")
@@ -213,13 +227,24 @@ class TestXGBoostVsBaselines:
         metrics = compute_metrics(
             y_val, y_pred, sample_config_stage2.evaluation.metrics
         )
-        log_to_mlflow(model, metrics, sample_config_stage2, registered_model_name="xgboost")
+        log_to_mlflow(
+            model,
+            metrics,
+            sample_config_stage2,
+            registered_model_name="xgboost",
+            feature_names=CALENDAR_COLUMNS,
+        )
 
-        # Verify feature importances were logged
-        assert mock_mlflow.log_artifact.called
+        # Verify feature importances were logged (exact artifact name)
+        logged = [c.args[1] for c in mock_mlflow.log_dict.call_args_list]
+        assert "feature_importances/feature_importances.json" in logged
 
 
 class TestOnlyPrimaryModelPromoted:
+    @pytest.mark.parametrize(
+        ("strategy", "horizon"),
+        [("single_step", 24), ("direct", 4), ("shared", 4)],
+    )
     @mock.patch("src.training.main.load_config")
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -230,8 +255,14 @@ class TestOnlyPrimaryModelPromoted:
         mock_load_config,
         superset_dir,
         sample_config_stage2,
+        strategy,
+        horizon,
     ):
-        """Positive: main() sets the champion alias exactly once (xgboost only)."""
+        """Positive: every strategy completes a run and promotes once.
+
+        The real main() runs each strategy to completion and sets the
+        champion alias exactly once, on the primary model.
+        """
         from src.training.main import main as train_main
 
         mock_run = mock.MagicMock()
@@ -243,11 +274,22 @@ class TestOnlyPrimaryModelPromoted:
         sample_config_stage2.features.select = FeatureSelection(
             columns=CALENDAR_COLUMNS
         )
-        # WS4: pin the val-split analysis OFF — this test pins promotion
+        # Pin the val-split analysis OFF — this test pins promotion
         # behaviour only; the flag defaults to true in EvaluationConfig.
         sample_config_stage2.evaluation.run_analysis_after_train = False
+        sample_config_stage2.temporal.strategy = strategy
+        sample_config_stage2.temporal.horizon = horizon
+        # 72-hour fixture: a weekly season has no history for the baseline.
+        sample_config_stage2.evaluation.naive_period = 24
         mock_load_config.return_value = sample_config_stage2
-        train_main()
+        assert train_main() == "integration-run-promote"
+
+        # The primary run logged the strategy's metric keys.
+        logged_metrics = {c.args[0] for c in mock_mlflow.log_metric.call_args_list}
+        if strategy == "single_step":
+            assert "mae" in logged_metrics
+        else:
+            assert {"mae_h1", f"mae_h{horizon}", "mae_h_mean"} <= logged_metrics
 
         # Three models are registered (xgboost + 2 baselines) but only the
         # primary model is promoted to the champion alias.

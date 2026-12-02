@@ -1,17 +1,19 @@
-"""evaluation/report.py — cross-run comparison table (WS6 D10, D12).
+"""evaluation/report.py — cross-run comparison table.
 
 ``make report`` reads the MLflow tracking store of record and prints a markdown
-comparison of runs — the WS6 payoff that makes logged runs *readable back* as
-experiments. It is a pure reader: it writes no MLflow data and no files, it only
-prints to stdout.
+comparison of runs, which makes logged runs *readable back* as experiments.
+The plain table is a pure reader (no MLflow writes, no files; it only prints
+to stdout). ``--dm`` is the one exception: it records each
+candidate's result on that candidate run (``dm_pvalue`` metric, ``dm_verdict``
+/ ``dm_reference_run_id`` tags — see ``training.comparison.log_dm_result``).
 
 Selection is **explicit-args-first**: a ``run_id`` (one run) wins over the tag
 filters; ``series`` / ``exp_id`` become an MLflow filter string on the
-``mlflow.series`` / ``mlflow.exp_id`` tags written via ``mlflow.run_tags`` (WS6
-D4). No filter at all → the whole experiment, capped (newest-first) so an
+``series`` / ``exp_id`` run tags written via ``mlflow.run_tags``.
+No filter at all → the whole experiment, capped (newest-first) so an
 accidental full dump stays readable.
 
-``--dm`` (WS7) compares one or more candidate runs to a DM reference run
+``--dm`` compares one or more candidate runs to a DM reference run
 using ``predictions_{split}.parquet`` artifacts and the loss binding from
 ``src.training.comparison``. A single candidate (``--run-id``) or a whole
 series (``--series``) may be compared against one reference
@@ -32,7 +34,7 @@ from src.training import comparison
 MODULE_LOGGER_NAME = "src.evaluation.report"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
-#: Experiment params shown as columns (§2 of the WS6 plan), in order. These are
+#: Experiment params shown as columns, in order. These are
 #: the flat scalars ``training.registry`` logs with every run — the settings
 #: that define an experiment, readable back in one table.
 REPORT_PARAM_COLUMNS: tuple[str, ...] = (
@@ -59,9 +61,8 @@ DEFAULT_MAX_RESULTS = 50
 def _build_filter_string(series: str | None, exp_id: str | None) -> str | None:
     """Build an MLflow ``search_runs`` filter string from the tag selectors.
 
-    ``series`` / ``exp_id`` map to the ``mlflow.series`` / ``mlflow.exp_id``
-    tags that ``mlflow.run_tags`` writes (WS6 D4). Both may be combined with
-    ``and``.
+    ``series`` / ``exp_id`` map to the ``series`` / ``exp_id`` run tags that
+    the config's ``mlflow.run_tags`` writes verbatim. Both may be combined with ``and``.
 
     Args:
         series: Optional ``series`` tag value to match.
@@ -73,9 +74,9 @@ def _build_filter_string(series: str | None, exp_id: str | None) -> str | None:
     """
     clauses = []
     if exp_id is not None:
-        clauses.append(f"tags.`mlflow.exp_id` = '{exp_id}'")
+        clauses.append(f"tags.`exp_id` = '{exp_id}'")
     if series is not None:
-        clauses.append(f"tags.`mlflow.series` = '{series}'")
+        clauses.append(f"tags.`series` = '{series}'")
     return " and ".join(clauses) if clauses else None
 
 
@@ -124,9 +125,11 @@ def _select_runs(
 def _format_row(run, metric_names: Sequence[str]) -> dict[str, str]:
     """Flatten one run into a row of display strings (blank when absent).
 
-    Columns are the run name, the §2 experiment params, and the evaluation
+    Columns are the run name, the experiment params, and the evaluation
     metrics. A run with no evaluation metrics yet shows blanks for those — the
     table is what *shows* which arms still need ``make evaluate RUN_ID=``.
+    Multi-step runs (direct/shared/native) log per-step ``{metric}_h{h}``
+    plus ``{metric}_h_mean``; the mean is shown under the plain metric name.
 
     Args:
         run: An MLflow run object.
@@ -142,6 +145,8 @@ def _format_row(run, metric_names: Sequence[str]) -> dict[str, str]:
         row[key] = run.data.params.get(key, "")
     for metric in metric_names:
         value = run.data.metrics.get(metric)
+        if value is None:
+            value = run.data.metrics.get(f"{metric}_h_mean")
         row[metric] = "" if value is None else f"{value:.4f}"
     return row
 
@@ -194,9 +199,8 @@ def build_report(
         The markdown table.
 
     Raises:
-        ValueError: If DM is requested but no reference can be resolved
-            (names parent D14), or if the reference run lacks predictions
-            artifacts, or if ``dm_test`` is false (guards §3).
+        ValueError: If DM is requested but no reference can be resolved,
+            or if the reference run lacks predictions artifacts.
     """
     if dm:
         return build_dm_report(
@@ -254,13 +258,16 @@ def build_dm_report(
         split: Predictions split to compare — ``"test"`` or ``"val"``.
 
     Returns:
-        The markdown table, one row per candidate, with the F8 footnote.
+        The markdown table, one row per candidate, with a footnote on
+        reading the verdict.
 
     Raises:
-        ValueError: If ``dm_test`` is false (returns regular table + note
-            instead), or if no reference can be resolved (names parent D14),
-            or if the reference run lacks predictions artifacts (names
-            `make evaluate RUN_ID=`).
+        ValueError: If no reference can be resolved, if the candidate is the
+            reference itself, if the reference run lacks predictions
+            artifacts (the message names `make evaluate RUN_ID=`), or if
+            ``primary_metric`` has no DM loss binding. With ``dm_test``
+            false nothing is raised: the regular table is returned with a
+            note.
     """
     if not cfg.evaluation.dm_test:
         logger.warning(
@@ -281,9 +288,8 @@ def build_dm_report(
     if ref_id is None:
         raise ValueError(
             "--reference (or evaluation.dm_reference_run_id) is required for "
-            "the DM comparison — see parent D14: the reference run must be a "
-            "WS7-era run that has already been scored via `make evaluate "
-            "RUN_ID=<reference>`."
+            "the DM comparison: the reference run must be a run that has "
+            "already been scored via `make evaluate RUN_ID=<reference>`."
         )
 
     # --- select candidates (run_id wins; candidate == reference refused) --
@@ -320,11 +326,11 @@ def build_dm_report(
         raise ValueError(
             f"Reference run {ref_id} has no predictions_{split}.parquet "
             "artifact — score it first with `make evaluate RUN_ID="
-            f"{ref_id} --split {split}` (or the parent-D14 retrain if the "
-            "reference predates WS7)."
+            f"{ref_id} --split {split}` (or retrain it if it was logged "
+            "without predictions artifacts)."
         ) from exc
 
-    # --- derive loss from primary_metric (closed binding, local D9/D12) ----
+    # --- derive loss from primary_metric (closed binding) ------------------
     primary = cfg.evaluation.primary_metric
     if primary == "mae":
         loss = "abs"
@@ -333,7 +339,7 @@ def build_dm_report(
     else:
         raise ValueError(
             f"DM loss binding is closed: primary_metric {primary!r} is not "
-            f"'mae' (-> 'abs') or 'rmse' (-> 'sq') — see parent D12."
+            f"'mae' (-> 'abs') or 'rmse' (-> 'sq')."
         )
 
     # --- run DM tests and log each row -----------------------------------
@@ -371,7 +377,7 @@ def build_dm_report(
     ]
     table = _render_markdown(dm_rows, dm_columns)
 
-    # --- F8 footnote ------------------------------------------------------
+    # --- verdict footnote -------------------------------------------------
     table += (
         '\n\n_F8: verdict column is paired with this footnote — “significant" '
         "means a measurable difference on this split, not a ship-it signal. "
@@ -384,7 +390,7 @@ def build_parser() -> argparse.ArgumentParser:
     """Build the argparse parser for the ``report`` subcommand."""
     parser = argparse.ArgumentParser(
         prog="src report",
-        description="Compare MLflow runs as a markdown table (WS6).",
+        description="Compare MLflow runs as a markdown table.",
     )
     parser.add_argument(
         "--run-id",
@@ -392,16 +398,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Report a single run by ID (wins over --series/--exp-id).",
     )
     parser.add_argument(
-        "--series", default=None, help="Filter runs by the mlflow.series tag."
+        "--series", default=None, help="Filter runs by the series run tag."
     )
     parser.add_argument(
-        "--exp-id", default=None, help="Filter runs by the mlflow.exp_id tag."
+        "--exp-id", default=None, help="Filter runs by the exp_id run tag."
     )
     parser.add_argument(
         "--dm",
         action="store_true",
         default=None,
-        help="Compare runs to the DM reference run (WS7).",
+        help="Compare runs to the DM reference run.",
     )
     parser.add_argument(
         "--reference",
