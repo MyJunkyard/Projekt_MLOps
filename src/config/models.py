@@ -1,5 +1,4 @@
-"""
-config/models.py — Pydantic schema of ``params.yaml``.
+"""config/models.py — Pydantic schema of ``params.yaml``.
 
 The single source of truth for the configuration *shape*: every key in
 ``params.yaml`` has a typed field here, and unknown keys are rejected
@@ -15,10 +14,9 @@ Design notes:
 
 - **Required vs defaulted fields.** Only fields with no sensible default
   are required (``data.target_col``, ``data.train_end``, ``data.val_end``,
-  ``model.type``); everything else defaults to the current effective
-  value, preserving the previous ``.get(key, default)`` fallback
-  behaviours (e.g. a missing ``mlflow.promote_to_production`` still means
-  "promotion enabled").
+  ``model.type``); everything else defaults to its effective value
+  (e.g. a missing ``mlflow.promote_to_production`` means "promotion
+  enabled").
 - **Dates are ``datetime.date``.** Pydantic parses the YAML strings once
   at load time; ``pd.Timestamp(d, tz="UTC")`` and entsoe-py both accept
   ``date`` objects directly.
@@ -49,9 +47,9 @@ from pydantic import (
 # Vocabulary (shared contracts, defined here so this module stays a leaf)
 # ---------------------------------------------------------------------------
 
-#: Metric names understood by ``common.metrics.compute_metrics`` (WS7: the
-#: Stage-4 set — ``mape`` removed, ``mase`` opt-in; parent-plan D9 and
-#: ``docs/metrics_research.md``). Kept in lock-step with what
+#: Metric names understood by ``common.metrics.compute_metrics`` (no
+#: ``mape``; ``mase`` is opt-in; see ``docs/metrics_research.md``). Kept in
+#: lock-step with what
 #: ``common.metrics`` actually implements by the parametrized contract
 #: test ``TestSupportedMetricContract``.
 SupportedMetric = Literal["mae", "rmse", "smape", "rmae", "mase", "r2"]
@@ -71,7 +69,7 @@ CalendarFeature = Literal[
     "is_long_weekend",
 ]
 
-#: Open-Meteo hourly weather variables (Workstream 3).
+#: Open-Meteo hourly weather variables.
 WeatherVariable = Literal[
     "temperature_2m",
     "wind_speed_100m",
@@ -80,16 +78,16 @@ WeatherVariable = Literal[
     "precipitation",
 ]
 
-#: ENTSO-E generation sources mapped to ``*_mw`` columns (Workstream 4).
+#: ENTSO-E generation sources mapped to ``*_mw`` columns.
 GenerationSource = Literal["wind", "solar", "coal", "gas", "nuclear", "hydro"]
 
-#: ENTSO-E neighbour areas for cross-border day-ahead flows (Workstream 2,
-#: EXP-006). Each zone ``Z`` yields a raw ``flow_{z.lower()}_mw`` column at
+#: ENTSO-E neighbour areas for cross-border day-ahead flows (EXP-006).
+#: Each zone ``Z`` yields a raw ``flow_{z.lower()}_mw`` column at
 #: ingest and ``flow_{z.lower()}_lag{L}h`` after availability alignment.
 CrossBorderZone = Literal["DE_LU", "CZ", "SK", "LT", "SE_4"]
 
-#: Raw external columns that may carry a real-time publication lag
-#: (Workstream 4): the actual load plus one ``{source}_mw`` column per
+#: Raw external columns that may carry a real-time publication lag:
+#: the actual load plus one ``{source}_mw`` column per
 #: generation source plus one ``flow_{zone}_mw`` column per cross-border
 #: neighbour. ``features.availability_lags`` keys must come from this set
 #: so a typo fails at config load, not mid-run.
@@ -103,11 +101,24 @@ RAW_EXTERNAL_COLUMNS: frozenset[str] = frozenset(
 
 TemporalResolution = Literal["hourly", "daily", "weekly"]
 
-#: Forecast-horizon training strategies (Workstream 1, EXP-014/015).
-#: ``single_step`` keeps the Stage-1..3 behaviour: fit ``X_t -> y_t`` and
-#: ``temporal.horizon`` is ignored for training; ``direct`` trains one
-#: model per horizon step; ``shared`` uses ``horizon_step`` as a feature.
-ForecastStrategy = Literal["single_step", "direct", "shared"]
+#: Forecast-horizon training strategies (EXP-014/015).
+#: ``single_step`` fits ``X_t -> y_t`` and ignores ``temporal.horizon``
+#: for training; ``direct`` trains one
+#: model per horizon step; ``shared`` uses ``horizon_step`` as a feature;
+#: ``native`` is for models that decode all H steps themselves (the TFT,
+#: EXP-021) — the pipeline scores every step.
+ForecastStrategy = Literal["single_step", "direct", "shared", "native"]
+
+#: Model types that need preceding history (an encoder window) at predict
+#: time. They train and evaluate but cannot be served by ``/predict``.
+#: TODO: Stage 5 - serve them with history context (docs/bugfix_tft_plan.md,
+#: "What TFT needs").
+SEQUENCE_MODEL_TYPES: frozenset[str] = frozenset({"lstm", "tft"})
+
+#: Calendar features declared in the vocabulary but not implemented.
+#: Listing one in ``features.calendar.include`` fails at load.
+#: TODO: WS3 - implement ``is_long_weekend`` (EXP-007).
+UNIMPLEMENTED_CALENDAR_FEATURES: frozenset[str] = frozenset({"is_long_weekend"})
 
 FillMethod = Literal["ffill", "interpolate"]
 
@@ -179,7 +190,9 @@ class DataConfig(_Strict):
     superset_dir: str = "data/processed/superset/"
     reference_path: str = "data/reference/reference.parquet"
     target_col: str
-    date_col: str = "timestamp"
+    # The timestamp column name is a fixed contract (raw CSV, superset,
+    # splits, serving); kept as a field for backward-compatible YAML only.
+    date_col: Literal["timestamp"] = "timestamp"
     train_end: date
     val_end: date
     # test set = everything after val_end
@@ -203,7 +216,7 @@ class DataConfig(_Strict):
 class TemporalConfig(_Strict):
     """``temporal`` — data resolution, forecast horizon, and strategy.
 
-    ``strategy`` (Workstream 1) selects how the horizon is trained. No
+    ``strategy`` selects how the horizon is trained. No
     cross-field validator is needed: ``strategy != "single_step"``
     requires ``horizon >= 1``, which ``PositiveInt`` already guarantees.
     """
@@ -219,7 +232,12 @@ class TemporalConfig(_Strict):
 
 
 class CalendarConfig(_Strict):
-    """``features.calendar`` — calendar and holiday features."""
+    """``features.calendar`` — calendar and holiday features.
+
+    ``include`` filters the calendar columns the featuriser emits. Features
+    computed from UTC timestamps (documented limitation, see
+    ``features/calendar.py``).
+    """
 
     enabled: bool = False
     include: list[CalendarFeature] = [
@@ -231,12 +249,23 @@ class CalendarConfig(_Strict):
         "is_workday",
         "days_to_next_holiday",
         "days_since_last_holiday",
-        "is_long_weekend",
     ]
+
+    @field_validator("include")
+    @classmethod
+    def _only_implemented(cls, v: list[str]) -> list[str]:
+        """Reject vocabulary entries whose feature code does not exist yet."""
+        pending = sorted(set(v) & UNIMPLEMENTED_CALENDAR_FEATURES)
+        if pending:
+            raise ValueError(
+                f"features.calendar.include lists {pending}, which is not "
+                "implemented (planned in WS3, EXP-007) — remove it from the list"
+            )
+        return v
 
 
 class WeatherDerivativesConfig(_Strict):
-    """``features.weather.derivatives`` — smoothed weather derivatives (WS3).
+    """``features.weather.derivatives`` — smoothed weather derivatives.
 
     One derivative per configured ``variables`` entry, per ``order``,
     after smoothing with a ``smooth_window`` rolling mean (the same
@@ -244,6 +273,11 @@ class WeatherDerivativesConfig(_Strict):
     target). ``variables`` must be a subset of ``features.weather.variables``
     — validated on ``WeatherConfig`` when the block is enabled, because a
     derivative cannot exist without its base column.
+
+    The block is validated and logged as run params, but featurise does not
+    build these columns.
+
+    TODO: WS3 - build the weather derivative columns (EXP-011).
     """
 
     enabled: bool = False
@@ -259,10 +293,10 @@ class WeatherDerivativesConfig(_Strict):
 
 
 class WeatherConfig(_Strict):
-    """``features.weather`` — Open-Meteo weather features (Workstream 3).
+    """``features.weather`` — Open-Meteo weather features.
 
-    ``allow_synthetic`` gates the synthetic weather fallback explicitly
-    (Workstream 3, decision D7): synthetic weather is never generated
+    ``allow_synthetic`` gates the synthetic weather fallback explicitly:
+    synthetic weather is never generated
     silently — with the default ``false``, a failed download raises, and
     the featurise stage refuses a synthetic-marked cache.
     """
@@ -336,7 +370,7 @@ class LagsConfig(_Strict):
 
 
 class DerivativesConfig(_Strict):
-    """``features.derivatives`` — smoothed target derivatives (Stage 4)."""
+    """``features.derivatives`` — smoothed target derivatives."""
 
     enabled: bool = False
     order: list[PositiveInt] = [1, 2]
@@ -350,7 +384,7 @@ class DerivativesConfig(_Strict):
 
 
 class GenerationMixConfig(_Strict):
-    """``features.generation_mix`` — ENTSO-E generation by source (WS4).
+    """``features.generation_mix`` — ENTSO-E generation by source.
 
     The raw ``{source}_mw`` columns are acquired by ingest; the
     availability alignment (``features.availability_lags``) turns them
@@ -377,12 +411,15 @@ class GenerationMixConfig(_Strict):
 
 
 class CrossBorderFlowsConfig(_Strict):
-    """``features.cross_border_flows`` — ENTSO-E cross-border flows (WS2, EXP-006).
+    """``features.cross_border_flows`` — ENTSO-E cross-border flows (EXP-006).
 
-    ``neighbours`` are ENTSO-E Area codes: each ``Z`` yields a raw
-    ``flow_{z.lower()}_mw`` column at ingest (WS2 download) and, once
-    listed in ``features.availability_lags``, a deployment-consistent
-    ``flow_{z.lower()}_lag{L}h`` feature.
+    ``neighbours`` are ENTSO-E Area codes: each ``Z`` names a raw
+    ``flow_{z.lower()}_mw`` column and, once listed in
+    ``features.availability_lags``, a deployment-consistent
+    ``flow_{z.lower()}_lag{L}h`` feature. The block is validated, but
+    ingest does not download the flows.
+
+    TODO: WS2 - download the cross-border flows at ingest.
     """
 
     enabled: bool = False
@@ -396,11 +433,11 @@ class CrossBorderFlowsConfig(_Strict):
 
 
 class FeatureSelection(_Strict):
-    """``features.select`` — the column subset THIS run trains on (WS0).
+    """``features.select`` — the column subset THIS run trains on.
 
     Read by training/evaluation only; it never triggers ingest or
     featurise. The default ``features.select: null`` means "all feature
-    columns in the materialised superset" (today's behaviour). Schema
+    columns in the materialised superset". Schema
     existence of a group/column is checked at train time against the
     superset sidecar (``training/loader.py``), not here — the superset
     may not exist at config-load time.
@@ -431,7 +468,7 @@ class FeaturesConfig(_Strict):
     Every group defaults to *disabled*, so a minimal config yields no
     engineered features; ``params.yaml`` turns groups on explicitly.
 
-    ``availability_lags`` (Workstream 4) maps each raw external column
+    ``availability_lags`` maps each raw external column
     to its real-time publication lag in hours. The alignment block in
     ``build_features`` replaces every configured raw column with
     ``{col}_lag{L}h`` — the value actually known at prediction time —
@@ -541,16 +578,16 @@ class EvaluationConfig(_Strict):
     metrics: list[SupportedMetric] = ["mae", "rmse", "smape", "rmae", "r2"]
     generate_plots: bool = True
     residual_breakdown: list[str] = ["hour", "day_of_week", "month", "is_holiday"]
-    # WS4 residual-analysis controls (inert until src/evaluation/analysis.py).
+    # Residual-analysis controls (consumed by src/evaluation/analysis.py).
     residual_quantiles: int = 5
     sample_week: date | None = None
     run_analysis_after_train: bool = True
-    # WS7 metric plumbing (parent D9 set consumed from step 1 on;
-    # naive_period/dm_test/dm_reference_run_id consumed from step 5 on —
-    # see docs/stage4_ws7_implementation_plan.md).
-    naive_period: PositiveInt = 168
+    # Seasonal period for rMAE/MASE and the seasonal-naive baseline.
+    # None = per-resolution default (168 hourly / 7 daily / 1 weekly, see
+    # training.loader.resolve_naive_period).
+    naive_period: PositiveInt | None = None
     dm_test: bool = True
-    # Fixed DM reference run (WS7 local D8); filled by step 5b per parent D14.
+    # Fixed Diebold–Mariano reference run for `report --dm`.
     dm_reference_run_id: str | None = None
 
     @field_validator("residual_quantiles")
@@ -603,7 +640,7 @@ class MlflowConfig(_Strict):
     @field_validator("run_tags")
     @classmethod
     def _run_tags_not_reserved(cls, v: dict[str, str]) -> dict[str, str]:
-        """Reject a ``run_tags`` key the pipeline owns (WS6 D4).
+        """Reject a ``run_tags`` key the pipeline owns.
 
         ``run_tags`` and the pipeline-written tags are **disjoint namespaces**:
         the convention keys (``exp_id``, ``series``) live only in ``run_tags``
@@ -613,9 +650,14 @@ class MlflowConfig(_Strict):
         philosophy: *"typos fail at load time instead of mid-run"*) turns a
         failure *after a model was trained* into a pre-flight one.
 
+        Args:
+            v: The ``run_tags`` mapping from the config.
+
+        Returns:
+            The unchanged mapping.
+
         Raises:
-            ValueError: Naming the offending key when the intersection is
-                non-empty.
+            ValueError: If any key is reserved; the message names it.
         """
         overlap = sorted(set(v) & RESERVED_RUN_TAGS)
         if overlap:
@@ -639,6 +681,7 @@ class ServingValidationConfig(_Strict):
     def _valid_ranges(
         cls, value: dict[str, tuple[float, float]]
     ) -> dict[str, tuple[float, float]]:
+        """Require a non-empty name and ``(low, high)`` bounds with low <= high."""
         for name, bounds in value.items():
             if not name or len(bounds) != 2 or bounds[0] > bounds[1]:
                 raise ValueError(
@@ -682,3 +725,25 @@ class PipelineConfig(_Strict):
     mlflow: MlflowConfig = MlflowConfig()
     serving: ServingConfig = ServingConfig()
     logging: LoggingConfig = LoggingConfig()
+
+    @model_validator(mode="after")
+    def _no_sequence_models_in_serving(self) -> "PipelineConfig":
+        """Reject sequence models in the serving config (no history context).
+
+        TODO: Stage 5 - lift this once ``/predict`` accepts history context.
+
+        Raises:
+            ValueError: If ``serving.default_model_type`` or
+                ``mlflow.supported_model_types`` names a sequence model type.
+        """
+        served = {self.serving.default_model_type, *self.mlflow.supported_model_types}
+        blocked = sorted(served & SEQUENCE_MODEL_TYPES)
+        if blocked:
+            raise ValueError(
+                f"model type(s) {blocked} cannot be served: sequence models need "
+                "a history window at predict time, which /predict does not "
+                "provide yet (Stage 5). Remove them from "
+                "serving.default_model_type / mlflow.supported_model_types — "
+                "they still train and evaluate normally."
+            )
+        return self

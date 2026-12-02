@@ -96,6 +96,7 @@ EXPERIMENTS.md
 !EXPERIMENTS.md.example
 
 logs/
+configs/
 
 mlruns/
 mlartifacts/

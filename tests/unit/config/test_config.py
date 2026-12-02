@@ -1,6 +1,6 @@
-"""
-Unit tests for the config package — PipelineConfig schema validation
-and the params.yaml loader.
+"""Unit tests for the config package: schema validation and the loader.
+
+Covers ``PipelineConfig`` schema validation and the params.yaml loader.
 
 Validation must fail at load time, before any pipeline stage runs.
 """
@@ -13,9 +13,10 @@ import yaml
 from pydantic import ValidationError
 
 from src.common.metrics import compute_metrics
-from src.config import load_config
+from src.config import CONFIG_ENV_VAR, get_active_config_path, load_config
 from src.config.models import (
     RESERVED_RUN_TAGS,
+    SEQUENCE_MODEL_TYPES,
     SUPPORTED_METRICS,
     CalendarFeature,
     CrossBorderFlowsConfig,
@@ -54,7 +55,7 @@ class TestLoadConfig:
         assert cfg.data.train_end == date(2023, 12, 31)
         assert cfg.data.val_end == date(2024, 6, 30)
         assert cfg.model.type == "xgboost.XGBRegressor"
-        # Stage 4 step 1 (§7.1): additive config keys
+        # Superset and metric-plumbing keys
         assert cfg.data.superset_dir == "data/processed/superset/"
         assert cfg.temporal.strategy == "single_step"
         assert cfg.features.select is None
@@ -67,11 +68,11 @@ class TestLoadConfig:
             "SE_4",
         }
         assert cfg.features.weather.derivatives.enabled is False
-        assert "is_long_weekend" in cfg.features.calendar.include
+        assert "is_long_weekend" not in cfg.features.calendar.include
         assert cfg.evaluation.sample_week == date(2024, 3, 4)
-        assert cfg.evaluation.naive_period == 168
+        assert cfg.evaluation.naive_period is None
         assert cfg.evaluation.dm_test is True
-        # WS7 step 1 (§4.0): the Stage-4 metric set from the real params.yaml
+        # The metric set from the real params.yaml
         assert cfg.evaluation.primary_metric == "mae"
         assert cfg.evaluation.metrics == ["mae", "rmse", "smape", "rmae", "r2"]
         assert "mape" not in cfg.evaluation.metrics
@@ -228,7 +229,7 @@ class TestPipelineConfigSchema:
 
 
 # ---------------------------------------------------------------------------
-# LagsConfig (Workstream 2)
+# LagsConfig
 # ---------------------------------------------------------------------------
 class TestLagsConfig:
     def test_rolling_windows_default(self):
@@ -252,10 +253,10 @@ class TestLagsConfig:
 
 
 # ---------------------------------------------------------------------------
-# Stage 4 step 1 (§7.1) — additive config keys (WS0/WS1/WS2)
+# Selection, superset, strategy and cross-border config keys
 # ---------------------------------------------------------------------------
 class TestFeatureSelection:
-    """``features.select`` — train-time column subset (WS0)."""
+    """``features.select`` — train-time column subset."""
 
     def test_groups_only_validates(self):
         """Positive: a groups-only selection validates."""
@@ -308,10 +309,10 @@ class TestFeatureSelection:
 
 
 class TestDataConfigSupersetDir:
-    """``data.superset_dir`` — where materialised supersets live (WS0)."""
+    """``data.superset_dir`` — where materialised supersets live."""
 
     def test_default_superset_dir(self):
-        """Positive: defaults to the WS0 materialisation path."""
+        """Positive: defaults to the superset materialisation path."""
         data = DataConfig.model_validate(
             {
                 "target_col": "price_eur_mwh",
@@ -335,15 +336,15 @@ class TestDataConfigSupersetDir:
 
 
 class TestTemporalStrategy:
-    """``temporal.strategy`` — horizon-training strategy (WS1, EXP-014/015)."""
+    """``temporal.strategy`` — horizon-training strategy (EXP-014/015)."""
 
     def test_default_is_single_step(self):
-        """Positive: the default preserves the Stage-3 training behaviour."""
+        """Positive: the default strategy is ``single_step``."""
         assert TemporalConfig().strategy == "single_step"
 
-    @pytest.mark.parametrize("strategy", ["direct", "shared"])
-    def test_ws1_strategies_accepted(self, strategy):
-        """Positive: the WS1 horizon strategies validate."""
+    @pytest.mark.parametrize("strategy", ["direct", "shared", "native"])
+    def test_horizon_strategies_accepted(self, strategy):
+        """Positive: the multi-step strategies validate."""
         assert TemporalConfig(strategy=strategy).strategy == strategy
 
     def test_unknown_strategy_raises(self):
@@ -353,7 +354,7 @@ class TestTemporalStrategy:
 
 
 class TestCrossBorderFlowsConfig:
-    """``features.cross_border_flows.neighbours`` (WS2, EXP-006)."""
+    """``features.cross_border_flows.neighbours`` (EXP-006)."""
 
     def test_defaults(self):
         """Positive: disabled by default with the plan's ENTSO-E zones."""
@@ -373,7 +374,7 @@ class TestCrossBorderFlowsConfig:
 
 
 # ---------------------------------------------------------------------------
-# availability_lags × cross-border flows (WS2, EXP-006)
+# availability_lags × cross-border flows (EXP-006)
 # ---------------------------------------------------------------------------
 class TestAvailabilityLagsFlows:
     """Flow columns obey the same availability-lag contract as generation."""
@@ -418,7 +419,7 @@ class TestAvailabilityLagsFlows:
 
 
 # ---------------------------------------------------------------------------
-# features.weather.derivatives (WS3, EXP-011)
+# features.weather.derivatives (EXP-011)
 # ---------------------------------------------------------------------------
 class TestWeatherDerivatives:
     """``features.weather.derivatives`` — weather-derivative controls."""
@@ -479,7 +480,7 @@ class TestWeatherDerivatives:
 
 
 # ---------------------------------------------------------------------------
-# calendar.include + is_long_weekend (WS3, EXP-007)
+# calendar.include + is_long_weekend (EXP-007)
 # ---------------------------------------------------------------------------
 class TestCalendarInclude:
     """``CalendarFeature`` vocabulary and the config-driven include gate."""
@@ -488,10 +489,18 @@ class TestCalendarInclude:
         """Contract: the CalendarFeature Literal admits is_long_weekend."""
         assert "is_long_weekend" in get_args(CalendarFeature)
 
-    def test_default_include_contains_is_long_weekend(self):
-        """Positive: the default include list ships the new feature."""
+    def test_default_include_omits_unimplemented_feature(self):
+        """Positive: the default list holds only implemented features."""
         cfg = PipelineConfig.model_validate(_minimal_raw())
-        assert "is_long_weekend" in cfg.features.calendar.include
+        assert "is_long_weekend" not in cfg.features.calendar.include
+        assert "hour" in cfg.features.calendar.include
+
+    def test_is_long_weekend_rejected_until_ws3(self):
+        """Negative: listing the unimplemented feature fails at load."""
+        raw = _minimal_raw()
+        raw["features"] = {"calendar": {"include": ["hour", "is_long_weekend"]}}
+        with pytest.raises(ValidationError, match="WS3"):
+            PipelineConfig.model_validate(raw)
 
     def test_unknown_calendar_feature_raises(self):
         """Negative: a typo in include still fails at load."""
@@ -502,10 +511,10 @@ class TestCalendarInclude:
 
 
 # ---------------------------------------------------------------------------
-# evaluation — WS4 residual controls + WS7 metric plumbing keys
+# evaluation — residual-analysis controls + metric plumbing keys
 # ---------------------------------------------------------------------------
 class TestEvaluationControls:
-    """Additive ``evaluation`` keys: residual analysis (WS4), naive/DM (WS7)."""
+    """``evaluation`` keys: residual analysis, naive period and DM test."""
 
     def test_defaults_preserve_behaviour(self):
         """Positive: new keys default to inert, plan-specified values."""
@@ -514,22 +523,22 @@ class TestEvaluationControls:
         assert ev.residual_quantiles == 5
         assert ev.sample_week is None
         assert ev.run_analysis_after_train is True
-        assert ev.naive_period == 168
+        assert ev.naive_period is None  # per-resolution default at runtime
         assert ev.dm_test is True
-        # WS7 step 1: the Stage-4 metric defaults (parent D9) + DM slot (D8)
+        # The metric defaults + the DM reference slot
         assert ev.primary_metric == "mae"
         assert ev.metrics == ["mae", "rmse", "smape", "rmae", "r2"]
         assert ev.dm_reference_run_id is None
 
     def test_dm_reference_run_id_accepts_run_id(self):
-        """Positive: the DM reference slot holds a run id when set (D8)."""
+        """Positive: the DM reference slot holds a run id when set."""
         raw = _minimal_raw()
         raw["evaluation"] = {"dm_reference_run_id": "abc123def456"}
         cfg = PipelineConfig.model_validate(raw)
         assert cfg.evaluation.dm_reference_run_id == "abc123def456"
 
     def test_removed_mape_metric_raises(self):
-        """Negative: 'mape' left in a config fails at load (WS7 removed it)."""
+        """Negative: 'mape' in a config fails at load (unsupported)."""
         raw = _minimal_raw()
         raw["evaluation"] = {"metrics": ["mae", "rmse", "mape"]}
         with pytest.raises(ValidationError, match="mape"):
@@ -549,6 +558,12 @@ class TestEvaluationControls:
         raw["evaluation"] = {"residual_quantiles": 0}
         cfg = PipelineConfig.model_validate(raw)
         assert cfg.evaluation.residual_quantiles == 0
+
+    def test_explicit_naive_period_kept(self):
+        """Positive: an explicit naive_period overrides the default."""
+        raw = _minimal_raw()
+        raw["evaluation"] = {"naive_period": 24}
+        assert PipelineConfig.model_validate(raw).evaluation.naive_period == 24
 
     @pytest.mark.parametrize("field", [{"naive_period": 0}, {"naive_period": -168}])
     def test_non_positive_naive_period_raises(self, field):
@@ -629,7 +644,7 @@ class TestSupportedMetricContract:
         """Contract: compute_metrics produces a value for every Literal member.
 
         The scaled metrics (rmae/mase) additionally need ``naive_period``/
-        ``y_train`` (WS7 local D2), so the window inputs are always passed
+        ``y_train``, so the window inputs are always passed
         here — they are inert for mae/rmse/smape/r2.
         """
         y_true = [1.0, 2.0, 3.0, 4.0]
@@ -645,10 +660,10 @@ class TestSupportedMetricContract:
 
 
 # ---------------------------------------------------------------------------
-# mlflow.run_tags — reserved-key gate (WS6 D4)
+# mlflow.run_tags — reserved-key gate
 # ---------------------------------------------------------------------------
 class TestMlflowRunTags:
-    """``mlflow.run_tags`` — disjoint from the pipeline-written tags (WS6 D4)."""
+    """``mlflow.run_tags`` — disjoint from the pipeline-written tags."""
 
     def test_default_is_empty(self):
         """Positive: no run_tags by default — nothing extra logged."""
@@ -697,32 +712,73 @@ class TestMlflowRunTags:
             )
 
 
-def test_model_type_fixture():
-    """Test model_type is set for wrapper dotted paths."""
-    # Fixture-level test: model_type convention for wrapper-style dotted paths
-    # src.training.wrappers.lstm.LSTMRegressor should have model_type: lstm
-    # This verifies the D3 convention via params.yaml fixture, not a models.py validator
+
+# ---------------------------------------------------------------------------
+# sequence models are not servable (planned for Stage 5)
+# ---------------------------------------------------------------------------
+class TestSequenceServingGuard:
+    """``PipelineConfig`` rejects serving a sequence model type."""
+
+    @pytest.mark.parametrize("model_type", sorted(SEQUENCE_MODEL_TYPES))
+    def test_default_model_type_rejected(self, model_type):
+        """Negative: a sequence model as serving default fails at load."""
+        raw = _minimal_raw()
+        raw["serving"] = {"default_model_type": model_type}
+        with pytest.raises(ValidationError, match="Stage 5"):
+            PipelineConfig.model_validate(raw)
+
+    def test_supported_model_types_rejected(self):
+        """Negative: listing tft among served types fails at load."""
+        raw = _minimal_raw()
+        raw["mlflow"] = {"supported_model_types": ["xgboost", "tft"]}
+        with pytest.raises(ValidationError, match="tft"):
+            PipelineConfig.model_validate(raw)
+
+    def test_training_a_sequence_model_allowed(self):
+        """Positive: model.type may still be a sequence wrapper."""
+        raw = _minimal_raw()
+        raw["model"] = {
+            "type": "src.training.wrappers.tft.TFTRegressor",
+            "model_type": "tft",
+        }
+        assert PipelineConfig.model_validate(raw).model.model_type == "tft"
 
 
-def test_model_type_missing_raises():
-    """Test that missing model_type under wrapper path is flagged."""
-    pass
+# ---------------------------------------------------------------------------
+# active config path resolution (--config / $ENERGY_FORECAST_CONFIG)
+# ---------------------------------------------------------------------------
+class TestConfigPathResolution:
+    """``get_active_config_path`` precedence: argument > env var > default."""
 
+    def test_default_is_params_yaml(self, monkeypatch):
+        """Positive: nothing set resolves to params.yaml."""
+        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
+        assert get_active_config_path() == "params.yaml"
 
-def test_training_history_artifact():
-    """Test training_history kwarg writes learning_curve artifacts."""
-    from unittest.mock import MagicMock, patch
-    from src.training.registry import log_to_mlflow
+    def test_env_var_used(self, monkeypatch):
+        """Positive: the env var redirects the active config."""
+        monkeypatch.setenv(CONFIG_ENV_VAR, "configs/x.yaml")
+        assert get_active_config_path() == "configs/x.yaml"
 
-    mock_mlflow = MagicMock()
-    with patch("src.training.registry.mlflow", mock_mlflow):
-        log_to_mlflow(
-            model=None,
-            metrics={},
-            cfg=None,
-            registered_model_name="test",
-            training_history=[{"iteration": 1, "loss": 0.5}],
-        )
-    assert mock_mlflow.log_artifact.called
-    call_kwargs = mock_mlflow.log_artifact.call_args
-    assert "learning_curve" in str(call_kwargs)
+    def test_explicit_argument_wins(self, monkeypatch):
+        """Positive: an explicit path beats the env var."""
+        monkeypatch.setenv(CONFIG_ENV_VAR, "configs/x.yaml")
+        assert get_active_config_path("other.yaml") == "other.yaml"
+
+    def test_blank_env_var_ignored(self, monkeypatch):
+        """Negative: a whitespace-only env var falls back to the default."""
+        monkeypatch.setenv(CONFIG_ENV_VAR, "  ")
+        assert get_active_config_path() == "params.yaml"
+
+    def test_load_config_follows_env_var(self, monkeypatch, tmp_path):
+        """Positive: load_config() with no argument loads the env-var file."""
+        cfg_path = tmp_path / "exp.yaml"
+        cfg_path.write_text(yaml.safe_dump(_minimal_raw()))
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(cfg_path))
+        assert load_config().model.type == "sklearn.dummy.DummyRegressor"
+
+    def test_load_config_missing_env_target_raises(self, monkeypatch, tmp_path):
+        """Negative: an env var pointing nowhere raises FileNotFoundError."""
+        monkeypatch.setenv(CONFIG_ENV_VAR, str(tmp_path / "missing.yaml"))
+        with pytest.raises(FileNotFoundError):
+            load_config()

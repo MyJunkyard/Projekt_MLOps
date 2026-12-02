@@ -75,7 +75,7 @@ models = [
 deep = [
     "torch>=2.0",
     "lightning>=2.0",
-    "pytorch-forecasting>=1.0",
+    "pytorch-forecasting>=1.1,<2",
 ]
 
 [project.scripts]
@@ -107,13 +107,19 @@ select = [
 known-first-party = ["src"]
 
 # =============================================================================
-# Pytest — test configuration
+# Mypy — static type checking
 # =============================================================================
 [tool.mypy]
 files = ["src"]
 ignore_missing_imports = true
 disallow_untyped_defs = false
 
+# =============================================================================
+# Pytest — test configuration
+# =============================================================================
+# Layer markers (unit / integration / functional) are applied automatically by
+# directory in tests/conftest.py; `deep` / `models` are set explicitly on tests
+# that need the optional extras (and those tests also use importorskip).
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
@@ -125,11 +131,13 @@ addopts = [
     "--strict-markers",
     "--strict-config",
 ]
-
-[tool.pytest.ini_options.markers]
-unit = "Unit tests (fast, no external services)"
-integration = "Integration tests (may require Docker services)"
-functional = "Functional / end-to-end tests"
+markers = [
+    "unit: unit tests (fast, no external services)",
+    "integration: integration tests (mocked services, multi-module)",
+    "functional: functional / end-to-end tests",
+    "deep: needs the [deep] extra (torch, lightning, pytorch-forecasting)",
+    "models: needs the [models] extra (lightgbm, catboost)",
+]
 
 # =============================================================================
 # Coverage configuration

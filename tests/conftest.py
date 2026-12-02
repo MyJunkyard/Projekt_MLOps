@@ -1,5 +1,4 @@
-"""
-Shared pytest fixtures for the MLOps test suite.
+"""Shared pytest fixtures for the MLOps test suite.
 
 Fixtures provide small, deterministic, in-memory data and config so that
 tests do not rely on real configuration files or data artifacts.
@@ -10,12 +9,35 @@ fixtures are function-scoped, so each test gets a fresh instance.
 """
 
 import logging
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.config.models import PipelineConfig
+
+_TESTS_ROOT = Path(__file__).parent
+_LAYER_MARKERS = ("unit", "integration", "functional")
+
+
+def pytest_collection_modifyitems(
+    config: pytest.Config, items: list[pytest.Item]
+) -> None:
+    """Mark every test with its layer (unit / integration / functional).
+
+    The layer is the first directory under ``tests/``, so ``pytest -m unit``
+    selects ``tests/unit/**`` without each module declaring ``pytestmark``.
+    """
+    for item in items:
+        try:
+            relative = Path(str(item.fspath)).resolve().relative_to(_TESTS_ROOT)
+        except ValueError:
+            continue
+        layer = relative.parts[0] if relative.parts else ""
+        if layer in _LAYER_MARKERS:
+            item.add_marker(getattr(pytest.mark, layer))
 
 
 @pytest.fixture(autouse=True)
@@ -112,7 +134,7 @@ def sample_config() -> PipelineConfig:
 
 @pytest.fixture
 def sample_config_stage2() -> PipelineConfig:
-    """Stage 2 config: XGBoost, lags enabled, holidays, full metrics."""
+    """Full-featured config: XGBoost, lags enabled, holidays, window-free metrics."""
     return PipelineConfig.model_validate(
         {
             "data": {
@@ -151,9 +173,9 @@ def sample_config_stage2() -> PipelineConfig:
                 },
             },
             "evaluation": {
-                # rmae joins this list once WS7 steps 4-6 thread
-                # naive_period into compute_metrics (fixture configs must
-                # stay green before that lands).
+                # Window-free metrics only: rmae needs an evaluation window
+                # longer than naive_period, which the short fixture splits
+                # do not have.
                 "primary_metric": "mae",
                 "metrics": ["mae", "rmse", "smape", "r2"],
                 "generate_plots": True,
@@ -245,8 +267,8 @@ def superset_dir(
 ) -> str:
     """Materialise a superset in a temp dir and point the config at it.
 
-    WS0 (scheme B): training and evaluation read the superset produced by
-    ``make featurise`` instead of a single ``features.parquet``. This fixture
+    Training and evaluation read the superset produced by ``make featurise``.
+    This fixture
     reproduces that artifact for unit/integration tests — parquet, schema
     sidecar and manifest — and repoints ``data.superset_dir`` so
     ``common.selection.open_superset`` finds it without touching the project tree.
@@ -291,3 +313,79 @@ def superset_path(superset_dir: str, sample_config) -> str:
     from src.common.superset import superset_paths
 
     return str(superset_paths(sample_config).parquet)
+
+
+# Column groups of the ``sample_superset_frame`` fixture, by schema group.
+_SUPERSET_FIXTURE_GROUPS: dict[str, list[str]] = {
+    "calendar": ["hour", "day_of_week", "month"],
+    "weather": ["warsaw__temperature_2m"],
+    "availability_lag": ["load_mw_lag1h"],
+    "lag": ["lag_1h", "lag_24h"],
+    "rolling": ["rolling_mean_24h"],
+}
+
+
+@pytest.fixture
+def sample_superset_frame() -> tuple[pd.DataFrame, FeatureSchema]:
+    """Realistic hourly superset frame plus its schema.
+
+    ~600 hourly UTC rows from 2024-01-01 with a daily-seasonal price, one
+    feature per main schema group (calendar, weather, availability lag, target
+    lags, rolling) and one deliberate 3-hour gap (rows removed, as
+    ``drop_selected_nan_rows`` / ``drop_long_gaps`` would leave them). Warm-up
+    NaNs from lags/rolling are kept, as in a materialised superset.
+
+    Used by sequence-model, horizon and strategy tests that need real time
+    structure (gaps, known-future vs observed groups).
+
+    Returns:
+        ``(frame, schema)`` — the frame (``timestamp`` column, RangeIndex) and
+        a ``FeatureSchema`` whose groups match ``_SUPERSET_FIXTURE_GROUPS``.
+    """
+    rng = np.random.default_rng(7)
+    n_rows = 600
+    timestamps = pd.date_range("2024-01-01", periods=n_rows, freq="h", tz="UTC")
+    hours = timestamps.hour.to_numpy()
+    price = (
+        80.0
+        + 20.0 * np.sin(2 * np.pi * hours / 24)
+        + rng.normal(0.0, 3.0, n_rows)
+    )
+    load = 15000.0 + 2000.0 * np.sin(2 * np.pi * (hours - 6) / 24)
+    frame = pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "price_eur_mwh": price,
+            "hour": hours,
+            "day_of_week": timestamps.dayofweek.to_numpy(),
+            "month": timestamps.month.to_numpy(),
+            "warsaw__temperature_2m": 2.0
+            + 5.0 * np.sin(2 * np.pi * (hours - 14) / 24)
+            + rng.normal(0.0, 0.5, n_rows),
+            "load_mw_lag1h": pd.Series(load).shift(1).to_numpy(),
+        }
+    )
+    target = frame["price_eur_mwh"]
+    frame["lag_1h"] = target.shift(1)
+    frame["lag_24h"] = target.shift(24)
+    frame["rolling_mean_24h"] = target.shift(1).rolling(24).mean()
+
+    # Deliberate gap: 3 consecutive hours missing in the middle of the frame.
+    frame = frame.drop(index=[300, 301, 302]).reset_index(drop=True)
+
+    columns: dict[str, ColumnSpec] = {
+        "timestamp": ColumnSpec(
+            name="timestamp", role=ColumnRole.IDENTIFIER, dtype="datetime64[ns, UTC]"
+        ),
+        "price_eur_mwh": ColumnSpec(name="price_eur_mwh", role=ColumnRole.TARGET),
+    }
+    for group, names in _SUPERSET_FIXTURE_GROUPS.items():
+        for name in names:
+            columns[name] = ColumnSpec(
+                name=name,
+                role=ColumnRole.FEATURE,
+                group=group,
+                dtype=str(frame[name].dtype),
+                availability_lag_hours=1 if group == "availability_lag" else 0,
+            )
+    return frame, FeatureSchema(columns=columns)
