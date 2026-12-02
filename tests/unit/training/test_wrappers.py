@@ -1,95 +1,247 @@
-"""Tests for wrappers (torch-gated via pytest.importorskip)."""
+"""Tests for the sequence-model wrappers (``src.training.wrappers``).
 
-def test_lstm_fit_predict_round_trip():
-    """LSTM fit/predict round-trip on synthetic series."""
-    pytest.importorskip("torch")
-    from src.training.wrappers import LSTMRegressor
-    import numpy as np
-    np.random.seed(42)
-    n = 100
-    X = np.random.randn(n, 4).astype(np.float32)
-    y = np.random.randn(n).astype(np.float32)
-    model = LSTMRegressor(hidden_size=32, sequence_length=10)
-    model.fit(X, y)
-    preds = model.predict(X)
-    assert len(preds) == n
-    assert np.all(np.isfinite(preds))
-    assert np.isnan(preds[:model.sequence_length - 1]).all()
+The wrappers need the optional ``[deep]`` extra (torch, lightning,
+pytorch-forecasting). Tests that train are marked ``deep`` and guarded with
+``pytest.importorskip``; the CI ``extras`` job runs them with
+``pytest -m "deep or models"``. Training runs are tiny (1-2 epochs, small
+hidden sizes) on the ``sample_superset_frame`` fixture.
+"""
 
-def test_lstm_sequence_length_reshapes():
-    """Test sequence_length windows produce correct shapes."""
-    pytest.importorskip("torch")
-    from src.training.wrappers import LSTMRegressor
-    import numpy as np
-    model = LSTMRegressor(sequence_length=5, hidden_size=16)
-    try:
-        model.fit(np.random.randn(3, 2).astype(np.float32),
-                  np.random.randn(3).astype(np.float32))
-        assert False, "Should have raised ValueError"
-    except ValueError as e:
-        assert "not enough rows" in str(e)
-    X = np.random.randn(20, 3).astype(np.float32)
-    y = np.random.randn(20).astype(np.float32)
-    model.fit(X, y)
-    assert model.training_history_ is not None
-    assert len(model.training_history_) > 0
+import subprocess
+import sys
 
-def test_lstm_training_history_recorded():
-    """Test that fit populates training_history_."""
-    pytest.importorskip("torch")
-    from src.training.wrappers import LSTMRegressor
-    import numpy as np
-    model = LSTMRegressor(hidden_size=16, max_epochs=2)
-    X = np.random.randn(50, 4).astype(np.float32)
-    y = np.random.randn(50).astype(np.float32)
-    model.fit(X, y)
-    assert model.training_history_ is not None
-    assert len(model.training_history_) > 0
-    for entry in model.training_history_:
-        assert "iteration" in entry
-        assert "loss" in entry
-        assert np.isfinite(entry["loss"])
+import cloudpickle
+import numpy as np
+import pytest
 
-def test_lstm_predict_before_fit_raises():
-    """Test RuntimeError when predict called before fit."""
-    pytest.importorskip("torch")
-    from src.training.wrappers import LSTMRegressor
-    model = LSTMRegressor()
-    try:
-        model.predict(np.random.randn(10, 4).astype(np.float32))
-        assert False, "Should have raised RuntimeError"
-    except RuntimeError as e:
-        assert "must be fit before predict" in str(e)
+from src.training.sequence import feature_groups, predict_sequence
 
-def test_tft_constructs_without_torch():
-    """Test TFTRegressor instantiation without importing pytorch-forecasting."""
-    from src.training.wrappers import TFTRegressor
-    model = TFTRegressor()
-    assert model.training_history_ == []
-    assert not model._fitted
+FEATURES = [
+    "hour",
+    "day_of_week",
+    "warsaw__temperature_2m",
+    "load_mw_lag1h",
+    "lag_1h",
+    "lag_24h",
+]
+TARGET = "price_eur_mwh"
 
-def test_tft_fit_raises_until_ws1():
-    """Test that TFT fit raises NotImplementedError about WS1 hand-off."""
-    pytest.importorskip("torch")
-    from src.training.wrappers import TFTRegressor
-    model = TFTRegressor()
-    try:
-        model.fit(np.random.randn(10, 4).astype(np.float32),
-                  np.random.randn(10).astype(np.float32))
-        assert False, "Should have raised NotImplementedError"
-    except NotImplementedError as e:
-        msg = str(e)
-        assert "WS1 multi-horizon targets" in msg
 
-def test_loss_curve_artifact_logged():
-    """Test that log_to_mlflow with training_history writes artifacts."""
-    from unittest.mock import MagicMock, patch
-    from src.training.registry import log_to_mlflow
-    mock_mlflow = MagicMock()
-    with patch("src.training.registry.mlflow", mock_mlflow):
-        log_to_mlflow(model=None, metrics={}, cfg=None,
-                      registered_model_name="test",
-                      training_history=[{"iteration": 1, "loss": 0.5}])
-    assert mock_mlflow.log_artifact.called
-    call_kwargs = mock_mlflow.log_artifact.call_args
-    assert "learning_curve" in str(call_kwargs)
+@pytest.fixture
+def split_frame(sample_superset_frame):
+    """Clean frame + train/val/test masks + feature groups."""
+    frame, schema = sample_superset_frame
+    clean = frame.dropna(subset=[*FEATURES, TARGET]).reset_index(drop=True)
+    pos = np.arange(len(clean))
+    masks = (pos < 400, (pos >= 400) & (pos < 500), pos >= 500)
+    return clean, masks, feature_groups(schema, FEATURES)
+
+
+def _fit(model, clean, masks, groups):
+    train, val, _ = masks
+    return model.fit(
+        clean.loc[train, FEATURES],
+        clean.loc[train, TARGET],
+        timestamps=clean.loc[train, "timestamp"],
+        feature_groups=groups,
+        X_val=clean.loc[val, FEATURES],
+        y_val=clean.loc[val, TARGET],
+        val_timestamps=clean.loc[val, "timestamp"],
+    )
+
+
+class TestLazyWrapperImport:
+    """Importing the package never imports torch."""
+
+    def test_package_import_is_torch_free(self):
+        """Positive: ``import src.training.wrappers`` loads no torch module."""
+        code = (
+            "import sys, src.training.wrappers as w; "
+            "print('torch' in sys.modules, 'lightning' in sys.modules)"
+        )
+        out = subprocess.run(
+            [sys.executable, "-c", code], capture_output=True, text=True, check=True
+        )
+        assert out.stdout.split() == ["False", "False"]
+
+    def test_unknown_attribute_raises(self):
+        """Negative: only the two wrappers are exported."""
+        import src.training.wrappers as wrappers
+
+        with pytest.raises(AttributeError):
+            _ = wrappers.NotAWrapper
+
+
+@pytest.mark.deep
+class TestLSTMRegressor:
+    """``LSTMRegressor`` — single-step sequence model."""
+
+    @pytest.fixture(autouse=True)
+    def _require_deep_extra(self) -> None:
+        pytest.importorskip("torch")
+        pytest.importorskip("lightning")
+
+    @staticmethod
+    def _model(**overrides):
+        from src.training.wrappers.lstm import LSTMRegressor
+
+        params = {
+            "hidden_size": 8, "num_layers": 1, "sequence_length": 24,
+            "max_epochs": 2, "batch_size": 64,
+        }
+        params.update(overrides)
+        return LSTMRegressor(**params)
+
+    def test_flags(self):
+        """Positive: needs context, single-step."""
+        model = self._model()
+        assert model.requires_context is True and model.native_horizon is False
+
+    def test_predict_before_fit_raises(self):
+        """Negative: predict needs a fitted model."""
+        with pytest.raises(RuntimeError, match="must be fit before predict"):
+            self._model().predict(np.zeros((3, 2)), history=None)
+
+    def test_too_few_rows_raises(self):
+        """Negative: fewer rows than one window."""
+        with pytest.raises(ValueError, match="not enough rows"):
+            self._model(sequence_length=5).fit(np.zeros((3, 2)), np.zeros(3))
+
+    def test_fit_predict_finite_one_per_row(self, split_frame):
+        """Positive: history warms the windows up — no NaN rows."""
+        clean, masks, groups = split_frame
+        model = _fit(self._model(), clean, masks, groups)
+        preds = predict_sequence(model, clean, masks[2], FEATURES, TARGET)
+        assert preds.shape == (int(masks[2].sum()),)
+        assert np.isfinite(preds).all()
+
+    def test_history_records_train_and_val_loss(self, split_frame):
+        """Positive: per-epoch losses for the loss-curve artifact."""
+        clean, masks, groups = split_frame
+        model = _fit(self._model(), clean, masks, groups)
+        assert 1 <= len(model.training_history_) <= 2
+        entry = model.training_history_[0]
+        assert {"iteration", "loss", "val_loss"} <= set(entry)
+        assert np.isfinite(entry["val_loss"])
+
+    def test_predict_without_history_raises(self, split_frame):
+        """Negative: a bare predict (pyfunc / serving) is refused."""
+        clean, masks, groups = split_frame
+        model = _fit(self._model(max_epochs=1), clean, masks, groups)
+        with pytest.raises(ValueError, match="history"):
+            model.predict(clean.loc[masks[2], FEATURES])
+
+    def test_cloudpickle_round_trip(self, split_frame):
+        """Positive: weights survive pickling; trainer is not pickled."""
+        clean, masks, groups = split_frame
+        model = _fit(self._model(max_epochs=1), clean, masks, groups)
+        before = predict_sequence(model, clean, masks[2], FEATURES, TARGET)
+        restored = cloudpickle.loads(cloudpickle.dumps(model))
+        after = predict_sequence(restored, clean, masks[2], FEATURES, TARGET)
+        np.testing.assert_allclose(before, after, rtol=1e-5)
+
+
+@pytest.mark.deep
+class TestTFTRegressor:
+    """``TFTRegressor`` — natively multi-horizon Temporal Fusion Transformer."""
+
+    @pytest.fixture(autouse=True)
+    def _require_deep_extra(self) -> None:
+        pytest.importorskip("torch")
+        pytest.importorskip("lightning")
+        pytest.importorskip("pytorch_forecasting")
+
+    @staticmethod
+    def _model(**overrides):
+        from src.training.wrappers.tft import TFTRegressor
+
+        params = {
+            "max_encoder_length": 48, "max_prediction_length": 4,
+            "hidden_size": 4, "attention_head_size": 1,
+            "hidden_continuous_size": 4, "max_epochs": 1, "batch_size": 64,
+            "limit_train_batches": 2,
+        }
+        params.update(overrides)
+        return TFTRegressor(**params)
+
+    @pytest.fixture
+    def fitted(self, split_frame):
+        clean, masks, groups = split_frame
+        return _fit(self._model(), clean, masks, groups), split_frame
+
+    def test_flags_and_params(self):
+        """Positive: sequence + native flags; sklearn-style params."""
+        model = self._model()
+        assert model.requires_context is True and model.native_horizon is True
+        assert model.get_params()["hidden_size"] == 4
+        model.set_params(max_prediction_length=6)
+        assert model.horizon == 6
+
+    @pytest.mark.parametrize(
+        "bad", [{"loss": "mse"}, {"target_normalizer": "x"}, {"quantiles": (0.1, 0.9)}]
+    )
+    def test_invalid_params_rejected(self, bad):
+        """Negative: unsupported loss / normalizer / quantiles without 0.5."""
+        with pytest.raises(ValueError):
+            self._model(**bad)
+
+    def test_unknown_param_rejected(self):
+        """Negative: set_params typo."""
+        with pytest.raises(ValueError, match="unknown"):
+            self._model().set_params(n_epochs=3)
+
+    def test_step1_finite_one_per_row(self, fitted):
+        """Positive: one finite step-1 forecast per evaluation row."""
+        model, (clean, masks, _) = fitted
+        preds = predict_sequence(model, clean, masks[2], FEATURES, TARGET)
+        assert preds.shape == (int(masks[2].sum()),)
+        assert np.isfinite(preds).all()
+
+    def test_all_steps_shape(self, fitted):
+        """Positive: (n, H); NaN only where the decoder runs past the data."""
+        model, (clean, masks, _) = fitted
+        out = predict_sequence(model, clean, masks[2], FEATURES, TARGET, mode="all")
+        n = int(masks[2].sum())
+        assert out.shape == (n, 4)
+        assert np.isfinite(out[: n - 3]).all()
+        assert np.isnan(out[-1, 1:]).all()
+
+    def test_known_future_vs_observed_inputs(self, fitted):
+        """Positive: calendar/weather are known reals; lags are observed."""
+        model, _ = fitted
+        params = model.dataset_parameters_
+        assert "hour" in params["time_varying_known_reals"]
+        assert "warsaw__temperature_2m" in params["time_varying_known_reals"]
+        assert "lag_1h" in params["time_varying_unknown_reals"]
+        assert "lag_1h" not in params["time_varying_known_reals"]
+
+    def test_history_and_importances(self, fitted):
+        """Positive: loss curve with val loss; importances per feature."""
+        model, _ = fitted
+        assert model.training_history_[0]["iteration"] == 1
+        assert "val_loss" in model.training_history_[0]
+        assert model.feature_importances_.shape == (len(FEATURES),)
+        assert model.feature_importances_.sum() == pytest.approx(1.0)
+
+    def test_predict_without_history_raises(self, fitted):
+        """Negative: no history -> explanatory error (serving cannot pass it)."""
+        model, (clean, masks, _) = fitted
+        with pytest.raises(ValueError, match="history"):
+            model.predict(clean.loc[masks[2], FEATURES])
+
+    def test_cloudpickle_round_trip(self, fitted):
+        """Positive: rebuilt network gives identical forecasts."""
+        model, (clean, masks, _) = fitted
+        before = predict_sequence(model, clean, masks[2], FEATURES, TARGET)
+        restored = cloudpickle.loads(cloudpickle.dumps(model))
+        assert restored._net is None
+        after = predict_sequence(restored, clean, masks[2], FEATURES, TARGET)
+        np.testing.assert_allclose(before, after, rtol=1e-5)
+
+    def test_gap_in_data_handled(self, split_frame):
+        """Positive: the fixture's 3-hour gap does not break windows."""
+        clean, masks, groups = split_frame
+        assert (clean["timestamp"].diff().dt.total_seconds() > 3600).any()
+        model = _fit(self._model(), clean, masks, groups)
+        preds = predict_sequence(model, clean, masks[1], FEATURES, TARGET)
+        assert np.isfinite(preds).all()
