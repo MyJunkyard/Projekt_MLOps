@@ -13,16 +13,15 @@ full provenance) and the two pipeline entry points:
   reading. The featurise stage never touches the network.
 """
 
-import json
 import logging
 from collections.abc import Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 
 import pandas as pd
 
 from src.config.models import WeatherConfig
-from src.ingestion.manifest import SOURCE_SYNTHETIC, save_raw_data
+from src.ingestion.cache import CsvCache
+from src.ingestion.manifest import SOURCE_SYNTHETIC
 from src.ingestion.weather.locations import validate_location
 from src.ingestion.weather.openmeteo import (
     SOURCE_OPEN_METEO,
@@ -36,86 +35,11 @@ MODULE_LOGGER_NAME = "src.ingestion.weather.cache"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 _WEATHER_DIR_NAME = "weather"
-_MANIFEST_NAME = "manifest.json"
 
 
-def _cache_dir_for(raw_dir: str | Path) -> Path:
-    """Return the weather cache directory under ``raw_dir``."""
-    return Path(raw_dir) / _WEATHER_DIR_NAME
-
-
-def _read_weather_manifest(cache_dir: Path) -> dict:
-    """Read the per-location weather manifest (empty dict when absent)."""
-    manifest_path = cache_dir / _MANIFEST_NAME
-    if not manifest_path.exists():
-        return {}
-    with open(manifest_path, encoding="utf-8") as handle:
-        return json.load(handle)
-
-
-def _write_weather_manifest_entry(
-    cache_dir: Path, location: str, entry: dict
-) -> None:
-    """Add/update one location's entry in the weather manifest."""
-    manifest = _read_weather_manifest(cache_dir)
-    manifest[location] = entry
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    manifest_path = cache_dir / _MANIFEST_NAME
-    with open(manifest_path, "w", encoding="utf-8") as handle:
-        json.dump(manifest, handle, indent=2)
-    logger.info("Weather manifest updated: %s", manifest_path)
-
-
-def _entry_covers(
-    entry: dict,
-    start: pd.Timestamp,
-    end: pd.Timestamp,
-    variables: Sequence[str],
-) -> bool:
-    """Check whether a manifest entry covers the requested range/variables.
-
-    Malformed entries are treated as a cache miss rather than crashing.
-    """
-    try:
-        cached_start = pd.Timestamp(entry["date_range"][0])
-        cached_end = pd.Timestamp(entry["date_range"][1])
-        return bool(
-            cached_start <= pd.Timestamp(start)
-            and cached_end >= pd.Timestamp(end)
-            and set(variables) <= set(entry["variables"])
-        )
-    except (KeyError, IndexError, TypeError, ValueError):
-        return False
-
-
-def _read_cached_csv(cache_dir: Path, location: str) -> pd.DataFrame:
-    """Load one location's cached CSV (timestamp parsed to tz-aware UTC)."""
-    csv_path = cache_dir / f"{location}.csv"
-    df = pd.read_csv(csv_path)
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-    return df.sort_values("timestamp").reset_index(drop=True)
-
-
-def _write_cached_csv(
-    cache_dir: Path, location: str, df: pd.DataFrame, source: str
-) -> dict:
-    """Persist one location's weather frame; returns its manifest entry."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = cache_dir / f"{location}.csv"
-    csv_hash = save_raw_data(df, str(csv_path))
-    entry = {
-        "source": source,
-        "sha256": csv_hash,
-        "date_range": [
-            df["timestamp"].min().isoformat(),
-            df["timestamp"].max().isoformat(),
-        ],
-        "row_count": len(df),
-        "variables": [c for c in df.columns if c != "timestamp"],
-        "downloaded_at": datetime.now(timezone.utc).isoformat(),
-    }
-    _write_weather_manifest_entry(cache_dir, location, entry)
-    return entry
+def _weather_cache(raw_dir: str | Path) -> CsvCache:
+    """The weather cache (one key per location) under ``raw_dir``."""
+    return CsvCache(Path(raw_dir) / _WEATHER_DIR_NAME, "variables")
 
 
 def ingest_weather(
@@ -128,7 +52,8 @@ def ingest_weather(
 
     Called by ``ingestion/main.py``. For each location in
     ``cfg.locations``: reuse the cache when its manifest entry covers the
-    requested range, variables, and source policy; otherwise download
+    requested range, variables, and source policy (the hit is clipped to
+    ``[start, end]``); otherwise download
     from Open-Meteo and persist CSV + manifest entry. A failed download
     raises unless ``cfg.allow_synthetic`` is true, in which case a
     WARNING-logged synthetic frame (manifest ``source="synthetic"``) is
@@ -155,17 +80,17 @@ def ingest_weather(
             false, or the download fails in a non-transient way (bad
             response payload).
     """
-    cache_dir = _cache_dir_for(raw_dir)
+    cache = _weather_cache(raw_dir)
     frames: dict[str, pd.DataFrame] = {}
     sources: dict[str, str] = {}
     for location in cfg.locations:
-        entry = _read_weather_manifest(cache_dir).get(location)
+        entry = cache.entry(location)
         entry_is_synthetic = bool(
             entry is not None and entry.get("source") == SOURCE_SYNTHETIC
         )
         if (
             entry is not None
-            and _entry_covers(entry, start, end, cfg.variables)
+            and cache.covers(entry, start, end, cfg.variables)
             and (entry_is_synthetic <= cfg.allow_synthetic)
         ):
             logger.info(
@@ -173,7 +98,7 @@ def ingest_weather(
                 location,
                 entry["source"],
             )
-            frames[location] = _read_cached_csv(cache_dir, location)
+            frames[location] = cache.read(location, start, end)
             # Report the cached source too, so the real/synthetic
             # consistency gate (ensure_consistent_sources) sees it.
             sources[location] = entry["source"]
@@ -204,7 +129,9 @@ def ingest_weather(
             )[location]
             source = SOURCE_SYNTHETIC
 
-        _write_cached_csv(cache_dir, location, df, source)
+        cache.write(
+            location, df, source, [c for c in df.columns if c != "timestamp"]
+        )
         frames[location] = df
         sources[location] = source
     return frames, sources
@@ -222,7 +149,7 @@ def load_weather_cache(
 
     Called by ``features/main.py``. Validates the manifest
     entry before reading: cache present, source policy, coverage of the
-    requested range and variables.
+    requested range and variables. The frame is clipped to ``[start, end]``.
 
     Args:
         raw_dir: Project raw-data directory.
@@ -245,11 +172,11 @@ def load_weather_cache(
             ``allow_synthetic`` is false.
     """
     validate_location(location)
-    cache_dir = _cache_dir_for(raw_dir)
-    entry = _read_weather_manifest(cache_dir).get(location)
+    cache = _weather_cache(raw_dir)
+    entry = cache.entry(location)
     if entry is None:
         raise ValueError(
-            f"No weather cache for {location!r} under {cache_dir} — run "
+            f"No weather cache for {location!r} under {cache.directory} — run "
             "`python -m src ingest` with features.weather.level.enabled: true."
         )
     if entry.get("source") == SOURCE_SYNTHETIC and not allow_synthetic:
@@ -259,7 +186,7 @@ def load_weather_cache(
             "`python -m src ingest` with network access, or set "
             "features.weather.allow_synthetic: true explicitly."
         )
-    if not _entry_covers(entry, start, end, variables):
+    if not cache.covers(entry, start, end, variables):
         raise ValueError(
             f"Weather cache for {location!r} does not cover "
             f"{pd.Timestamp(start)} .. {pd.Timestamp(end)} with variables "
@@ -267,7 +194,7 @@ def load_weather_cache(
             f"cached variables: {entry.get('variables')}) — re-run "
             "`python -m src ingest`."
         )
-    df = _read_cached_csv(cache_dir, location)
+    df = cache.read(location, start, end)
     missing_columns = [c for c in variables if c not in df.columns]
     if missing_columns:
         raise ValueError(

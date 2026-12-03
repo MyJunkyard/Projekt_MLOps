@@ -280,7 +280,7 @@ class TestDownloadGenerationMix:
         Mirrors the weather-cache policy: a cached SYNTHETIC frame must not
         be reused for real runs unless explicitly opted in.
         """
-        from src.ingestion.entsoe import _write_generation_cache
+        from src.ingestion.entsoe import _generation_cache
         from src.ingestion.manifest import SOURCE_SYNTHETIC
 
         frame = pd.DataFrame(
@@ -292,11 +292,8 @@ class TestDownloadGenerationMix:
             }
         )
         # Seed a synthetic cache entry directly (offline, no network).
-        _write_generation_cache(
-            tmp_path / "entsoe" / "generation",
-            frame,
-            SOURCE_SYNTHETIC,
-            ["wind"],
+        _generation_cache(tmp_path).write(
+            "generation", frame, SOURCE_SYNTHETIC, ["wind"]
         )
         cfg = EntsoeConfig.model_validate(
             {
@@ -420,7 +417,9 @@ class TestIngestGenerationMix:
             )
             assert mock_dl.call_count == 1
             assert source2 == "entsoe"
-            assert len(df2) == 48
+            # The cached 48h are clipped to the requested window (inclusive).
+            assert len(df2) == 25
+            assert df2["timestamp"].max() == pd.Timestamp("2024-01-02", tz="UTC")
 
     def test_cache_hit_drops_sources_removed_from_config(self, tmp_path):
         """Positive: a cache wider than the config returns only wanted cols.

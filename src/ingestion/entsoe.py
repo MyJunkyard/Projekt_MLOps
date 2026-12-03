@@ -17,11 +17,9 @@ TODO: download the ENTSO-E day-ahead generation *forecast* as an alternative
 to the lagged actuals, for a like-for-like comparison (EXP-005).
 """
 
-import json
 import logging
 import os
 from collections.abc import Sequence
-from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -29,7 +27,8 @@ import pandas as pd
 from entsoe import EntsoePandasClient as EntsoeClient
 
 from src.config.models import EntsoeConfig, ExternalGenerationConfig
-from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC, save_raw_data
+from src.ingestion.cache import CsvCache
+from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC
 
 # Stable module name (not `__name__` — under `python -m` it is `"__main__"`
 # and would bypass the configured src logger).
@@ -50,8 +49,7 @@ PSR_TYPE_PATTERNS: dict[str, tuple[str, ...]] = {
 }
 
 _GENERATION_CACHE_DIR_NAME = "entsoe/generation"
-_GENERATION_CSV_NAME = "generation.csv"
-_GENERATION_MANIFEST_NAME = "manifest.json"
+_GENERATION_KEY = "generation"
 
 
 class InvalidBiddingZoneError(ValueError):
@@ -674,69 +672,9 @@ def download_generation_mix(
     return mapped
 
 
-def _generation_cache_dir(raw_dir: str | Path) -> Path:
-    """Return the generation cache directory under ``raw_dir``."""
-    return Path(raw_dir) / _GENERATION_CACHE_DIR_NAME
-
-
-def _read_generation_manifest(cache_dir: Path) -> dict:
-    """Read the generation cache manifest (empty dict when absent)."""
-    manifest_path = cache_dir / _GENERATION_MANIFEST_NAME
-    if not manifest_path.exists():
-        return {}
-    with open(manifest_path, encoding="utf-8") as handle:
-        return json.load(handle)
-
-
-def _generation_entry_covers(
-    entry: dict, start: pd.Timestamp, end: pd.Timestamp, sources: Sequence[str]
-) -> bool:
-    """Check whether a generation manifest entry covers range + sources."""
-    try:
-        cached_start = pd.Timestamp(entry["date_range"][0])
-        cached_end = pd.Timestamp(entry["date_range"][1])
-        return bool(
-            cached_start <= pd.Timestamp(start)
-            and cached_end >= pd.Timestamp(end)
-            and set(sources) <= set(entry["generation_sources"])
-        )
-    except (KeyError, IndexError, TypeError, ValueError):
-        return False
-
-
-def _write_generation_cache(
-    cache_dir: Path,
-    df: pd.DataFrame,
-    source: str,
-    sources: Sequence[str],
-) -> None:
-    """Persist the generation frame + manifest entry (weather-cache style)."""
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    csv_path = cache_dir / _GENERATION_CSV_NAME
-    csv_hash = save_raw_data(df, str(csv_path))
-    manifest = {
-        "source": source,
-        "sha256": csv_hash,
-        "date_range": [
-            df["timestamp"].min().isoformat(),
-            df["timestamp"].max().isoformat(),
-        ],
-        "row_count": len(df),
-        "generation_sources": sources,
-        # Per-source non-null row counts make per-source coverage visible
-        # (ENTSO-E per-type data has gaps and missing PSR types).
-        "non_null_rows": {
-            col: int(df[col].notna().sum())
-            for col in df.columns
-            if col != "timestamp"
-        },
-        "downloaded_at": datetime.now(timezone.utc).isoformat(),
-    }
-    with open(cache_dir / _GENERATION_MANIFEST_NAME, "w", encoding="utf-8") as f:
-        json.dump({"generation": manifest}, f, indent=2)
-    logger.info(
-        "Generation manifest written to %s", cache_dir / _GENERATION_MANIFEST_NAME
-    )
+def _generation_cache(raw_dir: str | Path) -> CsvCache:
+    """The generation cache (one ``generation`` key) under ``raw_dir``."""
+    return CsvCache(Path(raw_dir) / _GENERATION_CACHE_DIR_NAME, "generation_sources")
 
 
 def ingest_generation_mix(
@@ -748,9 +686,11 @@ def ingest_generation_mix(
 ) -> tuple[pd.DataFrame, str]:
     """Download-or-cache-hit the generation mix (called by ingest main()).
 
-    Reuses the cache when its manifest entry covers the requested range
-    and sources; otherwise downloads year-chunked from ENTSO-E and
-    persists CSV + manifest. A failed download raises (no silent
+    Reuses the cache (``ingestion.cache.CsvCache``) when its manifest entry
+    covers the requested range and sources — returning only the configured
+    source columns, clipped to ``[start, end]``; otherwise downloads
+    year-chunked from ENTSO-E and persists CSV + manifest. A failed
+    download raises (no silent
     synthetic fallback — the caller decides the fallback policy based
     on the run's overall source consistency).
 
@@ -781,11 +721,9 @@ def ingest_generation_mix(
     """
     _resolve_bidding_zone(entsoe.bidding_zone)
 
-    cache_dir = _generation_cache_dir(raw_dir)
-    entry = _read_generation_manifest(cache_dir).get("generation")
-    if entry is not None and _generation_entry_covers(
-        entry, start, end, generation.sources
-    ):
+    cache = _generation_cache(raw_dir)
+    entry = cache.entry(_GENERATION_KEY)
+    if entry is not None and cache.covers(entry, start, end, generation.sources):
         if entry.get("source") == SOURCE_SYNTHETIC and not entsoe.allow_synthetic:
             logger.error(
                 "Generation cache is SYNTHETIC but "
@@ -802,14 +740,7 @@ def ingest_generation_mix(
             entry["source"],
             entry["date_range"],
         )
-        logger.debug(
-            "Generation cache covers %s .. %s for sources %s",
-            start,
-            end,
-            sorted(generation.sources),
-        )
-        df = pd.read_csv(cache_dir / _GENERATION_CSV_NAME)
-        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+        df = cache.read(_GENERATION_KEY, start, end)
         # The cache may be wider than the current config (e.g. it was
         # written before a source like 'nuclear' was dropped): return only
         # the configured source columns, or an all-NaN stale column would
@@ -864,5 +795,19 @@ def ingest_generation_mix(
         ).reset_index(names="timestamp")
         source = SOURCE_SYNTHETIC
 
-    _write_generation_cache(cache_dir, df, source, generation.sources)
+    cache.write(
+        _GENERATION_KEY,
+        df,
+        source,
+        generation.sources,
+        # Per-source non-null row counts make per-source coverage visible
+        # (ENTSO-E per-type data has gaps and missing PSR types).
+        extra={
+            "non_null_rows": {
+                col: int(df[col].notna().sum())
+                for col in df.columns
+                if col != "timestamp"
+            }
+        },
+    )
     return df, source

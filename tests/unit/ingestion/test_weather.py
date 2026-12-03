@@ -374,9 +374,11 @@ class TestLoadWeatherCache:
 
     def _seed_cache(self, tmp_path, source="open-meteo"):
         frame = _weather_frame()
-        from src.ingestion.weather.cache import _write_cached_csv
+        from src.ingestion.weather.cache import _weather_cache
 
-        _write_cached_csv(tmp_path / "weather", "warsaw", frame, source)
+        _weather_cache(tmp_path).write(
+            "warsaw", frame, source, [c for c in frame.columns if c != "timestamp"]
+        )
         return frame
 
     def test_missing_cache_raises_actionable_error(self, tmp_path):
@@ -397,6 +399,16 @@ class TestLoadWeatherCache:
         assert str(loaded["timestamp"].dt.tz) == "UTC"
         assert list(loaded.columns) == ["timestamp", *VARIABLES]
         assert mock_download.call_count == 1  # still offline
+
+    def test_wider_cache_clipped_to_requested_window(self, tmp_path):
+        """Positive (F-d): a cache wider than the request is clipped."""
+        self._seed_cache(tmp_path)
+        start = pd.Timestamp("2024-01-02 00:00", tz="UTC")
+        end = pd.Timestamp("2024-01-02 23:00", tz="UTC")
+        df = load_weather_cache(tmp_path, "warsaw", start, end, VARIABLES)
+        assert len(df) == 24
+        assert df["timestamp"].min() == start
+        assert df["timestamp"].max() == end
 
     def test_insufficient_coverage_raises(self, tmp_path):
         self._seed_cache(tmp_path)
