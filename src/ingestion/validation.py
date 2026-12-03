@@ -17,7 +17,7 @@ import logging
 
 import pandas as pd
 
-from src.config.models import DataConfig
+from src.config.models import SIGNED_FLOW_PREFIX, DataConfig
 
 MODULE_LOGGER_NAME = "src.ingestion.validation"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -114,12 +114,14 @@ def validate_entsoe_data(df: pd.DataFrame, data: DataConfig) -> bool:
     Required DataFrame contract:
         - ``timestamp``: tz-aware UTC datetime column, no duplicates, hourly.
         - ``data.target_col``: numeric column.
-        - ``*_mw`` columns (``load_mw``, generation ``{source}_mw``): numeric
-          when present; NaNs allowed (gaps are handled by ``fill_gaps``).
+        - ``*_mw`` columns (``load_mw``, generation ``{source}_mw``,
+          cross-border ``flow_{zone}_mw``): numeric when present; NaNs
+          allowed (gaps are handled by ``fill_gaps``).
 
     Checks:
     - Required columns present (timestamp, target)
-    - Every ``*_mw`` column is numeric and non-negative (ignoring NaN)
+    - Every ``*_mw`` column is numeric; all but the signed cross-border
+      ``flow_*_mw`` net imports are non-negative (ignoring NaN)
     - Timestamp is tz-aware UTC
     - No duplicate timestamps
     - Gaps larger than ``data.max_gap_periods`` hours are *warned* about,
@@ -153,8 +155,9 @@ def validate_entsoe_data(df: pd.DataFrame, data: DataConfig) -> bool:
         )
         raise ValueError(f"{target_col} column must be numeric type")
 
-    # Physical quantities (load + generation): numeric and non-negative.
-    # NaNs are allowed here — gaps are handled by the gap-filling stage.
+    # Physical quantities: numeric; load and generation are non-negative,
+    # cross-border net imports are signed (negative = export). NaNs are
+    # allowed here — gaps are handled by the gap-filling stage.
     for col in [c for c in df.columns if c.endswith("_mw")]:
         if not pd.api.types.is_numeric_dtype(df[col]):
             logger.error(
@@ -163,6 +166,8 @@ def validate_entsoe_data(df: pd.DataFrame, data: DataConfig) -> bool:
                 df[col].dtype,
             )
             raise ValueError(f"{col} column must be numeric type")
+        if col.startswith(SIGNED_FLOW_PREFIX):
+            continue
         n_negative = int((df[col] < 0).sum())
         if n_negative:
             logger.error(

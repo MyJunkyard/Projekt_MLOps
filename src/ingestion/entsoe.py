@@ -19,12 +19,15 @@ to the lagged actuals, for a like-for-like comparison (EXP-005).
 
 import logging
 import os
-from collections.abc import Sequence
+import re
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 from entsoe import EntsoePandasClient as EntsoeClient
+from entsoe.exceptions import NoMatchingDataError
+from requests import RequestException
 
 from src.config.models import EntsoeConfig, ExternalGenerationConfig
 from src.ingestion.cache import CsvCache
@@ -47,6 +50,12 @@ PSR_TYPE_PATTERNS: dict[str, tuple[str, ...]] = {
     "nuclear": ("nuclear",),
     "hydro": ("hydro",),
 }
+
+_ONE_HOUR = pd.Timedelta(hours=1)
+
+#: entsoe-py puts the API key into request URLs (``securityToken=...``), and
+#: ``requests`` errors quote the URL — it must never reach a log or traceback.
+_TOKEN_IN_URL = re.compile(r"(securityToken=)[^&\s]+")
 
 _GENERATION_CACHE_DIR_NAME = "entsoe/generation"
 _GENERATION_KEY = "generation"
@@ -217,6 +226,139 @@ def _as_utc_index(frame: pd.DataFrame) -> pd.DataFrame:
     if isinstance(frame.index, pd.DatetimeIndex) and frame.index.tz is not None:
         return frame.tz_convert("UTC")
     return frame
+
+
+def redact_api_key(text: str) -> str:
+    """Replace the API key in any ENTSO-E request URL quoted in ``text``."""
+    return _TOKEN_IN_URL.sub(r"\g<1>***", text)
+
+
+def _request_failed(label: str, area: str, exc: RequestException) -> ValueError:
+    """A token-free query error for an HTTP/network failure.
+
+    Raise it ``from None``: chaining the original exception would put the
+    request URL — and with it the API key — back into the traceback.
+    """
+    message = (
+        f"ENTSO-E {label} request failed for {area!r} "
+        f"({type(exc).__name__}): {redact_api_key(str(exc))}"
+    )
+    logger.error(message)
+    return ValueError(message)
+
+
+def _require_api_key() -> str:
+    """The ENTSO-E API key, or :class:`MissingApiKeyError` when none is set.
+
+    Raises:
+        MissingApiKeyError: If no key is configured (callers may fall back
+            to synthetic data only for this cause, gated by
+            ``data.entsoe.allow_synthetic``).
+    """
+    api_key = _read_api_key()
+    if not api_key:
+        logger.error("ENTSOE API key missing (no usable key found)")
+        raise MissingApiKeyError(
+            "No ENTSO-E API key configured (set ENTSOE_API_KEY locally or "
+            "ENTSOE_API_TOKEN_FILE in Docker). "
+            "Falling back to synthetic data."
+        )
+    return api_key
+
+
+def query_in_year_chunks(
+    query: Callable[[pd.Timestamp, pd.Timestamp], pd.Series | pd.DataFrame],
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    area_tz: str,
+    label: str,
+    area: str,
+    *,
+    skip_empty_chunks: bool = False,
+) -> pd.DataFrame:
+    """Run an entsoe-py query in calendar-year chunks; UTC, clipped, deduped.
+
+    Multi-year hourly queries time out in one call, so the window is split
+    at calendar-year boundaries (in ``area_tz``). The window is a range of
+    whole hours, both ends inclusive: ENTSO-E treats a query end as
+    exclusive, so each chunk is queried up to one hour past its end and every
+    row before that point is kept — the last hour arrives complete, also when
+    the data is quarter-hourly. Each chunk's index is normalized to UTC and
+    clipped with a boolean mask (no ``truncate``/``tz_compare``, so
+    over-wide responses cannot leak outside the requested range); chunks are
+    concatenated, sorted, and de-duplicated on the timestamp (last wins).
+
+    Args:
+        query: ``query(chunk_start, chunk_end)`` returning a Series or
+            DataFrame indexed by timestamp (entsoe-py's return shapes).
+        start: Window start, expressed in ``area_tz``
+            (see :func:`_entsoe_query_bounds`).
+        end: Window end, expressed in ``area_tz``.
+        area_tz: IANA tz of the queried area (chunk boundaries).
+        label: Query name for logs and errors (``"generation"``, ...).
+        area: Queried area for logs and errors (``"PL"``, ``"CZ->PL"``).
+        skip_empty_chunks: Treat ``NoMatchingDataError`` on a chunk as "no
+            data for this year" (WARNING) instead of failing.
+
+    Returns:
+        The concatenated frame (a Series becomes a single-column frame),
+        indexed by tz-aware UTC timestamps; empty when every chunk was
+        skipped.
+
+    Raises:
+        ValueError: If a chunk query fails (``NoMatchingDataError`` too,
+            unless ``skip_empty_chunks``), including HTTP/network errors,
+            which are re-raised with the API key redacted. Query failures
+            must propagate — they never justify synthetic data.
+    """
+    chunks: list[pd.DataFrame] = []
+    for year in range(start.year, end.year + 1):
+        chunk_start = max(start, pd.Timestamp(f"{year}-01-01", tz=area_tz))
+        chunk_end = min(end, pd.Timestamp(f"{year + 1}-01-01", tz=area_tz))
+        logger.debug(
+            "%s %s chunk %d: %s .. %s", label, area, year, chunk_start, chunk_end
+        )
+        query_end = chunk_end + _ONE_HOUR
+        try:
+            result = query(chunk_start, query_end)
+        except NoMatchingDataError as exc:
+            if not skip_empty_chunks:
+                raise ValueError(
+                    f"ENTSO-E {label} query returned no data for {area!r} "
+                    f"({chunk_start} .. {chunk_end})"
+                ) from exc
+            logger.warning(
+                "ENTSO-E %s %s: no data for %s .. %s — left as a gap",
+                label,
+                area,
+                chunk_start,
+                chunk_end,
+            )
+            continue
+        except RequestException as exc:
+            raise _request_failed(label, area, exc) from None
+        except ValueError as exc:
+            logger.exception(
+                "ENTSO-E %s query failed for %s (%s .. %s)",
+                label,
+                area,
+                chunk_start,
+                chunk_end,
+            )
+            raise ValueError(
+                f"ENTSO-E {label} query failed for {area!r} "
+                f"({chunk_start} .. {chunk_end}): {exc}"
+            ) from exc
+        chunk = result.to_frame() if isinstance(result, pd.Series) else result
+        chunk = _as_utc_index(chunk)
+        utc_start = pd.Timestamp(chunk_start).tz_convert("UTC")
+        utc_stop = pd.Timestamp(query_end).tz_convert("UTC")  # exclusive
+        mask = (chunk.index >= utc_start) & (chunk.index < utc_stop)
+        chunks.append(chunk.loc[mask])
+    if not chunks:
+        return pd.DataFrame(index=pd.DatetimeIndex([], tz="UTC"))
+    frame = pd.concat(chunks).sort_index()
+    return frame[~frame.index.duplicated(keep="last")]
 
 
 
@@ -414,15 +556,7 @@ def download_entsoe_data(
             ``ValueError`` and must propagate.
     """
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-
-    api_key = _read_api_key()
-    if not api_key:
-        logger.error("ENTSOE API key missing (no usable key found)")
-        raise MissingApiKeyError(
-            "No ENTSO-E API key configured (set ENTSOE_API_KEY locally or "
-            "ENTSOE_API_TOKEN_FILE in Docker). "
-            "Falling back to synthetic data."
-        )
+    api_key = _require_api_key()
 
     client = EntsoeClient(api_key=api_key)
 
@@ -445,6 +579,8 @@ def download_entsoe_data(
         prices = client.query_day_ahead_prices(
             bidding_zone, start=start, end=end
         )
+    except RequestException as exc:
+        raise _request_failed("day-ahead price", bidding_zone, exc) from None
     except ValueError as exc:
         logger.exception(
             "ENTSO-E day-ahead price query failed for zone %s (%s .. %s)",
@@ -471,6 +607,8 @@ def download_entsoe_data(
             load = _normalize_load_series(
                 client.query_load(bidding_zone, start=start, end=end)
             )
+        except RequestException as exc:
+            raise _request_failed("load", bidding_zone, exc) from None
         except ValueError as exc:
             logger.exception(
                 "ENTSO-E load query failed for zone %s (%s .. %s)",
@@ -600,15 +738,7 @@ def download_generation_mix(
             ``ValueError`` and must propagate.
     """
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-
-    api_key = _read_api_key()
-    if not api_key:
-        logger.error("ENTSOE API key missing (no usable key found)")
-        raise MissingApiKeyError(
-            "No ENTSO-E API key configured (set ENTSOE_API_KEY locally or "
-            "ENTSOE_API_TOKEN_FILE in Docker). "
-            "Falling back to synthetic data."
-        )
+    api_key = _require_api_key()
     # Query bounds in the area tz (see download_entsoe_data): callers pass
     # UTC min/max, but entsoe-py truncates in area tz internally. Returned
     # chunks are normalized to UTC at our boundary below.
@@ -626,45 +756,14 @@ def download_generation_mix(
         end,
     )
 
-    chunks: list[pd.DataFrame] = []
-    for year in range(start.year, end.year + 1):
-        chunk_start = max(start, pd.Timestamp(f"{year}-01-01", tz=area_tz))
-        chunk_end = min(end, pd.Timestamp(f"{year + 1}-01-01", tz=area_tz))
-        logger.debug(
-            "Generation chunk %d: %s .. %s", year, chunk_start, chunk_end
-        )
-        try:
-            chunk = client.query_generation(
-                bidding_zone, start=chunk_start, end=chunk_end
-            )
-        except ValueError as exc:
-            logger.exception(
-                "ENTSO-E generation query failed for zone %s (%s .. %s)",
-                bidding_zone,
-                chunk_start,
-                chunk_end,
-            )
-            raise ValueError(
-                f"ENTSO-E generation query failed for bidding zone "
-                f"{bidding_zone!r} ({chunk_start} .. {chunk_end}): {exc}"
-            ) from exc
-        # Boundary: normalize each chunk's area-tz index to UTC before concat
-        # (stored data stays UTC end-to-end). Without this, chunks carrying
-        # fixed +01:00/+02:00 offsets fail downstream merges and slicing.
-        chunk = _as_utc_index(chunk)
-        # Harden against entsoe-py's naive inner year blocks (dateutil rrule
-        # drops tzinfo): if its internal truncate raised the mixed-offset
-        # error above, it would already have propagated as ValueError. Here
-        # we additionally clip the chunk to our UTC window with a boolean
-        # mask (no truncate/tz_compare involved) so over-wide responses
-        # cannot leak outside the requested range.
-        utc_start = pd.Timestamp(chunk_start).tz_convert("UTC")
-        utc_end = pd.Timestamp(chunk_end).tz_convert("UTC")
-        mask = (chunk.index >= utc_start) & (chunk.index <= utc_end)
-        chunk = chunk.loc[mask]
-        chunks.append(chunk)
-    gen_df = pd.concat(chunks).sort_index()
-    gen_df = gen_df[~gen_df.index.duplicated(keep="last")]
+    gen_df = query_in_year_chunks(
+        lambda a, b: client.query_generation(bidding_zone, start=a, end=b),
+        start,
+        end,
+        area_tz,
+        "generation",
+        bidding_zone,
+    )
 
     mapped = map_generation_sources(gen_df, sources)
     mapped = mapped.reset_index().rename(columns={"index": "timestamp"})

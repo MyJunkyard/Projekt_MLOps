@@ -469,12 +469,22 @@ class ExternalGenerationConfig(_ExternalLeaf):
         return [f"{source}_mw" for source in get_args(GenerationSource)]
 
 
+#: Prefix of the raw cross-border flow columns. They hold a signed net
+#: import, so ingest validation exempts them from the non-negativity check
+#: that applies to every other ``*_mw`` column.
+SIGNED_FLOW_PREFIX = "flow_"
+
+
+def flow_column(zone: str) -> str:
+    """Raw net-import column for a neighbour zone (``flow_{zone}_mw``)."""
+    return f"{SIGNED_FLOW_PREFIX}{zone.lower()}_mw"
+
+
 class ExternalCrossBorderConfig(_ExternalLeaf):
     """``features.external.cross_border`` — net cross-border physical flows
-    (family ``external.cross_border``), one ``flow_{zone}_mw`` per neighbour.
-
-    TODO: WS2 - download the cross-border flows at ingest.
-    """
+    (family ``external.cross_border``), one signed ``flow_{zone}_mw``
+    (positive = import) per neighbour; also the acquisition switch for the
+    flow download (``ingestion.cross_border``)."""
 
     neighbours: list[CrossBorderZone] = ["CZ", "DE_LU", "LT", "SE_4", "SK"]
 
@@ -486,12 +496,12 @@ class ExternalCrossBorderConfig(_ExternalLeaf):
 
     def raw_columns(self) -> list[str]:
         """``flow_{zone}_mw`` per configured neighbour."""
-        return [f"flow_{zone.lower()}_mw" for zone in self.neighbours]
+        return [flow_column(zone) for zone in self.neighbours]
 
     @classmethod
     def possible_raw_columns(cls) -> list[str]:
         """``flow_{zone}_mw`` for every known neighbour."""
-        return [f"flow_{zone.lower()}_mw" for zone in get_args(CrossBorderZone)]
+        return [flow_column(zone) for zone in get_args(CrossBorderZone)]
 
 
 class ExternalConfig(_Strict):

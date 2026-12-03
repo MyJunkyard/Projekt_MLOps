@@ -9,6 +9,7 @@ from pathlib import Path
 
 from src.common.logsetup import setup_logging
 from src.config import load_config
+from src.ingestion.cross_border import ingest_cross_border_flows
 from src.ingestion.entsoe import (
     InvalidBiddingZoneError,
     MissingApiKeyError,
@@ -143,6 +144,26 @@ def main():
         run_sources["entsoe/generation"] = generation_source
     else:
         logger.debug("external.generation disabled — skipping generation ingest")
+
+    # Cross-border flows: same pattern as generation — signed net imports
+    # flow_{zone}_mw, validated and gap-filled with the price frame, aligned
+    # to their publication lag by featurise.
+    if cfg.features.external.cross_border.enabled:
+        logger.info(
+            "Fetching cross-border flows for neighbours: %s",
+            cfg.features.external.cross_border.neighbours,
+        )
+        flows_df, flows_source = ingest_cross_border_flows(
+            cfg.features.external.cross_border,
+            cfg.data.entsoe,
+            raw_path,
+            df["timestamp"].min(),
+            df["timestamp"].max(),
+        )
+        df = df.merge(normalise_to_hourly(flows_df), on="timestamp", how="outer")
+        run_sources["entsoe/cross_border"] = flows_source
+    else:
+        logger.debug("external.cross_border disabled — skipping flow ingest")
 
     # Validate
     logger.debug("Data columns: %s", list(df.columns))

@@ -56,6 +56,8 @@ CALENDAR_COLUMNS = [
 ]
 WEATHER_VARIABLES = ["temperature_2m", "wind_speed_100m"]
 GENERATION_SOURCES = ["wind", "solar"]
+NEIGHBOURS = ["CZ", "DE_LU"]
+FLOW_COLUMNS = {"flow_cz_mw", "flow_de_lu_mw"}
 LAG_PERIODS = [1, 24]
 ROLLING_WINDOWS = [24]
 
@@ -157,6 +159,12 @@ def _weather_flags() -> dict[str, Any]:
     }
 
 
+def _cross_border_flags() -> dict[str, Any]:
+    return {
+        "external": {"cross_border": {"enabled": True, "neighbours": NEIGHBOURS}}
+    }
+
+
 def _generation_flags() -> dict[str, Any]:
     return {
         "external": {"generation": {"enabled": True, "sources": GENERATION_SOURCES}}
@@ -169,6 +177,7 @@ def _raw_df(
     *,
     include_load=True,
     include_generation=False,
+    include_flows=False,
     include_imputed=True,
 ):
     """Frame matching the ingest-output contract (docs/contracts.md §3)."""
@@ -184,6 +193,9 @@ def _raw_df(
     if include_generation:
         df["wind_mw"] = np.linspace(500.0, 2_500.0, n)
         df["solar_mw"] = np.linspace(0.0, 1_500.0, n)
+    if include_flows:
+        df["flow_cz_mw"] = np.linspace(-800.0, 400.0, n)
+        df["flow_de_lu_mw"] = np.linspace(600.0, -1_200.0, n)
     if include_imputed:
         df["is_imputed"] = False
     return df
@@ -215,6 +227,18 @@ def _download_frame(include_load=True, n=96):
     if include_load:
         frame["load_mw"] = np.linspace(9_000.0, 11_000.0, n)
     return frame
+
+
+def _flows_frame(n=96):
+    """What the (mocked) flow download returns: signed net imports."""
+    timestamps = pd.date_range("2023-06-01", periods=n, freq="h", tz="UTC")
+    return pd.DataFrame(
+        {
+            "timestamp": timestamps,
+            "flow_cz_mw": np.linspace(-800.0, 400.0, n),
+            "flow_de_lu_mw": np.linspace(600.0, -1_200.0, n),
+        }
+    )
 
 
 def _generation_frame(n=96):
@@ -260,6 +284,13 @@ def _run_ingest(cfg, *, natural=False):
                         mock.patch(
                             "src.ingestion.entsoe.download_generation_mix",
                             return_value=_generation_frame(),
+                        )
+                    )
+                if cfg.features.external.cross_border.enabled:
+                    stack.enter_context(
+                        mock.patch(
+                            "src.ingestion.cross_border.download_cross_border_flows",
+                            return_value=_flows_frame(),
                         )
                     )
                 ingest_main()
@@ -403,6 +434,26 @@ class TestIngestOutputContract:
         assert pd.api.types.is_float_dtype(df["solar_mw"])
         # No duplicate-merge corruption (wind_mw_x / wind_mw_y).
         assert not any(c.endswith(("_x", "_y")) for c in df.columns)
+
+    def test_signed_flow_columns_present_when_enabled(self, tmp_path):
+        """Positive: flows on → signed flow_{zone}_mw persisted (F-a)."""
+        cfg = _make_config(_cross_border_flags(), raw_path=tmp_path / "raw")
+        df = pd.read_csv(_run_ingest(cfg), parse_dates=["timestamp"])
+        assert FLOW_COLUMNS <= set(df.columns)
+        assert (df["flow_cz_mw"] < 0).any()  # net exports survive validation
+        assert _manifest_of(cfg)["source"] == "entsoe"
+
+    def test_all_synthetic_run_with_flows(self, tmp_path):
+        """Positive: offline + opt-in → synthetic flows pass the source gate."""
+        cfg = _make_config(
+            _generation_flags(),
+            _cross_border_flags(),
+            raw_path=tmp_path / "raw",
+            allow_synthetic=True,
+        )
+        df = pd.read_csv(_run_ingest(cfg, natural=True))
+        assert FLOW_COLUMNS <= set(df.columns)
+        assert _manifest_of(cfg)["source"] == "synthetic"
 
     def test_generation_mw_columns_absent_when_disabled(self, tmp_path):
         """Negative: generation flag off → no generation columns."""
@@ -594,6 +645,20 @@ class TestFeaturiseOutputContract:
             "wind_mw_lag1h",
             "solar_mw_lag1h",
         }
+
+    def test_flows_only_lagged_in_their_own_family(self):
+        """No-leakage: flows reach the superset lagged, as external.cross_border."""
+        raw = _raw_df(include_generation=True, include_flows=True)
+        cfg = _make_config(_generation_flags(), _cross_border_flags())
+        out, schema = build_features(raw, cfg.features, cfg.data.target_col)
+        assert not FLOW_COLUMNS & set(out.columns)
+        assert set(schema.select(family="external.cross_border")) == {
+            "flow_cz_mw_lag1h",
+            "flow_de_lu_mw_lag1h",
+        }
+        assert not any(
+            c.startswith("flow_") for c in schema.select(family="external.generation")
+        )
 
     def test_raw_external_of_disabled_leaf_dropped(self):
         """No-leakage: a disabled external leaf's raw column is dropped."""
