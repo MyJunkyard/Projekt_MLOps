@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
 
 jobs:
@@ -22,10 +22,32 @@ jobs:
         run: pip install -e ".[dev]"
 
       - name: Lint
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ scripts/
 
-      - name: Unit tests
-        run: pytest tests/ -v
+      - name: Type check
+        run: mypy
 
-      - name: Coverage gate
+      - name: Tests + coverage gate
         run: pytest tests/ --cov=src --cov-report=term-missing --cov-fail-under=80
+
+  extras:
+    # Tests that need the optional model extras (marked `deep` / `models`).
+    # They importorskip in the main job, so they only really run here.
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies (CPU torch)
+        run: >
+          pip install -e ".[dev,models,deep]"
+          --extra-index-url https://download.pytorch.org/whl/cpu
+
+      - name: Extras tests
+        run: pytest tests/ -m "deep or models"

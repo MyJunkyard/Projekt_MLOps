@@ -1,5 +1,4 @@
-"""
-Functional tests — full pipeline smoke test.
+"""Functional tests — full pipeline smoke test.
 
 Runs the complete pipeline (ingest → featurise → train → evaluate) on a
 small synthetic dataset using temporary files and mocked MLflow.
@@ -22,10 +21,9 @@ from src.training.loader import load_model, load_superset_features
 
 
 def _materialise(cfg, tmp_path, loaded):
-    """Write the WS0 superset artifacts and return their directory.
+    """Write the superset artifacts and return their directory.
 
-    Replaces the old "save one ``features.parquet``" step: training and
-    evaluation now read a superset (parquet + schema sidecar + manifest)
+    Training and evaluation read a superset (parquet + schema sidecar + manifest)
     whose columns carry the group metadata ``features.select`` needs.
 
     Args:
@@ -160,7 +158,7 @@ class TestEndToEndPipeline:
         assert np.isfinite(y_pred).all()
         assert "rmse" in metrics
         assert "mae" in metrics
-        assert "smape" in metrics  # WS7: the Stage-4 set — mape is gone
+        assert "smape" in metrics  # the metric set has no mape
         assert "r2" in metrics
         assert metrics["rmse"] >= 0.0
         assert metrics["mae"] >= 0.0

@@ -10,7 +10,9 @@ This project implements a complete MLOps pipeline for forecasting day-ahead elec
 
 1. **Ingest** — Download raw electricity price data from ENTSO-E API
 2. **Featurise** — Engineer calendar, holiday, and lag features
-3. **Train** — Train XGBoost model with baseline comparisons
+3. **Train** — Train the configured model (XGBoost by default; LightGBM, CatBoost,
+   scikit-learn, LSTM and a Temporal Fusion Transformer via `model.type`) with
+   baseline comparisons, single-step or multi-step (`temporal.strategy`)
 4. **Evaluate** — Compute metrics, generate plots, and analyze residuals
 5. **Serve** — Deploy model via FastAPI endpoint
 
@@ -45,10 +47,17 @@ pip install -e ".[dev]"
 
 ## Configuration
 
-Pipeline configuration is managed through `params.yaml`. Key sections:
+Pipeline configuration is managed through `params.yaml`. Another file can be
+used for any stage without editing `params.yaml`:
+`python -m src --config configs/series_a/exp_001_calendar.yaml train`
+(or `make train CONFIG=...`, or `$ENERGY_FORECAST_CONFIG`). Key sections:
 
 - `data` — Data source settings, target column, split dates
-- `temporal` — Time resolution and gap handling
+- `temporal` — Time resolution (`hourly`/`daily`/`weekly`; raw data is always
+  ingested hourly and aggregated in `featurise`), forecast `horizon` and
+  `strategy`: `single_step`, `direct` (one model per step), `shared` (one
+  model with a `horizon_step` feature) or `native` (natively multi-horizon
+  models — the TFT). Multi-step runs log `{metric}_h{h}` and `{metric}_h_mean`
 - `mlflow` — Tracking server URI and model registry
 - `evaluation` — Metrics and plot generation settings
 - `logging` — Log level configuration
@@ -118,17 +127,19 @@ This builds the API image from `Dockerfile` and starts the FastAPI container. Th
 curl http://localhost:8000/health
 ```
 
-Expected response when a model is registered:
+Expected response when a model is registered (one entry per
+`mlflow.supported_model_types`):
 
 ```json
-{"status": "ok", "model_loaded": true, "model_version": "1"}
+{"status": "ok", "models": {"xgboost": {"loaded": true, "version": "1"}, "...": {}}}
 ```
 
-If no model is registered yet, the API starts in degraded mode:
-
-```json
-{"status": "degraded", "model_loaded": false, "model_version": "unknown"}
-```
+If no model is registered yet, the API starts in degraded mode
+(`"status": "degraded"`, `"loaded": false`). A champion the API cannot serve
+yet is listed with an `"unsupported"` reason instead of being loaded:
+sequence models (LSTM, TFT — they need a history window per request) and
+multi-output models (the `direct` strategy's ensemble). Requests for them
+return HTTP 400; serving them is Stage-5 work (`docs/bugfix_tft_plan.md`).
 
 **Rebuilding images after Dockerfile changes:**
 
@@ -223,12 +234,30 @@ To also remove stored data:
 docker compose down -v
 ```
 
+### Run experiments
+
+Experiment configs live under `configs/series_a` … `series_e` (one file per
+experiment arm; `*.BLOCKED.yaml` placeholders wait for unimplemented
+workstreams). Run them without touching `params.yaml`:
+
+```bash
+python scripts/run_experiment.py configs/series_a/*.yaml --evaluate
+python scripts/run_experiment.py configs/series_c/exp_012_daily_shared.yaml --featurise --evaluate
+make report EXP_ID=EXP-012
+```
+
+`--featurise` is needed once per resolution (each resolution has its own
+superset). LightGBM/CatBoost need `pip install -e ".[models]"`; LSTM/TFT need
+`pip install -e ".[deep]"`.
+
 ### Run Tests
 
 ```bash
 make test
 # or directly:
 pytest tests/ -v
+pytest -m unit            # or: integration / functional
+pytest -m "deep or models"   # tests needing the optional extras
 ```
 
 ## Makefile Reference
@@ -250,6 +279,7 @@ pytest tests/ -v
 | `make all` | Run full pipeline (ingest → featurise → train → evaluate) |
 | `make test` | Run test suite |
 | `make lint` | Run ruff + mypy |
+| `CONFIG=<file>` | Any pipeline target with another config file (default `params.yaml`) |
 | `make clean` | Remove processed and reference data files |
 | `make clean-raw` | Remove raw data + manifests (keeps `.gitkeep` placeholders) |
 

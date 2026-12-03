@@ -1,5 +1,4 @@
-"""
-Unit tests for the main() CLI entry points of each pipeline module.
+"""Unit tests for the main() CLI entry points of each pipeline module.
 
 These exercise the orchestration functions by mocking load_config and
 external services, so no real config or MLflow server is needed.
@@ -52,9 +51,9 @@ class TestFeaturiseMain:
     def test_main_runs_pipeline(self, mock_load_config, tmp_path, sample_df):
         """Positive: featurise.main() featurises and materialises the superset.
 
-        WS0 (scheme B): the featurise outputs are the superset parquet + its
-        schema sidecar + manifest.json, plus the reference dataset. The old
-        single ``features.parquet`` is deliberately NOT written.
+        The featurise outputs are the superset parquet + its schema sidecar
+        + manifest, plus the reference dataset. No single
+        ``features.parquet`` is written.
         """
         raw_dir = tmp_path / "raw"
         raw_dir.mkdir(parents=True, exist_ok=True)
@@ -91,7 +90,7 @@ class TestFeaturiseMain:
         parquet = superset_dir / "features_hourly.parquet"
         assert parquet.exists()
         assert (superset_dir / "features_hourly_schema.json").exists()
-        assert (superset_dir / "manifest.json").exists()
+        assert (superset_dir / "features_hourly_manifest.json").exists()
         assert reference.exists()
         # Scheme B: the legacy single-file artifact must be gone.
         assert not (tmp_path / "processed" / "features.parquet").exists()
@@ -104,13 +103,16 @@ class TestFeaturiseMain:
 class TestTrainMain:
     @staticmethod
     def _materialise_superset(tmp_path, cfg):
-        """Build the WS0 superset + reference that ``train.main()`` reads.
+        """Build the superset + reference that ``train.main()`` reads.
 
         96 hours of history: the 24h lag warm-up NaNs eat the first day, so
         the per-selection dropna leaves a 24-row train/val/test split each.
         Mutates ``cfg.data`` in place (superset_dir + reference_path under
-        ``tmp_path``) and returns ``(paths, reference)``.
+        ``tmp_path``) and returns ``(paths, reference)``. Also pins
+        ``evaluation.naive_period`` to 24: 96 hours hold no weekly-season
+        history for the seasonal-naive baseline.
         """
+        cfg.evaluation.naive_period = 24
         from src.common.superset import (
             build_manifest,
             superset_paths,
@@ -138,9 +140,8 @@ class TestTrainMain:
         cfg.data.superset_dir = str(superset_dir) + "/"
         cfg.data.reference_path = str(reference)
 
-        # WS0: featurise materialises the superset (parquet + schema +
-        # manifest) plus the reference dataset. The legacy single parquet
-        # is deliberately not written.
+        # Featurise materialises the superset (parquet + schema + manifest)
+        # plus the reference dataset.
         frame, schema = build_features(
             raw, cfg.features, cfg.data.target_col, weather=None, drop_na=False
         )
@@ -161,7 +162,7 @@ class TestTrainMain:
         """Positive: train.main() loads features, trains, and logs to MLflow."""
         cfg = sample_config
         paths, reference = self._materialise_superset(tmp_path, cfg)
-        # WS4: pin the val-split analysis OFF — this test pins the
+        # Pin the val-split analysis OFF — this test pins the
         # train-and-log flow only; the flag defaults to true in config.
         cfg.evaluation.run_analysis_after_train = False
 
@@ -180,21 +181,23 @@ class TestTrainMain:
         assert "hour" in features.columns
         assert "lag_1h" in features.columns
 
-        # Stage 2: three runs — XGBoost + persistence + seasonal naive
+        # Three runs — primary model + persistence + seasonal naive.
         assert mock_log.call_count == 3
-        args, _ = mock_log.call_args
-        assert "rmse" in args[1]
+        # Every run logs the primary metric (only primary_metric is
+        # guaranteed in the list).
+        for call in mock_log.call_args_list:
+            assert cfg.evaluation.primary_metric in call.args[1]
+        # Run name is derived from model_type + strategy.
         run_names = [call[1].get("run_name") for call in mock_log.call_args_list]
         assert run_names == [
-            "xgboost-v1",
+            f"{cfg.model.model_type}-single_step",
             "baseline-persistence",
             "baseline-seasonal-naive",
         ]
 
     @mock.patch("src.training.main.run_analysis")
     @mock.patch("src.training.main.log_to_mlflow")
-    @mock.patch("src.training.main.train_baseline_seasonal_naive")
-    @mock.patch("src.training.main.train_baseline_persistence")
+    @mock.patch("src.training.main.score_baseline")
     @mock.patch("src.training.main.compute_metrics")
     @mock.patch("src.training.main.get_split_masks")
     @mock.patch("src.training.main.load_model")
@@ -209,16 +212,18 @@ class TestTrainMain:
         mock_load_model,
         mock_get_split_masks,
         mock_compute_metrics,
-        mock_train_persistence,
-        mock_train_seasonal_naive,
+        mock_score_baseline,
         mock_log,
         mock_run_analysis,
         tmp_path,
         sample_config,
     ):
-        """§4.4: resolve_naive_period is invoked with temporal resolution +
+        """Positive: the resolved naive_period reaches metrics and baselines.
+
+        resolve_naive_period is invoked with temporal resolution +
         evaluation.naive_period, and the resolved lag + config metrics are
-        threaded to compute_metrics and both baselines."""
+        threaded to compute_metrics and both baselines.
+        """
         cfg = sample_config
         cfg.evaluation.run_analysis_after_train = False
         cfg.evaluation.naive_period = 28  # non-default, to prove config flows in
@@ -235,7 +240,12 @@ class TestTrainMain:
             ["f1", "f2"],
             object(),
             pd.DataFrame(
-                {"timestamp": pd.date_range("2023-12-30", periods=28, freq="h")}
+                {
+                    "timestamp": pd.date_range(
+                        "2023-12-30", periods=28, freq="h", tz="UTC"
+                    ),
+                    cfg.data.target_col: np.arange(28, dtype=float),
+                }
             ),
         )
 
@@ -247,16 +257,17 @@ class TestTrainMain:
 
         canned_model = mock.Mock()
         canned_model.predict.return_value = np.zeros(n_val)
-        canned_model.get_params.return_value = {"n_estimators": 1500}
+        # No early stopping: a Mock is not an xgboost/lightgbm/catboost model,
+        # and fitting.fit_model refuses early stopping for unknown
+        # families.
         mock_fit_options = mock.Mock()
-        mock_fit_options.early_stopping_rounds = 50
-        mock_fit_options.eval_metric = "mae"
+        mock_fit_options.early_stopping_rounds = None
+        mock_fit_options.eval_metric = None
         mock_load_model.return_value = (canned_model, mock_fit_options)
 
         mock_compute_metrics.return_value = {"rmse": 1.0, "mae": 0.5}
-        mock_train_persistence.return_value = (mock.Mock(), {"rmse": 1.0, "mae": 0.5})
-        mock_train_seasonal_naive.return_value = (
-            mock.Mock(),
+        mock_score_baseline.return_value = (
+            np.zeros((n_val, 1)),
             {"rmse": 1.0, "mae": 0.5},
         )
         mock_log.return_value = "run-123"
@@ -272,12 +283,27 @@ class TestTrainMain:
         _, compute_kwargs = mock_compute_metrics.call_args
         assert mock_compute_metrics.call_args[0][2] == cfg.evaluation.metrics
         assert compute_kwargs["naive_period"] == 999
+        assert "y_train" in compute_kwargs  # mase needs it
 
-        # Both baselines: metrics_list + naive_period threaded in.
-        for trained in (mock_train_persistence, mock_train_seasonal_naive):
-            _, kwargs = trained.call_args
-            assert kwargs["metrics_list"] == cfg.evaluation.metrics
-            assert kwargs["naive_period"] == 999
+        # Both baselines: metrics_list + naive_period threaded in; the
+        # seasonal season is the resolved lag.
+        assert mock_score_baseline.call_count == 2
+        models = [c.args[0] for c in mock_score_baseline.call_args_list]
+        assert models[1].season_length == 999
+        for call in mock_score_baseline.call_args_list:
+            assert call.kwargs["metrics_list"] == cfg.evaluation.metrics
+            assert call.kwargs["naive_period"] == 999
+            assert len(call.args[1]) == n_val  # the val origins
+
+        # Baseline runs log their val predictions (DM reference candidates).
+        baseline_logs = [
+            c for c in mock_log.call_args_list if c.kwargs.get("is_baseline")
+        ]
+        assert len(baseline_logs) == 2
+        for call in baseline_logs:
+            preds = call.kwargs["predictions"]
+            assert list(preds.columns) == ["timestamp", "y_true", "y_pred"]
+            assert len(preds) == n_val
 
     @mock.patch("src.training.main.log_evaluation_results")
     @mock.patch("src.training.main.run_analysis")
@@ -292,7 +318,7 @@ class TestTrainMain:
         tmp_path,
         sample_config,
     ):
-        """WS4: flag true → val split analysed, artifacts on the primary run."""
+        """Positive: flag true → val split analysed, artifacts on the primary run."""
         from src.evaluation.analysis import AnalysisResult
 
         cfg = sample_config
@@ -318,7 +344,8 @@ class TestTrainMain:
         assert isinstance(args[2], pd.DataFrame) and len(args[2]) == 24
         assert args[3] == "val"  # split prefix drives the artifact names
         assert args[4] == mock_log.call_args_list[0][1]["feature_names"]
-        assert kwargs == {"naive_period": cfg.evaluation.naive_period}
+        # The resolved naive_period (pinned to 24 by the fixture helper).
+        assert kwargs == {"naive_period": 24}
         # Artifacts-only attach (empty metrics) to the PRIMARY run id.
         mock_log_eval_results.assert_called_once_with(
             cfg, {}, list(canned.artifact_paths), run_id="run-123"
@@ -335,7 +362,7 @@ class TestTrainMain:
         tmp_path,
         sample_config,
     ):
-        """WS4: flag false → training completes with no analysis call."""
+        """Negative: flag false → training completes with no analysis call."""
         cfg = sample_config
         self._materialise_superset(tmp_path, cfg)
         cfg.evaluation.run_analysis_after_train = False
@@ -362,7 +389,7 @@ class TestTrainMain:
         tmp_path,
         sample_config,
     ):
-        """WS4: a failing artifact attach is a WARNING, never a failed run."""
+        """Negative: a failing artifact attach is a WARNING, never a failed run."""
         from src.evaluation.analysis import AnalysisResult
 
         cfg = sample_config
@@ -432,7 +459,7 @@ class TestEvaluateMain:
         # project's reports/ directory.
         cfg.evaluation.generate_plots = False
 
-        # WS0: featurise materialises the superset. A 96-row frame keeps a
+        # Featurise materialises the superset. A 96-row frame keeps a
         # non-empty 24-row test split after the warm-up NaN drop.
         frame, schema = build_features(
             sample_df_96, cfg.features, cfg.data.target_col, weather=None, drop_na=False
@@ -472,7 +499,7 @@ class TestEvaluateMain:
         superset_dir,
         sample_config,
     ):
-        """WS4: the test split is delegated to ``run_analysis`` (D4-b/D4-c).
+        """Positive: the test split is delegated to ``run_analysis``.
 
         The canned result's metrics and split-prefixed artifact paths must
         reach ``log_evaluation_results`` untouched — this pins the
@@ -514,9 +541,9 @@ class TestEvaluateMain:
 
 
 class TestCliDispatch:
-    """``python -m src`` dispatch: evaluate --run-id and report (WS6 D10/D12).
+    """``python -m src`` dispatch: evaluate --run-id and report.
 
-    MLflow is mocked throughout — no tracking server in tier 1 (plan §8).
+    MLflow is mocked throughout — no tracking server in unit tests.
     """
 
     def test_evaluate_run_id_reaches_evaluation_main(self):

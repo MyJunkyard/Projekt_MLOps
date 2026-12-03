@@ -1,5 +1,4 @@
-"""
-DataFrame-schema contract tests (Workstream 6a).
+"""DataFrame-schema contract tests.
 
 Executable pin of ``docs/contracts.md`` §3 — the stage-boundary
 DataFrame schema. Each class runs one producer and asserts the output
@@ -12,7 +11,7 @@ Boundaries covered:
    ``data/raw/entsoe_prices.csv`` + ``manifest.json``.
 2. ``TestFeaturiseOutputContract`` — ``features.main.build_features()`` +
    ``materialize_superset()`` output: the superset parquet, its
-   ``FeatureSchema`` sidecar and ``manifest.json`` (WS0, scheme B).
+   ``FeatureSchema`` sidecar and manifest.
 3. ``TestTrainInputContract`` — ``training.loader.load_superset_features()``
    arrays vs ``resolve_selection`` / ``get_split_masks``.
 
@@ -217,9 +216,8 @@ def _run_ingest(cfg, *, natural=False):
     can never trigger a live call. With ``natural=False`` the price and
     generation downloads are mocked (manifest source ``entsoe``); with
     ``natural=True`` nothing is mocked and the pipeline exercises the
-    real all-synthetic offline fallback (source ``synthetic`` — decision
-    D7). Weather is disabled in every config here, so no network I/O is
-    possible either way.
+    real all-synthetic offline fallback (source ``synthetic``). Weather is
+    disabled in every config here, so no network I/O is possible either way.
     """
     with (
         mock.patch("src.ingestion.main.load_config", return_value=cfg),
@@ -257,8 +255,8 @@ def _manifest_of(cfg):
 def _write_features(tmp_path, cfg, raw, weather=None):
     """build_features → materialise superset (+ reference) for a temp config.
 
-    WS0 (scheme B): the featurise output contract is the superset, not a
-    single ``features.parquet``. NaNs are retained by design; the reference
+    The featurise output contract is the superset, not a single
+    ``features.parquet``. NaNs are retained by design; the reference
     dataset is the union-dropna train split.
 
     Returns ``(superset_parquet_path, schema_path, schema)``.
@@ -438,14 +436,14 @@ class TestIngestOutputContract:
         """Option A: no key + no explicit opt-in → loud, actionable error.
 
         Production can never silently fall back to fabricated data —
-        aligned with ``features.weather.allow_synthetic`` (decision D7).
+        aligned with ``features.weather.allow_synthetic``.
         """
         cfg = _make_config(raw_path=tmp_path / "raw")
         with pytest.raises(RuntimeError, match="allow_synthetic"):
             _run_ingest(cfg, natural=True)
 
     def test_natural_synthetic_fallback_offline(self, tmp_path):
-        """Explicit opt-in: the all-synthetic path (decision D7).
+        """Explicit opt-in: the all-synthetic path.
 
         Exercises the real fallback wiring end-to-end — price, load, and
         generation all synthetic and source-consistent — and pins that
@@ -528,7 +526,7 @@ class TestFeaturiseOutputContract:
         }
 
     def test_weather_columns_when_enabled(self):
-        """Positive: {location}__{variable} names (decision D9), pinned."""
+        """Positive: {location}__{variable} names, pinned."""
         raw = _raw_df()
         cfg = _make_config(**_weather_flags())
         out, schema = build_features(
@@ -564,7 +562,7 @@ class TestFeaturiseOutputContract:
         assert schema.columns["timestamp"].dtype == str(out["timestamp"].dtype)
 
     def test_availability_lags_replace_raw_externals(self):
-        """No-leakage: raw externals never survive when lagged (WS4)."""
+        """No-leakage: raw externals never survive when lagged."""
         raw = _raw_df(include_generation=True)
         cfg = _make_config(**_generation_flags())
         out, schema = build_features(raw, cfg.features, cfg.data.target_col)
@@ -634,7 +632,7 @@ class TestFeaturiseOutputContract:
             | {"price_eur_mwh_diff_1_w3", "price_eur_mwh_diff_2_w3"}
         )
         assert set(out.columns) == expected
-        # The final dropna gate leaves no NaN anywhere (§3 / decision D6).
+        # The final dropna gate leaves no NaN anywhere (§3).
         assert not out.isna().any().any()
         # dtypes per the contract:
         assert str(out["timestamp"].dtype) == "datetime64[ns, UTC]"
@@ -652,7 +650,7 @@ class TestFeaturiseOutputContract:
 class TestTrainInputContract:
     """Pin the 'train/evaluate input' row of docs/contracts.md §3.
 
-    WS0 (scheme B): the train input is the materialised superset narrowed by
+    The train input is the materialised superset narrowed by
     ``features.select``. All three files are required — a missing parquet,
     sidecar or manifest is an actionable error, never a silent fallback.
     """
@@ -686,7 +684,7 @@ class TestTrainInputContract:
 
         The masks are computed on the same post-dropna frame the loader
         builds: the superset keeps warm-up NaNs, and the loader drops rows
-        NaN in the *selected* columns (WS0 decision D0/D-b). Counting masks
+        NaN in the *selected* columns. Counting masks
         on the raw superset would overstate the train rows.
         """
         path, _, _, cfg = feature_bundle

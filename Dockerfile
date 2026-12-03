@@ -4,10 +4,15 @@ ENV PYTHONUNBUFFERED=1
 
 WORKDIR /app
 
-# Install production dependencies from pyproject.toml (single source of truth)
+# Install production dependencies from pyproject.toml (single source of truth).
+# EXTRAS selects optional extras. The default `models` lets the API serve
+# lightgbm/catboost champions; `--build-arg EXTRAS=` builds without them.
+# TODO: Stage 5 - add `deep` once /predict serves sequence models (lstm/tft);
+# until then they are refused, so torch would only bloat the image.
+ARG EXTRAS="models"
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir ".${EXTRAS:+[$EXTRAS]}"
 
 # Copy application configuration
 COPY params.yaml .
