@@ -112,11 +112,29 @@ class _Strict(BaseModel):
 
 
 class EntsoeConfig(_Strict):
-    """``data.entsoe`` — ENTSO-E Transparency Platform download settings."""
+    """``data.entsoe`` — ENTSO-E Transparency Platform download settings.
+
+    ``start_date`` and ``end_date`` are calendar days in UTC, both inclusive.
+    They set the one window every ingested source covers (prices, load,
+    generation, cross-border flows and weather; ``src/ingestion/window.py``).
+    ``end_date: null`` means "up to now": the window moves on every run, so
+    pin it for reproducible data and cache reuse.
+    """
 
     bidding_zone: str = "PL"
     start_date: date = date(2018, 1, 1)
+    end_date: date | None = None
     allow_synthetic: bool = False
+
+    @model_validator(mode="after")
+    def _end_not_before_start(self) -> "EntsoeConfig":
+        """``end_date`` is inclusive, so it may equal ``start_date``."""
+        if self.end_date is not None and self.end_date < self.start_date:
+            raise ValueError(
+                f"data.entsoe.end_date {self.end_date} is before "
+                f"start_date {self.start_date}"
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod

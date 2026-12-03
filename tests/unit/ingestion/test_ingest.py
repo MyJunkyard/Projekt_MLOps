@@ -224,6 +224,11 @@ class TestSaveRawData:
 # ---------------------------------------------------------------------------
 # download_entsoe_data
 # ---------------------------------------------------------------------------
+#: A one-day window: the download is year-chunked, so one chunk = one call.
+DAY_START = pd.Timestamp("2024-01-01 00:00", tz="UTC")
+DAY_END = pd.Timestamp("2024-01-01 23:00", tz="UTC")
+
+
 class TestDownloadEntsoeData:
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
     @mock.patch("src.ingestion.entsoe.EntsoeClient")
@@ -239,7 +244,9 @@ class TestDownloadEntsoeData:
             np.linspace(1000, 2000, 24), index=timestamps
         )
 
-        df = download_entsoe_data(sample_config_stage2.data.entsoe)
+        df = download_entsoe_data(
+            sample_config_stage2.data.entsoe, start=DAY_START, end=DAY_END
+        )
         # include_load defaults to true, so load_mw is merged in (ingest
         # passes features.external.load.enabled)
         assert list(df.columns) == ["timestamp", "price_eur_mwh", "load_mw"]
@@ -316,7 +323,11 @@ class TestDownloadEntsoeData:
 
         df = download_entsoe_data(
             EntsoeConfig.model_validate(
-                {"bidding_zone": "PL", "start_date": "2024-01-01"}
+                {
+                    "bidding_zone": "PL",
+                    "start_date": "2024-01-01",
+                    "end_date": "2024-01-01",
+                }
             )
         )
         assert str(df["timestamp"].dt.tz) == "UTC"
@@ -343,7 +354,9 @@ class TestDownloadEntsoeData:
             np.linspace(1000, 2000, 24), index=timestamps
         )
 
-        download_entsoe_data(sample_config_stage2.data.entsoe)
+        download_entsoe_data(
+            sample_config_stage2.data.entsoe, start=DAY_START, end=DAY_END
+        )
         mock_client.query_day_ahead_prices.assert_called_once()
         args, _ = mock_client.query_day_ahead_prices.call_args
         assert args[0] == "PL"
@@ -864,7 +877,7 @@ class TestMainEmptyDataGuard:
              "price_eur_mwh": pd.Series(dtype=float)}
         )
 
-    @mock.patch("src.ingestion.main.download_entsoe_data")
+    @mock.patch("src.ingestion.entsoe.download_entsoe_data")
     @mock.patch("src.ingestion.main.load_config")
     def test_main_raises_on_empty_dataframe(
         self, mock_load_config, mock_download, tmp_path
@@ -877,7 +890,7 @@ class TestMainEmptyDataGuard:
             main()
 
     @mock.patch("src.ingestion.main.validate_entsoe_data")
-    @mock.patch("src.ingestion.main.download_entsoe_data")
+    @mock.patch("src.ingestion.entsoe.download_entsoe_data")
     @mock.patch("src.ingestion.main.load_config")
     def test_main_raises_before_validation(
         self, mock_load_config, mock_download, mock_validate, tmp_path
@@ -894,7 +907,7 @@ class TestMainEmptyDataGuard:
             main()
         mock_validate.assert_not_called()
 
-    @mock.patch("src.ingestion.main.download_entsoe_data")
+    @mock.patch("src.ingestion.entsoe.download_entsoe_data")
     @mock.patch("src.ingestion.main.load_config")
     def test_main_proceeds_with_non_empty_data(
         self, mock_load_config, mock_download, tmp_path
@@ -907,7 +920,9 @@ class TestMainEmptyDataGuard:
         """
         cfg = self._make_cfg(tmp_path)
         mock_load_config.return_value = cfg
-        mock_download.return_value = generate_synthetic_data(n_hours=48)
+        mock_download.return_value = generate_synthetic_data(
+            n_hours=48, start="2024-01-01"
+        )
 
         main()  # must not raise
 
@@ -949,7 +964,7 @@ class TestMainResolutionGrid:
         )
 
     @pytest.mark.parametrize("resolution", ["hourly", "daily", "weekly"])
-    @mock.patch("src.ingestion.main.download_entsoe_data")
+    @mock.patch("src.ingestion.entsoe.download_entsoe_data")
     @mock.patch("src.ingestion.main.load_config")
     def test_hourly_rows_kept_at_every_resolution(
         self, mock_load_config, mock_download, tmp_path, resolution
@@ -969,7 +984,7 @@ class TestMainResolutionGrid:
         assert len(output) == 336
         assert (output["timestamp"].diff().dropna() == pd.Timedelta(hours=1)).all()
 
-    @mock.patch("src.ingestion.main.download_entsoe_data")
+    @mock.patch("src.ingestion.entsoe.download_entsoe_data")
     @mock.patch("src.ingestion.main.load_config")
     def test_short_hourly_gap_imputed_at_daily_resolution(
         self, mock_load_config, mock_download, tmp_path
@@ -1077,7 +1092,7 @@ class TestMainHashProvenance:
     needs to verify the printed hash against the manifest.
     """
 
-    @mock.patch("src.ingestion.main.download_entsoe_data")
+    @mock.patch("src.ingestion.entsoe.download_entsoe_data")
     @mock.patch("src.ingestion.main.load_config")
     def test_main_manifest_sha256_matches_saved_csv_and_log(
         self, mock_load_config, mock_download, tmp_path, caplog
@@ -1107,7 +1122,9 @@ class TestMainHashProvenance:
                 "model": {"type": "sklearn.dummy.DummyRegressor"},
             }
         )
-        mock_download.return_value = generate_synthetic_data(n_hours=48)
+        mock_download.return_value = generate_synthetic_data(
+            n_hours=48, start="2024-01-01"
+        )
 
         with caplog.at_level(logging.INFO, logger="src.ingestion.main"):
             main()
@@ -1124,10 +1141,11 @@ class TestMainHashProvenance:
         on_disk_hash = hashlib.sha256(output_csv.read_bytes()).hexdigest()
         assert manifest["sha256"] == on_disk_hash
 
-        # Link 2: the hash logged by save_raw_data is the same value
-        logged = next(
+        # Link 2: the hash logged by save_raw_data is the same value (the
+        # last save is the raw CSV; the price cache is written before it)
+        logged = [
             record.getMessage().split("SHA256: ")[1]
             for record in caplog.records
             if record.getMessage().startswith("SHA256: ")
-        )
+        ][-1]
         assert logged == manifest["sha256"]

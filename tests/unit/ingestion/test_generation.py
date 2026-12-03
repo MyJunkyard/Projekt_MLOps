@@ -26,6 +26,7 @@ from src.ingestion.entsoe import (
     generate_synthetic_generation,
     ingest_generation_mix,
     map_generation_sources,
+    query_bounds_for,
 )
 
 _SOURCES = ["wind", "solar", "coal", "gas", "nuclear", "hydro"]
@@ -103,23 +104,25 @@ class TestDownloadGenerationMix:
         assert area_tz == "Europe/Warsaw"
         utc_start = pd.Timestamp("2026-01-01", tz="UTC")
         utc_end = pd.Timestamp("2026-10-02 17:30", tz="UTC")
-        start, end = _entsoe_query_bounds(utc_start, utc_end, area_tz, "2018-01-01")
+        start, end = _entsoe_query_bounds(utc_start, utc_end, area_tz)
         assert str(start.tzinfo) == area_tz
         assert str(end.tzinfo) == area_tz
         assert start.tz_convert("UTC") == utc_start
         assert end.tz_convert("UTC") == utc_end
 
     def test_query_bounds_defaults_and_naive_assumed_utc(self):
-        """None bounds resolve to defaults; naive inputs are assumed UTC."""
+        """None bounds come from the ingest window; naive inputs are UTC."""
         area_tz = _resolve_area_tz("pl ")
-        start, end = _entsoe_query_bounds(None, None, area_tz, "2024-01-01")
+        entsoe = EntsoeConfig.model_validate(
+            {"start_date": "2024-01-01", "end_date": "2024-01-31"}
+        )
+        start, end = query_bounds_for(entsoe, None, None, area_tz)
         assert str(start.tzinfo) == area_tz
         assert start.tz_convert("UTC") == pd.Timestamp("2024-01-01", tz="UTC")
+        assert end.tz_convert("UTC") == pd.Timestamp("2024-01-31 23:00", tz="UTC")
         naive_start = pd.Timestamp("2024-03-01 00:00")
         naive_end = pd.Timestamp("2024-03-02 00:00")
-        start2, end2 = _entsoe_query_bounds(
-            naive_start, naive_end, area_tz, "2024-01-01"
-        )
+        start2, end2 = _entsoe_query_bounds(naive_start, naive_end, area_tz)
         assert start2.tz_convert("UTC") == pd.Timestamp("2024-03-01 00:00", tz="UTC")
         assert end2.tz_convert("UTC") == pd.Timestamp("2024-03-02 00:00", tz="UTC")
 
@@ -146,7 +149,6 @@ class TestDownloadGenerationMix:
             pd.Timestamp("2026-01-01", tz="UTC"),
             pd.Timestamp("2026-10-02 17:30", tz="UTC"),
             "Europe/Warsaw",
-            "2018-01-01",
         )
         # This is entsoe-py's internal call shape: must not raise.
         out = df.truncate(before=start, after=end)
@@ -293,7 +295,11 @@ class TestDownloadGenerationMix:
         )
         # Seed a synthetic cache entry directly (offline, no network).
         _generation_cache(tmp_path).write(
-            "generation", frame, SOURCE_SYNTHETIC, ["wind"]
+            "generation",
+            frame,
+            SOURCE_SYNTHETIC,
+            ["wind"],
+            extra={"bidding_zone": "PL"},
         )
         cfg = EntsoeConfig.model_validate(
             {

@@ -34,7 +34,7 @@ class TestIngestMain:
         )
 
         with mock.patch(
-            "src.ingestion.main.download_entsoe_data", return_value=sample_df
+            "src.ingestion.entsoe.download_entsoe_data", return_value=sample_df
         ):
             ingest_mod.main()
 

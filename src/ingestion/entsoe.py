@@ -2,8 +2,11 @@
 
 Downloads day-ahead prices, actual load, and actual generation per type
 for the Polish (PL) bidding zone from the ENTSO-E Transparency Platform
-via the entsoe-py client. Falls back to synthetic data generation when
-no API key is available.
+via the entsoe-py client, for the ingest window
+(``src/ingestion/window.py``). Prices/load and generation each have a
+cache under ``<raw_dir>/entsoe/``; an entry is reused only for the same
+bidding zone. Falls back to synthetic data generation when no API key is
+available and ``data.entsoe.allow_synthetic`` is true.
 
 Generation mix — deployment-leakage note: the actual
 generation per type is only published with a real-time lag (~1h). The
@@ -32,6 +35,7 @@ from requests import RequestException
 from src.config.models import EntsoeConfig, ExternalGenerationConfig
 from src.ingestion.cache import CsvCache
 from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC
+from src.ingestion.window import IngestWindow, ingest_window
 
 # Stable module name (not `__name__` — under `python -m` it is `"__main__"`
 # and would bypass the configured src logger).
@@ -59,6 +63,11 @@ _TOKEN_IN_URL = re.compile(r"(securityToken=)[^&\s]+")
 
 _GENERATION_CACHE_DIR_NAME = "entsoe/generation"
 _GENERATION_KEY = "generation"
+
+_PRICES_CACHE_DIR_NAME = "entsoe/prices"
+_PRICES_KEY = "prices"
+PRICE_COLUMN = "price_eur_mwh"
+LOAD_COLUMN = "load_mw"
 
 
 class InvalidBiddingZoneError(ValueError):
@@ -182,10 +191,7 @@ def _resolve_area_tz(zone: str) -> str:
 
 
 def _entsoe_query_bounds(
-    start: pd.Timestamp | None,
-    end: pd.Timestamp | None,
-    area_tz: str,
-    default_start: str,
+    start: pd.Timestamp, end: pd.Timestamp, area_tz: str
 ) -> tuple[pd.Timestamp, pd.Timestamp]:
     """Express query bounds in the bidding zone's local tz for entsoe-py.
 
@@ -202,23 +208,38 @@ def _entsoe_query_bounds(
     frame is still normalized to UTC at our boundary, so stored data stays
     UTC end-to-end. Naive inputs are assumed to already be UTC.
     """
-    if start is None:
-        # Config dates are calendar days in UTC: midnight UTC,
-        # expressed in the area tz (== 01:00 Warsaw in winter).
-        query_start = pd.Timestamp(default_start, tz="UTC").tz_convert(area_tz)
-    else:
-        query_start = pd.Timestamp(start)
-        if query_start.tzinfo is None:
-            query_start = query_start.tz_localize("UTC")
-        query_start = query_start.tz_convert(area_tz)
-    if end is None:
-        query_end = pd.Timestamp.now(tz=area_tz)
-    else:
-        query_end = pd.Timestamp(end)
-        if query_end.tzinfo is None:
-            query_end = query_end.tz_localize("UTC")
-        query_end = query_end.tz_convert(area_tz)
-    return query_start, query_end
+
+    def _in_area_tz(stamp: pd.Timestamp) -> pd.Timestamp:
+        stamp = pd.Timestamp(stamp)
+        if stamp.tzinfo is None:
+            stamp = stamp.tz_localize("UTC")
+        return stamp.tz_convert(area_tz)
+
+    return _in_area_tz(start), _in_area_tz(end)
+
+
+def query_bounds_for(
+    entsoe: EntsoeConfig,
+    start: pd.Timestamp | None,
+    end: pd.Timestamp | None,
+    area_tz: str,
+) -> tuple[pd.Timestamp, pd.Timestamp]:
+    """Query bounds in ``area_tz``; a missing bound comes from the ingest window.
+
+    Args:
+        entsoe: ``EntsoeConfig`` (``start_date`` / ``end_date``).
+        start: Range start, or ``None`` for the window start.
+        end: Range end (inclusive), or ``None`` for the window end.
+        area_tz: IANA tz of the queried area.
+
+    Returns:
+        ``(start, end)`` expressed in ``area_tz``.
+    """
+    if start is None or end is None:
+        window = ingest_window(entsoe)
+        start = window.start if start is None else start
+        end = window.end if end is None else end
+    return _entsoe_query_bounds(start, end, area_tz)
 
 
 def _as_utc_index(frame: pd.DataFrame) -> pd.DataFrame:
@@ -449,6 +470,7 @@ def generate_synthetic_data(
     include_load: bool = True,
     include_generation: bool = False,
     generation_sources: Sequence[str] | None = None,
+    start: pd.Timestamp | str = "2020-01-01",
 ) -> pd.DataFrame:
     """Generate synthetic hourly electricity price data.
 
@@ -466,6 +488,7 @@ def generate_synthetic_data(
             fallback stays schema-compatible with generation-mix runs.
         generation_sources: Sources to generate when
             ``include_generation`` is true; defaults to all known sources.
+        start: First timestamp (naive values are taken as UTC).
 
     Returns:
         A DataFrame with columns ``timestamp`` (tz-aware UTC) and
@@ -475,9 +498,11 @@ def generate_synthetic_data(
     """
     rng = np.random.default_rng(seed)
 
-    # Hourly timestamps starting from 2020-01-01
-    start = pd.Timestamp("2020-01-01 00:00:00", tz="UTC")
-    timestamps = pd.date_range(start=start, periods=n_hours, freq="h")
+    first = pd.Timestamp(start)
+    first = first.tz_localize("UTC") if first.tzinfo is None else first
+    timestamps = pd.date_range(
+        start=first.tz_convert("UTC"), periods=n_hours, freq="h"
+    )
 
     # Base price components
     time_steps = np.arange(n_hours, dtype=float)
@@ -526,9 +551,13 @@ def generate_synthetic_data(
 
 
 def download_entsoe_data(
-    entsoe: EntsoeConfig, *, include_load: bool = True
+    entsoe: EntsoeConfig,
+    *,
+    include_load: bool = True,
+    start: pd.Timestamp | None = None,
+    end: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
-    """Download day-ahead prices and actual load from ENTSO-E.
+    """Download day-ahead prices and actual load from ENTSO-E (year-chunked).
 
     Uses the entsoe-py client to fetch data for the configured bidding zone
     (default: PL / Poland). Reads the API key from the single configured
@@ -536,14 +565,17 @@ def download_entsoe_data(
     (Docker secret file) inside containers.
 
     Args:
-        entsoe: ``EntsoeConfig`` with ``bidding_zone`` and ``start_date``.
+        entsoe: ``EntsoeConfig`` with ``bidding_zone`` and the window dates.
         include_load: Also download actual load as ``load_mw`` (ingest
             passes ``features.external.load.enabled``).
+        start: Range start (defaults to the ingest window start).
+        end: Range end, inclusive (defaults to the ingest window end).
 
     Returns:
         A DataFrame with ``timestamp`` (tz-aware UTC) and ``price_eur_mwh``
         (float) columns, plus ``load_mw`` (float) when ``include_load``
-        is true.
+        is true. Since the SDAC move to a 15-minute MTU the rows can be
+        quarter-hourly; ingest averages them to hourly.
 
     Raises:
         InvalidBiddingZoneError: If ``bidding_zone`` is not a known
@@ -556,16 +588,9 @@ def download_entsoe_data(
             ``ValueError`` and must propagate.
     """
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-    api_key = _require_api_key()
-
-    client = EntsoeClient(api_key=api_key)
-
-    # Query bounds in the area tz: entsoe-py truncates with these bounds
-    # after tz_convert(area.tz), and pandas' truncate requires same-offset
-    # bounds (see _entsoe_query_bounds). Stored data stays UTC — every
-    # returned frame is normalized below.
+    client = EntsoeClient(api_key=_require_api_key())
     area_tz = _resolve_area_tz(bidding_zone)
-    start, end = _entsoe_query_bounds(None, None, area_tz, str(entsoe.start_date))
+    start, end = query_bounds_for(entsoe, start, end, area_tz)
 
     logger.info(
         "Downloading ENTSO-E data for bidding zone '%s' from %s to %s",
@@ -573,72 +598,149 @@ def download_entsoe_data(
         start,
         end,
     )
+    prices = query_in_year_chunks(
+        lambda a, b: client.query_day_ahead_prices(bidding_zone, start=a, end=b),
+        start,
+        end,
+        area_tz,
+        "day-ahead price",
+        bidding_zone,
+    )
+    df = pd.DataFrame(
+        {"timestamp": prices.index, PRICE_COLUMN: prices.iloc[:, 0].to_numpy()}
+    )
 
-    # Download day-ahead prices
-    try:
-        prices = client.query_day_ahead_prices(
-            bidding_zone, start=start, end=end
-        )
-    except RequestException as exc:
-        raise _request_failed("day-ahead price", bidding_zone, exc) from None
-    except ValueError as exc:
-        logger.exception(
-            "ENTSO-E day-ahead price query failed for zone %s (%s .. %s)",
-            bidding_zone,
-            start,
-            end,
-        )
-        raise ValueError(
-            f"ENTSO-E day-ahead price query failed for bidding zone "
-            f"{bidding_zone!r} ({start} .. {end}): {exc}"
-        ) from exc
-
-    df = pd.DataFrame({"timestamp": prices.index, "price_eur_mwh": prices.values})
-    # Boundary: entsoe-py returns the area tz (PL → Europe/Warsaw, fixed
-    # +01:00/+02:00 offsets). Normalize to UTC so the timestamp handed to
-    # ingest_generation_mix() (min/max) never carries a mixed offset.
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
-
-    # Download actual load and merge it as a load_mw column. Gated by
-    # include_load.
     if include_load:
         logger.debug("Downloading ENTSO-E actual load for zone %s", bidding_zone)
-        try:
-            load = _normalize_load_series(
-                client.query_load(bidding_zone, start=start, end=end)
-            )
-        except RequestException as exc:
-            raise _request_failed("load", bidding_zone, exc) from None
-        except ValueError as exc:
-            logger.exception(
-                "ENTSO-E load query failed for zone %s (%s .. %s)",
-                bidding_zone,
-                start,
-                end,
-            )
-            raise ValueError(
-                f"ENTSO-E load query failed for bidding zone "
-                f"{bidding_zone!r} ({start} .. {end}): {exc}"
-            ) from exc
-        load = load.rename("load_mw")
-        load_df = load.to_frame()
-        load_df.index.name = "timestamp"
-        # Normalize the load index to UTC to match the price column: both
-        # come back in the area tz and the outer merge aligns on instants.
-        load_df.index = pd.DatetimeIndex(
-            pd.to_datetime(load_df.index, utc=True), name="timestamp"
+        load = query_in_year_chunks(
+            lambda a, b: client.query_load(bidding_zone, start=a, end=b),
+            start,
+            end,
+            area_tz,
+            "load",
+            bidding_zone,
+        )
+        load_df = pd.DataFrame(
+            {
+                "timestamp": load.index,
+                LOAD_COLUMN: _normalize_load_series(load).to_numpy(),
+            }
         )
         # Outer join so wider load coverage doesn't silently drop hours;
         # any resulting NaN rows are handled by the gap-filling stage.
-        df = df.merge(load_df.reset_index(), on="timestamp", how="outer")
-        logger.info("Downloaded %d load records", len(load))
+        df = df.merge(load_df, on="timestamp", how="outer")
+        logger.info("Downloaded %d load records", len(load_df))
     else:
-        logger.debug("Skipping ENTSO-E load download (include_load=false)")
+        logger.debug("Skipping ENTSO-E load download (load disabled)")
 
     df = df.sort_values("timestamp").reset_index(drop=True)
-
-    logger.info("Downloaded %d price records", len(df))
+    logger.info("Downloaded %d price records", len(prices))
     return df
+
+
+def _prices_cache(raw_dir: str | Path) -> CsvCache:
+    """The price/load cache (one ``prices`` key) under ``raw_dir``."""
+    return CsvCache(Path(raw_dir) / _PRICES_CACHE_DIR_NAME, "columns")
+
+
+def ingest_prices(
+    entsoe: EntsoeConfig,
+    raw_dir: str | Path,
+    window: IngestWindow,
+    *,
+    include_load: bool,
+) -> tuple[pd.DataFrame, str]:
+    """Download-or-cache-hit prices and load (called by ingest main()).
+
+    Reuses the cache when its entry is for the same bidding zone and covers
+    the window and every requested column (returning only those columns,
+    clipped to the window). A cache hit needs no API key. Otherwise
+    downloads from ENTSO-E and persists CSV + manifest.
+
+    Args:
+        entsoe: ``EntsoeConfig`` with bidding zone and ``allow_synthetic``.
+        raw_dir: Project raw-data directory (cache lives under
+            ``<raw_dir>/entsoe/prices/``).
+        window: The ingest window.
+        include_load: Also acquire ``load_mw``
+            (``features.external.load.enabled``).
+
+    Returns:
+        ``(df, source)``: ``timestamp`` + ``price_eur_mwh`` (+ ``load_mw``)
+        and the source actually used (``"entsoe"`` or ``"synthetic"``).
+
+    Raises:
+        InvalidBiddingZoneError: If ``bidding_zone`` is not a known ENTSO-E
+            Area code (config error; never falls back).
+        RuntimeError: If no API key is configured and synthetic data is not
+            allowed, or a synthetic cache exists while it is not allowed.
+        ValueError: If a query fails (never falls back to synthetic data).
+    """
+    zone = _resolve_bidding_zone(entsoe.bidding_zone)
+    columns = [PRICE_COLUMN, *([LOAD_COLUMN] if include_load else [])]
+    cache = _prices_cache(raw_dir)
+    entry = cache.entry(_PRICES_KEY)
+    if entry is not None and cache.covers(
+        entry, window.start, window.end, columns, require={"bidding_zone": zone}
+    ):
+        if entry.get("source") == SOURCE_SYNTHETIC and not entsoe.allow_synthetic:
+            raise RuntimeError(
+                "Price cache is SYNTHETIC — refusing to build training data "
+                "from it. Re-run `python -m src ingest` with an API key, or "
+                "set data.entsoe.allow_synthetic: true explicitly."
+            )
+        logger.info(
+            "Price cache hit (source=%s, range=%s)",
+            entry["source"],
+            entry["date_range"],
+        )
+        df = cache.read(_PRICES_KEY, window.start, window.end)
+        return df[["timestamp", *columns]], entry["source"]
+
+    try:
+        df = download_entsoe_data(
+            entsoe, include_load=include_load, start=window.start, end=window.end
+        )
+        source = SOURCE_ENTSOE
+    except InvalidBiddingZoneError:
+        raise
+    except MissingApiKeyError as exc:
+        # No key configured: an all-synthetic run may substitute synthetic
+        # data when explicitly opted in. Query/network failures (plain
+        # ValueError) propagate — they must never fabricate training data.
+        if not entsoe.allow_synthetic:
+            raise RuntimeError(
+                "ENTSO-E download unavailable (missing ENTSOE_API_KEY locally "
+                "or ENTSOE_API_TOKEN_FILE in Docker). "
+                "Provide the key for real data, or set "
+                "data.entsoe.allow_synthetic: true explicitly for offline "
+                "dev/CI runs — never for production training: fabricated "
+                "data must not reach a model silently."
+            ) from exc
+        logger.warning("ENTSO-E download unavailable: %s", exc)
+        logger.warning(
+            "SYNTHETIC price/load data — not valid for real training runs"
+        )
+        df = generate_synthetic_data(
+            n_hours=window.hours, include_load=include_load, start=window.start
+        )
+        source = SOURCE_SYNTHETIC
+
+    if df.empty:
+        # Nothing to cache; ingest main() fails with an actionable message.
+        return df, source
+    cache.write(
+        _PRICES_KEY,
+        df,
+        source,
+        columns,
+        extra={
+            "bidding_zone": zone,
+            "non_null_rows": {col: int(df[col].notna().sum()) for col in columns},
+        },
+        window=(window.start, window.end),
+    )
+    return df[["timestamp", *columns]], source
 
 
 # ---------------------------------------------------------------------------
@@ -719,10 +821,10 @@ def download_generation_mix(
     :func:`map_generation_sources`.
 
     Args:
-        entsoe: ``EntsoeConfig`` with ``bidding_zone`` and ``start_date``.
+        entsoe: ``EntsoeConfig`` with ``bidding_zone`` and the window dates.
         sources: Generation source names (keys of ``PSR_TYPE_PATTERNS``).
-        start: Range start (defaults to ``entsoe.start_date``).
-        end: Range end (defaults to now, UTC).
+        start: Range start (defaults to the ingest window start).
+        end: Range end, inclusive (defaults to the ingest window end).
 
     Returns:
         A DataFrame with ``timestamp`` (tz-aware UTC) and one float
@@ -743,9 +845,7 @@ def download_generation_mix(
     # UTC min/max, but entsoe-py truncates in area tz internally. Returned
     # chunks are normalized to UTC at our boundary below.
     area_tz = _resolve_area_tz(bidding_zone)
-    start, end = _entsoe_query_bounds(
-        start, end, area_tz, str(entsoe.start_date)
-    )
+    start, end = query_bounds_for(entsoe, start, end, area_tz)
 
     client = EntsoeClient(api_key=api_key)
     logger.info(
@@ -786,7 +886,8 @@ def ingest_generation_mix(
     """Download-or-cache-hit the generation mix (called by ingest main()).
 
     Reuses the cache (``ingestion.cache.CsvCache``) when its manifest entry
-    covers the requested range and sources — returning only the configured
+    is for the same bidding zone and covers the requested range and
+    sources — returning only the configured
     source columns, clipped to ``[start, end]``; otherwise downloads
     year-chunked from ENTSO-E and persists CSV + manifest. A failed
     download raises (no silent
@@ -818,11 +919,13 @@ def ingest_generation_mix(
             synthetic cache entry exists while
             ``data.entsoe.allow_synthetic`` is false.
     """
-    _resolve_bidding_zone(entsoe.bidding_zone)
+    zone = _resolve_bidding_zone(entsoe.bidding_zone)
 
     cache = _generation_cache(raw_dir)
     entry = cache.entry(_GENERATION_KEY)
-    if entry is not None and cache.covers(entry, start, end, generation.sources):
+    if entry is not None and cache.covers(
+        entry, start, end, generation.sources, require={"bidding_zone": zone}
+    ):
         if entry.get("source") == SOURCE_SYNTHETIC and not entsoe.allow_synthetic:
             logger.error(
                 "Generation cache is SYNTHETIC but "
@@ -902,11 +1005,13 @@ def ingest_generation_mix(
         # Per-source non-null row counts make per-source coverage visible
         # (ENTSO-E per-type data has gaps and missing PSR types).
         extra={
+            "bidding_zone": zone,
             "non_null_rows": {
                 col: int(df[col].notna().sum())
                 for col in df.columns
                 if col != "timestamp"
-            }
+            },
         },
+        window=(start, end),
     )
     return df, source

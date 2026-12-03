@@ -1,17 +1,22 @@
 """ingestion/cache.py — Manifest-backed CSV caches for acquired source data.
 
-Every network source the ingest stage acquires (generation per type,
-weather per location, and later cross-border flows and prices) is cached
-the same way: a directory with one CSV per *key* and a ``manifest.json``
-mapping each key to an entry::
+Every network source the ingest stage acquires (prices and load, generation
+per type, cross-border flows, weather per location) is cached the same way:
+a directory with one CSV per *key* and a ``manifest.json`` mapping each key
+to an entry::
 
     {source, sha256, date_range: [start, end], row_count,
      <items_key>: [...], downloaded_at, ...extra}
 
 ``<items_key>`` names what the entry covers (``generation_sources``,
 ``variables``, ...) and is chosen per cache, so existing on-disk caches stay
-valid. A hit requires the entry to cover both the requested window and the
-requested items. Malformed entries count as a miss, never a crash.
+valid. ``date_range`` is the window the entry was *requested* for, not the
+first and last row: a source with no data at the window's edge is still a
+complete answer for that window, and recording the rows instead would make
+every later run miss. A hit requires the entry to cover both the requested
+window and the requested items, and to match any required fields (the
+ENTSO-E caches require their ``bidding_zone``). Malformed entries count as a
+miss, never a crash.
 
 Cache hits are clipped to the requested window (:func:`clip_to_window`): a
 cache may be wider than what a run asks for, and returning the whole file
@@ -22,7 +27,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -49,19 +54,24 @@ def clip_to_window(
     end: pd.Timestamp | str,
     date_col: str = "timestamp",
 ) -> pd.DataFrame:
-    """Keep only rows with ``start <= date_col <= end`` (both inclusive).
+    """Keep only rows inside the hours ``start .. end`` (both inclusive).
+
+    The window is whole hours, so the end hour is kept in full: quarter-hour
+    rows such as ``end + 45min`` stay, ``end + 1h`` does not. For hourly data
+    this is ``start <= date_col <= end``.
 
     Args:
         df: Frame with a tz-aware UTC ``date_col`` column.
-        start: Window start (naive values are taken as UTC).
-        end: Window end (naive values are taken as UTC).
+        start: First hour (naive values are taken as UTC).
+        end: Last hour (naive values are taken as UTC).
         date_col: Name of the timestamp column.
 
     Returns:
         The clipped frame with a fresh index.
     """
     ts = df[date_col]
-    mask = (ts >= _as_utc(start)) & (ts <= _as_utc(end))
+    stop = _as_utc(end).floor("h") + pd.Timedelta(hours=1)
+    mask = (ts >= _as_utc(start)) & (ts < stop)
     return df.loc[mask].reset_index(drop=True)
 
 
@@ -107,8 +117,18 @@ class CsvCache:
         start: pd.Timestamp | str,
         end: pd.Timestamp | str,
         items: Sequence[str],
+        require: Mapping[str, Any] | None = None,
     ) -> bool:
         """Whether ``entry`` covers the window and every requested item.
+
+        Args:
+            entry: A manifest entry.
+            start: Requested window start.
+            end: Requested window end.
+            items: Requested items (checked against ``items_key``).
+            require: Fields the entry must hold with exactly these values
+                (e.g. ``{"bidding_zone": "PL"}``); an entry without the field
+                is a miss.
 
         Malformed entries are treated as a miss rather than crashing.
         """
@@ -119,6 +139,10 @@ class CsvCache:
                 cached_start <= _as_utc(start)
                 and cached_end >= _as_utc(end)
                 and set(items) <= set(entry[self.items_key])
+                and all(
+                    entry.get(field) == value
+                    for field, value in (require or {}).items()
+                )
             )
         except (KeyError, IndexError, TypeError, ValueError):
             return False
@@ -153,6 +177,7 @@ class CsvCache:
         source: str,
         items: Sequence[str],
         extra: dict[str, Any] | None = None,
+        window: tuple[pd.Timestamp, pd.Timestamp] | None = None,
     ) -> dict[str, Any]:
         """Persist one key's CSV and record its manifest entry.
 
@@ -166,6 +191,9 @@ class CsvCache:
                 ``"synthetic"``).
             items: What the entry covers (stored under ``items_key``).
             extra: Additional manifest fields (e.g. per-column coverage).
+            window: The ``(start, end)`` the entry was requested for, stored
+                as ``date_range``. Defaults to the frame's first and last
+                timestamp.
 
         Returns:
             The manifest entry written.
@@ -175,8 +203,12 @@ class CsvCache:
             "source": source,
             "sha256": save_raw_data(df, str(self.csv_path(key))),
             "date_range": [
-                df["timestamp"].min().isoformat(),
-                df["timestamp"].max().isoformat(),
+                _as_utc(stamp).isoformat()
+                for stamp in (
+                    window
+                    if window is not None
+                    else (df["timestamp"].min(), df["timestamp"].max())
+                )
             ],
             "row_count": len(df),
             self.items_key: list(items),

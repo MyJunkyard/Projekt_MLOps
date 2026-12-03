@@ -244,6 +244,23 @@ class TestIngestCrossBorderFlows:
         assert download.call_count == 2
         assert list(df.columns) == ["timestamp", "flow_cz_mw", "flow_sk_mw"]
 
+    def test_other_bidding_zone_triggers_download(self, tmp_path):
+        """Negative: a cache written for another bidding zone is a miss."""
+        flows = pd.DataFrame(
+            {"timestamp": pd.date_range(START, periods=24, freq="h"),
+             "flow_cz_mw": 1.0}
+        )
+        other_zone = EntsoeConfig.model_validate(
+            {"bidding_zone": "SK", "start_date": "2024-01-01"}
+        )
+        with mock.patch(
+            "src.ingestion.cross_border.download_cross_border_flows",
+            return_value=flows,
+        ) as download:
+            ingest_cross_border_flows(self._cfg(), _entsoe_cfg(), tmp_path, START, END)
+            ingest_cross_border_flows(self._cfg(), other_zone, tmp_path, START, END)
+        assert download.call_count == 2
+
     @mock.patch.dict("os.environ", {}, clear=True)
     def test_no_key_without_synthetic_raises(self, tmp_path):
         """Negative: no key and no opt-in → RuntimeError, nothing cached."""

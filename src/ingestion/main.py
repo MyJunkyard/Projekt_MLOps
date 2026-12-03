@@ -2,6 +2,10 @@
 
 Orchestrates: download → validate → fill → drop → save → manifest.
 The only place in the ingestion package that knows the run order.
+
+Every source (prices and load, generation, cross-border flows, weather) is
+acquired for one window, resolved once from ``data.entsoe.start_date`` /
+``end_date`` (``src/ingestion/window.py``), and every frame is clipped to it.
 """
 
 import logging
@@ -9,17 +13,10 @@ from pathlib import Path
 
 from src.common.logsetup import setup_logging
 from src.config import load_config
+from src.ingestion.cache import clip_to_window
 from src.ingestion.cross_border import ingest_cross_border_flows
-from src.ingestion.entsoe import (
-    InvalidBiddingZoneError,
-    MissingApiKeyError,
-    download_entsoe_data,
-    generate_synthetic_data,
-    ingest_generation_mix,
-)
+from src.ingestion.entsoe import ingest_generation_mix, ingest_prices
 from src.ingestion.manifest import (
-    SOURCE_ENTSOE,
-    SOURCE_SYNTHETIC,
     ensure_consistent_sources,
     save_raw_data,
     write_manifest,
@@ -31,6 +28,7 @@ from src.ingestion.validation import (
     validate_entsoe_data,
 )
 from src.ingestion.weather import ingest_weather
+from src.ingestion.window import ingest_window
 
 # Stable module name (not `__name__` — under `python -m` it is `"__main__"`
 # and would bypass the configured src logger).
@@ -57,45 +55,27 @@ def main():
 
     logger.info("Stage: ingestion")
 
-    # Try to download real data; fall back to synthetic if no API key.
+    window = ingest_window(cfg.data.entsoe)
+    logger.info("Ingest window: %s .. %s (UTC)", window.start, window.end)
+    if not window.pinned:
+        logger.info(
+            "The window ends at the current hour, so it moves on every run "
+            "and no cache is reused — pin data.entsoe.end_date for "
+            "reproducible data."
+        )
+
+    # Prices and load: download-or-cache-hit. Without an API key an
+    # all-synthetic run may substitute synthetic data (allow_synthetic).
     # The source is recorded in the manifest so runs are auditable and
     # the source-consistency gate below can reject real/synthetic mixes.
-    try:
-        logger.info("Attempting ENTSO-E data download")
-        df = download_entsoe_data(
-            cfg.data.entsoe, include_load=cfg.features.external.load.enabled
-        )
-        logger.info("Downloaded %s rows from ENTSO-E", f"{len(df):,}")
-        entsoe_source = SOURCE_ENTSOE
-    except InvalidBiddingZoneError:
-        # Config error — never mask as missing credentials with synthetic data.
-        raise
-    except MissingApiKeyError as e:
-        # No key configured: an all-synthetic run may substitute synthetic
-        # data when explicitly opted in. Query/network failures (plain
-        # ValueError) propagate — they must never fabricate training data.
-        if not cfg.data.entsoe.allow_synthetic:
-            raise RuntimeError(
-                "ENTSO-E download unavailable (missing ENTSOE_API_KEY locally "
-                "or ENTSOE_API_TOKEN_FILE in Docker). "
-                "Provide the key for real data, or set "
-                "data.entsoe.allow_synthetic: true explicitly for offline "
-                "dev/CI runs — never for production training: fabricated "
-                "data must not reach a model silently."
-            ) from e
-        logger.warning("ENTSO-E download unavailable: %s", e)
-        logger.warning(
-            "SYNTHETIC price/load data — not valid for real training runs"
-        )
-        # The fallback mirrors download_entsoe_data's output only
-        # (timestamp + price + load). Generation has its own step below
-        # (ingest_generation_mix); generating it here too would duplicate
-        # {source}_mw on the merge (wind_mw_x / wind_mw_y suffixes).
-        df = generate_synthetic_data(
-            include_load=cfg.features.external.load.enabled,
-        )
-        logger.info("Generated %s synthetic rows", f"{len(df):,}")
-        entsoe_source = SOURCE_SYNTHETIC
+    df, entsoe_source = ingest_prices(
+        cfg.data.entsoe,
+        raw_path,
+        window,
+        include_load=cfg.features.external.load.enabled,
+    )
+    df = clip_to_window(df, window.start, window.end)
+    logger.info("Price data: %s rows (source=%s)", f"{len(df):,}", entsoe_source)
 
     # Guard against empty data: a successful download can
     # still return zero rows (e.g. no data in the requested date range),
@@ -108,7 +88,8 @@ def main():
         )
         raise ValueError(
             "Ingestion produced an empty DataFrame (no rows in the requested "
-            "date range). Check data.entsoe.start_date / bidding_zone or "
+            "date range). Check data.entsoe.start_date / end_date / "
+            "bidding_zone or "
             "API availability."
         )
 
@@ -135,9 +116,10 @@ def main():
             cfg.features.external.generation,
             cfg.data.entsoe,
             raw_path,
-            df["timestamp"].min(),
-            df["timestamp"].max(),
+            window.start,
+            window.end,
         )
+        generation_df = clip_to_window(generation_df, window.start, window.end)
         df = df.merge(
             normalise_to_hourly(generation_df), on="timestamp", how="outer"
         )
@@ -157,9 +139,10 @@ def main():
             cfg.features.external.cross_border,
             cfg.data.entsoe,
             raw_path,
-            df["timestamp"].min(),
-            df["timestamp"].max(),
+            window.start,
+            window.end,
         )
+        flows_df = clip_to_window(flows_df, window.start, window.end)
         df = df.merge(normalise_to_hourly(flows_df), on="timestamp", how="outer")
         run_sources["entsoe/cross_border"] = flows_source
     else:
@@ -237,19 +220,14 @@ def main():
         source=entsoe_source,
     )
 
-    # Weather acquisition: ingest owns
-    # all network I/O; featurise later reads the cache strictly offline.
-    # The range comes from the frame just downloaded and validated, so
-    # weather exactly covers the price data.
+    # Weather acquisition: ingest owns all network I/O; featurise later
+    # reads the cache strictly offline, for the range of the saved prices.
     if cfg.features.weather.acquired:
         logger.info(
             "Fetching weather for locations: %s", cfg.features.weather.locations
         )
         _, weather_sources = ingest_weather(
-            cfg.features.weather,
-            raw_path,
-            df["timestamp"].min(),
-            df["timestamp"].max(),
+            cfg.features.weather, raw_path, window.start, window.end
         )
         run_sources.update(
             {f"weather/{loc}": src for loc, src in weather_sources.items()}

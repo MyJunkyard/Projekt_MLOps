@@ -211,8 +211,8 @@ class TestDailyFromHourly:
         )
         with (
             mock.patch.object(ingest_mod, "load_config", return_value=cfg),
-            mock.patch.object(
-                ingest_mod, "download_entsoe_data", return_value=hourly
+            mock.patch(
+                "src.ingestion.entsoe.download_entsoe_data", return_value=hourly
             ),
         ):
             ingest_mod.main()

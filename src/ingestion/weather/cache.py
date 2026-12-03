@@ -20,7 +20,7 @@ from pathlib import Path
 import pandas as pd
 
 from src.config.models import WeatherConfig
-from src.ingestion.cache import CsvCache
+from src.ingestion.cache import CsvCache, clip_to_window
 from src.ingestion.manifest import SOURCE_SYNTHETIC
 from src.ingestion.weather.locations import validate_location
 from src.ingestion.weather.openmeteo import (
@@ -129,8 +129,14 @@ def ingest_weather(
             )[location]
             source = SOURCE_SYNTHETIC
 
+        # Open-Meteo answers in whole days; keep only the requested window.
+        df = clip_to_window(df, start, end)
         cache.write(
-            location, df, source, [c for c in df.columns if c != "timestamp"]
+            location,
+            df,
+            source,
+            [c for c in df.columns if c != "timestamp"],
+            window=(start, end),
         )
         frames[location] = df
         sources[location] = source

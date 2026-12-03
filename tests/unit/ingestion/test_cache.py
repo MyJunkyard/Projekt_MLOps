@@ -37,6 +37,19 @@ class TestClipToWindow:
         naive = clip_to_window(_frame(), pd.Timestamp("2024-01-02"), END)
         pd.testing.assert_frame_equal(tz_aware, naive)
 
+    def test_end_hour_kept_in_full(self):
+        """Positive: quarter-hours of the end hour stay; the next hour does not."""
+        frame = pd.DataFrame(
+            {
+                "timestamp": pd.date_range(
+                    "2024-01-01", periods=12, freq="15min", tz="UTC"
+                )
+            }
+        )
+        df = clip_to_window(frame, "2024-01-01", "2024-01-01 01:00")
+        assert df["timestamp"].iloc[-1] == pd.Timestamp("2024-01-01 01:45", tz="UTC")
+        assert len(df) == 8
+
     def test_window_outside_data_is_empty(self):
         """Negative: a window past the data returns no rows."""
         assert clip_to_window(_frame(), "2030-01-01", "2030-01-02").empty
@@ -59,6 +72,30 @@ class TestCsvCache:
         cache.write("warsaw", _frame(), "open-meteo", ["wind_mw"])
         df = cache.read("warsaw", "2024-01-02", "2024-01-02 23:00")
         assert len(df) == 24
+
+    def test_requested_window_recorded(self, tmp_path):
+        """Positive: date_range is the requested window, not the data edges."""
+        cache = CsvCache(tmp_path, "variables")
+        entry = cache.write(
+            "warsaw", _frame(periods=60), "open-meteo", ["wind_mw"], window=(START, END)
+        )
+        assert entry["date_range"] == [START.isoformat(), END.isoformat()]
+        assert cache.covers(entry, START, END, ["wind_mw"])
+
+    def test_required_field_must_match(self, tmp_path):
+        """Negative: a different or missing required field is a miss."""
+        cache = CsvCache(tmp_path, "generation_sources")
+        zoned = cache.write(
+            "generation", _frame(), "entsoe", ["wind"], extra={"bidding_zone": "PL"}
+        )
+        unzoned = cache.write("other", _frame(), "entsoe", ["wind"])
+        assert cache.covers(zoned, START, END, ["wind"], require={"bidding_zone": "PL"})
+        assert not cache.covers(
+            zoned, START, END, ["wind"], require={"bidding_zone": "CZ"}
+        )
+        assert not cache.covers(
+            unzoned, START, END, ["wind"], require={"bidding_zone": "PL"}
+        )
 
     def test_keys_share_one_manifest(self, tmp_path):
         """Positive: per-key writes keep the other keys' entries."""

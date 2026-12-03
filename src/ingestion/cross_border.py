@@ -39,10 +39,10 @@ from src.ingestion.entsoe import (
     EntsoeClient,
     InvalidBiddingZoneError,
     MissingApiKeyError,
-    _entsoe_query_bounds,
     _require_api_key,
     _resolve_area_tz,
     _resolve_bidding_zone,
+    query_bounds_for,
     query_in_year_chunks,
 )
 from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC
@@ -91,10 +91,10 @@ def download_cross_border_flows(
     """Download net physical import per neighbour from ENTSO-E (year-chunked).
 
     Args:
-        entsoe: ``EntsoeConfig`` with ``bidding_zone`` and ``start_date``.
+        entsoe: ``EntsoeConfig`` with ``bidding_zone`` and the window dates.
         neighbours: ENTSO-E area codes of the neighbouring zones.
-        start: Range start (defaults to ``entsoe.start_date``).
-        end: Range end (defaults to now, UTC).
+        start: Range start (defaults to the ingest window start).
+        end: Range end, inclusive (defaults to the ingest window end).
 
     Returns:
         A DataFrame with ``timestamp`` (tz-aware UTC, hourly) and one float
@@ -115,7 +115,7 @@ def download_cross_border_flows(
         _resolve_bidding_zone(zone)
     client = EntsoeClient(api_key=_require_api_key())
     area_tz = _resolve_area_tz(bidding_zone)
-    start, end = _entsoe_query_bounds(start, end, area_tz, str(entsoe.start_date))
+    start, end = query_bounds_for(entsoe, start, end, area_tz)
     logger.info(
         "Downloading ENTSO-E cross-border flows %s <-> %s from %s to %s",
         bidding_zone,
@@ -206,9 +206,10 @@ def ingest_cross_border_flows(
 ) -> tuple[pd.DataFrame, str]:
     """Download-or-cache-hit the cross-border flows (called by ingest main()).
 
-    Reuses the cache when its manifest entry covers the window and every
-    configured neighbour (returning only those columns, clipped to
-    ``[start, end]``); otherwise downloads and persists CSV + manifest.
+    Reuses the cache when its manifest entry is for the same bidding zone and
+    covers the window and every configured neighbour (returning only those
+    columns, clipped to ``[start, end]``); otherwise downloads and persists
+    CSV + manifest.
 
     Args:
         cross_border: ``features.external.cross_border`` (neighbours).
@@ -228,11 +229,14 @@ def ingest_cross_border_flows(
             allowed, or a synthetic cache exists while it is not allowed.
         ValueError: If a query fails or a neighbour has no data.
     """
+    bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
     neighbours = list(cross_border.neighbours)
     wanted = [flow_column(zone) for zone in neighbours]
     cache = _cross_border_cache(raw_dir)
     entry = cache.entry(_CACHE_KEY)
-    if entry is not None and cache.covers(entry, start, end, neighbours):
+    if entry is not None and cache.covers(
+        entry, start, end, neighbours, require={"bidding_zone": bidding_zone}
+    ):
         if entry.get("source") == SOURCE_SYNTHETIC and not entsoe.allow_synthetic:
             raise RuntimeError(
                 "Cross-border flow cache is SYNTHETIC — refusing to build "
@@ -276,6 +280,10 @@ def ingest_cross_border_flows(
         df,
         source,
         neighbours,
-        extra={"non_null_rows": {col: int(df[col].notna().sum()) for col in wanted}},
+        extra={
+            "bidding_zone": bidding_zone,
+            "non_null_rows": {col: int(df[col].notna().sum()) for col in wanted},
+        },
+        window=(start, end),
     )
     return df[["timestamp", *wanted]], source

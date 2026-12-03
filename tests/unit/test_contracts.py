@@ -287,7 +287,7 @@ def _run_ingest(cfg, *, natural=False):
             with ExitStack() as stack:
                 stack.enter_context(
                     mock.patch(
-                        "src.ingestion.main.download_entsoe_data",
+                        "src.ingestion.entsoe.download_entsoe_data",
                         return_value=_download_frame(
                             cfg.features.external.load.enabled
                         ),
