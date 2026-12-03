@@ -57,7 +57,26 @@ class TestLoadConfig:
         assert cfg.data.superset_dir == "data/processed/superset/"
         assert cfg.temporal.strategy == "single_step"
         assert cfg.features.select is None
-        assert cfg.features.external.cross_border.enabled is False
+        # Materialise-all: every feature leaf is in the superset.
+        features = cfg.features
+        leaves = [
+            features.calendar.basic,
+            features.calendar.holiday_adjacent,
+            features.weather.level,
+            features.weather.derivative,
+            features.target.lag,
+            features.target.rolling,
+            features.target.derivative,
+            features.external.load,
+            features.external.generation,
+            features.external.cross_border,
+        ]
+        assert all(leaf.enabled for leaf in leaves)
+        # One reproducible ingest window.
+        assert cfg.data.entsoe.end_date is not None
+        assert cfg.temporal.target_aggregation == "load_weighted"
+        assert cfg.evaluation.dm_mode == "one_step"
+        assert not {"lstm", "tft"} & set(cfg.mlflow.supported_model_types)
         assert set(cfg.features.external.cross_border.neighbours) == {
             "DE_LU",
             "CZ",
@@ -65,7 +84,6 @@ class TestLoadConfig:
             "LT",
             "SE_4",
         }
-        assert cfg.features.weather.derivative.enabled is False
         assert cfg.evaluation.sample_week == date(2024, 3, 4)
         assert cfg.evaluation.naive_period is None
         assert cfg.evaluation.dm_test is True

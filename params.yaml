@@ -1,48 +1,53 @@
 data:
   raw_path: data/raw/
-  superset_dir: data/processed/superset/  # WS0: featurise materialises; train/evaluate read
+  superset_dir: data/processed/superset/  # featurise writes the superset; train/evaluate read it
   reference_path: data/reference/reference.parquet
   target_col: price_eur_mwh
   date_col: timestamp
-  train_end: "2023-12-31"       # everything before this is training data
-  val_end:   "2024-06-30"       # validation window
-  # test set = everything after val_end
-  max_gap_periods: 2            # max consecutive missing periods to impute at temporal.resolution (beyond: dropped)
+  train_end: "2023-12-31"       # everything up to this day is training data
+  val_end:   "2024-06-30"       # validation window ends here
+  # test set = everything after val_end, up to data.entsoe.end_date
+  max_gap_periods: 2            # longest run of missing hours to impute (longer gaps stay NaN)
   fill_method: ffill            # imputation method: ffill | interpolate
   add_is_imputed_flag: true     # add an is_imputed column so downstream can handle imputed rows
-  drop_long_gaps: true          # drop rows left as NaN after imputation (explicit policy)
+  drop_long_gaps: true          # drop rows still NaN after imputation
   entsoe:
     bidding_zone: "PL"
     # ENTSO-E served PL day-ahead prices in PLN (not EUR) for delivery days
-    # up to 2019-11-19; EUR from 2019-11-20 (verified against the raw XML
-    # <currency_Unit.name> tag). entsoe-py does no FX conversion, so rows
-    # before the switch would put PLN values into price_eur_mwh. We start at
-    # the switch date to keep the stored currency consistent; a follow-up
-    # could convert the 2018-01-01..2019-11-19 era via ECB reference rates
-    # and move this date back.
+    # up to 2019-11-19 and in EUR from 2019-11-20. entsoe-py does no FX
+    # conversion, so earlier rows would put PLN values into price_eur_mwh;
+    # the data therefore starts at the switch date.
     start_date: "2019-11-20"
-    # ENTSO-E API key: single source per runtime — ENTSOE_API_KEY env var
-    # for local runs, ENTSOE_API_TOKEN_FILE (Docker secret file) in
-    # containers. Exactly one may be set (see _read_api_key).
-    allow_synthetic: false        # offline opt-in: substitute synthetic
-                                 # price/load when the key is missing
-                                 # (D7 policy; never production training)
+    # Last day of data (inclusive, UTC). Every ingested source — prices,
+    # load, generation, cross-border flows, weather — covers exactly
+    # start_date..end_date. Pinned so ingest is reproducible and its caches
+    # are reused; null = up to the current hour (moves on every run).
+    end_date: "2026-11-30"
+    # ENTSO-E API key: ENTSOE_API_KEY env var for local runs,
+    # ENTSOE_API_TOKEN_FILE (Docker secret file) in containers; exactly one.
+    allow_synthetic: false      # offline opt-in only: synthetic ENTSO-E data when
+                                # no API key is set (never for real training)
 
 temporal:
   resolution: hourly            # hourly | daily | weekly
-  horizon: 24                   # how many steps ahead to predict
-  # horizon=24 at hourly resolution = predict next 24 hours
-  # horizon=7  at daily  resolution = predict next week
-  # horizon=4  at weekly resolution = predict next month (approx)
-  strategy: single_step         # single_step | direct | shared (WS1)
-  # single_step = today's behaviour (fit X_t -> y_t), horizon ignored for training
-  # direct      = train H separate models, model h predicts y_{t+h}
-  # shared      = one model with `horizon_step` as a feature (1..H)
+  horizon: 24                   # steps ahead to predict (multi-step strategies)
+  # horizon=24 at hourly resolution = the next 24 hours
+  # horizon=7  at daily  resolution = the next week
+  # horizon=4  at weekly resolution = roughly the next month
+  strategy: single_step         # single_step | direct | shared | native
+  # single_step = fit X_t -> y_t; horizon is not used for training
+  # direct      = H separate models, model h predicts y_{t+h}
+  # shared      = one model with `horizon_step` (1..H) as a feature
+  # native      = a model that forecasts all H steps itself (TFT)
+  target_aggregation: load_weighted   # daily/weekly target: load_weighted | mean
+  # load_weighted = each hour's price weighted by its actual load (needs
+  # features.external.load); mean = plain time-weighted average. No effect
+  # at hourly resolution.
 
 features:
   # The feature tree mirrors the feature families (src/common/families.py):
   # every features.<area>.<leaf> produces exactly the family <area>.<leaf>.
-  # `enabled` = what the materialised superset contains (materialise-all);
+  # `enabled` = what the materialised superset contains (here: everything);
   # `select` = what THIS run trains on.
   calendar:
     basic:            {enabled: true}   # hour, day_of_week, month, week_of_year, is_holiday, is_workday
@@ -54,10 +59,10 @@ features:
     locations: [warsaw, krakow, gdansk, wroclaw]
     allow_synthetic: false      # explicit opt-in: synthetic weather on download failure
                                 # (mixed real+synthetic runs are rejected at ingest)
-    level: {enabled: true}
-    derivative:                 # EXP-011 (not built yet)
-      enabled: false
-      variables: [wind_speed_100m]   # subset of weather.variables
+    level: {enabled: true}      # {location}__{variable}
+    derivative:                 # {location}__{variable}_diff_{order}_w{window}
+      enabled: true
+      variables: [wind_speed_100m, shortwave_radiation, temperature_2m]  # subset of weather.variables
       order: [1]
       smooth_windows: [3]
   target:
@@ -70,7 +75,7 @@ features:
     derivative:
       enabled: true
       order: [1, 2]                     # first and second derivative
-      smooth_windows: [3, 6, 12]        # EXP-010 is a selection, not a re-featurise
+      smooth_windows: [3, 6, 12]        # one column per window; runs pick via select.columns
   # External actuals. Each leaf is also the ingest acquisition switch, and its
   # raw columns are replaced by {col}_lag{L}h — the value known at prediction
   # time (real-time publication lag) — so training matches deployment.
@@ -81,69 +86,80 @@ features:
     generation:
       enabled: true
       # No 'nuclear': Poland has no operating nuclear plants, so the column
-      # would be all-NaN and drop_long_gaps would delete EVERY row at ingest.
+      # would be all-NaN and drop_long_gaps would delete every row at ingest.
       sources: [wind, solar, coal, gas, hydro]
       availability_lag_hours: 1
-    cross_border:               # EXP-006 (ingest not built yet)
-      enabled: false
-      neighbours: [DE_LU, CZ, SK, LT, SE_4]   # ENTSO-E Area codes (typo-checked at load)
+    cross_border:
+      # Physical net import per neighbour (flow_{zone}_mw, positive = import).
+      enabled: true
+      neighbours: [DE_LU, CZ, SK, LT, SE_4]   # ENTSO-E Area codes (checked at load)
       availability_lag_hours: 1
   # The columns THIS run trains on: {families: [...], columns: [...]}.
   # Families are exact leaf names from src/common/families.py (e.g.
-  # calendar.basic, target.lag, weather.level, external.generation).
-  # null = all feature columns in the materialised superset.
+  # calendar.basic, target.lag, weather.level, external.generation);
+  # columns adds or narrows to single columns.
+  # null = every feature column in the materialised superset.
   select: null
 
 model:
-  # Stage 4 (WS7 §2.8 / F1-F6): 1500 rounds with early stopping is the
-  # baseline, not a tuning step; eval_metric/objective pin the training
-  # procedure across the experiment grid (D10/D13).
+  # Long training with early stopping is the baseline procedure, not a tuning
+  # step; eval_metric and objective are pinned across the experiment grid.
   type: xgboost.XGBRegressor
   params:
-    n_estimators: 1500          # §2.8/F5: 1000+ is a Stage-4 baseline, not a tuning step
-    early_stopping_rounds: 50   # §2.8/F1: popped before class construction, passed to fit()
-    eval_metric: mae            # §2.8/F6: XGBoost vocabulary is mae|rmse only; pinned (D10)
-    objective: reg:squarederror # §2.8/F6/F7: explicit; pinned across EXP-022 arms (D13)
+    n_estimators: 1500
+    early_stopping_rounds: 50   # taken out before construction, passed to fit()
+    eval_metric: mae            # XGBoost vocabulary: mae | rmse
+    objective: reg:squarederror
     max_depth: 6
     learning_rate: 0.05
     subsample: 0.8
     colsample_bytree: 0.8
 
 evaluation:
-  primary_metric: mae           # WS7 D9: the ranking metric; feeds the DM loss binding (D12)
-  metrics: [mae, rmse, smape, rmae, r2]  # CHANGED (WS7): mape removed; mase is opt-in
-  generate_plots: true             # generate actual-vs-predicted and residual plots
-  residual_breakdown:           # which categorical variables to break residuals by
+  primary_metric: mae           # ranking metric; also sets the DM loss (mae -> |e|, rmse -> e^2)
+  metrics: [mae, rmse, smape, rmae, r2]
+  generate_plots: true          # actual-vs-predicted and residual plots
+  residual_breakdown:           # categorical columns to break residuals down by
     - hour
     - day_of_week
     - month
-    - is_holiday                   # added in Stage 2 when real holiday data is available
-  residual_quantiles: 5             # WS4: price-quantile residual bins (0 disables)
-  sample_week: "2024-03-04"         # WS4: ISO week-start for the sample actual-vs-predicted window
-  run_analysis_after_train: true    # WS4: train() runs the shared residual analysis
-  naive_period: null                # WS7: seasonal-naive lag in native steps (for rmae/mase); null = 168/7/1 by resolution
-  dm_test: true                     # WS7: Diebold-Mariano significance vs the reference run
-  dm_reference_run_id: "94768b372201470c87da74cfa853ae1e"   # WS7 D8: filled by step 5b per parent D14 (DM reference retrain)
+    - is_holiday
+  residual_quantiles: 5         # price-quantile residual bins (0 disables)
+  sample_week: "2024-03-04"     # ISO week start for the sample actual-vs-predicted window
+  run_analysis_after_train: true   # train runs the residual analysis too
+  naive_period: null            # seasonal-naive lag in native steps (rmae/mase); null = 168/7/1 by resolution
+  dm_test: true                 # Diebold-Mariano comparison against the reference run
+  dm_mode: one_step             # one_step | trajectory (report --dm-mode overrides)
+  # DM reference run for `make report-dm`.
+  # TODO: replace with the reference retrained on the final superset.
+  dm_reference_run_id: "94768b372201470c87da74cfa853ae1e"
 
 mlflow:
   tracking_uri: http://localhost:5000
   experiment_name: energy-forecast
-  # Registered-model names are the short model-type keys directly (bare names
-  # are fine — this MLflow server is dedicated to this app). The whole app is
-  # about energy forecasts, so the `energy-forecast-` prefix adds no
-  # information. Adding a new model type = append one key here; no code changes.
+  # Registered-model names are the short model-type keys (this MLflow server
+  # is dedicated to this app). Serving accepts these types; adding one is a
+  # config change only. Sequence models (lstm, tft) cannot be served yet.
   supported_model_types:
     - xgboost
     - baseline_persistence
     - baseline_seasonal_naive
+    - lightgbm
+    - catboost
+    - ridge
+    - random_forest
   champion_alias: champion      # alias name for the deployable model
   promote_to_production: true   # primary model gets the champion alias; baselines never do
-  run_tags: {}                  # extra tags applied to every run (WS6). Convention keys: exp_id (matches the EXPERIMENTS.md heading), series. Reserved keys written by the pipeline are rejected at config load: stage, params_hash, git_commit, manifest_sha256, superset_path, superset_materialisation_hash.
+  # Extra tags applied to every run. Convention keys: exp_id (matches the
+  # EXPERIMENTS.md heading) and series. Keys the pipeline writes itself are
+  # rejected at load: stage, params_hash, git_commit, manifest_sha256,
+  # superset_path, superset_materialisation_hash.
+  run_tags: {}
 
 serving:
   port: 8000
-  default_model_type: xgboost   # model type eager-loaded at API startup; others load lazily on first request
-  model_alias: champion         # alias of the model registry version to load
+  default_model_type: xgboost   # eager-loaded at API startup; others load on first request
+  model_alias: champion         # registry alias to load
   validation:
     max_rows: 1000
     ranges:
