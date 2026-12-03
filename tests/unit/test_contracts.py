@@ -53,6 +53,7 @@ CALENDAR_COLUMNS = [
     "is_workday",
     "days_to_next_holiday",
     "days_since_last_holiday",
+    "is_long_weekend",
 ]
 WEATHER_VARIABLES = ["temperature_2m", "wind_speed_100m"]
 GENERATION_SOURCES = ["wind", "solar"]
@@ -736,6 +737,7 @@ class TestFeaturiseOutputContract:
         assert out["price_eur_mwh"].dtype == np.float64
         assert out["is_imputed"].dtype == bool
         assert str(out["days_to_next_holiday"].dtype) == "Int64"
+        assert out["is_long_weekend"].dtype == bool
         schema.assert_matches_dataframe(out)
 
 

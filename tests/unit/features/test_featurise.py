@@ -11,6 +11,7 @@ from src.features.calendar import (
     add_calendar_features,
     add_holiday_features,
     add_holiday_proximity_features,
+    add_long_weekend_feature,
 )
 from src.features.derivatives import add_derivative_features
 from src.features.main import (
@@ -272,6 +273,86 @@ class TestAddHolidayProximityFeatures:
         result = add_holiday_proximity_features(df, _get_holiday_dates(df))
         assert str(result["days_to_next_holiday"].dtype) == "Int64"
         assert str(result["days_since_last_holiday"].dtype) == "Int64"
+
+
+class TestAddLongWeekendFeature:
+    """``is_long_weekend``: a run of >= 3 days off, bridge days included."""
+
+    @staticmethod
+    def _flags(start: str, end: str) -> pd.Series:
+        """Per-day flag (Polish holidays) for the hourly range ``start..end``."""
+        df = pd.DataFrame(
+            {"timestamp": pd.date_range(start, end, freq="h", tz="UTC")}
+        )
+        out = add_long_weekend_feature(df, _get_holiday_dates(df))
+        per_day = out.groupby(out["timestamp"].dt.date)["is_long_weekend"]
+        assert (per_day.nunique() == 1).all()  # every hour of a day agrees
+        return per_day.first().rename(index=str)
+
+    def test_plain_weekend_is_not_long(self):
+        """Negative: an ordinary two-day weekend is not a long weekend."""
+        flags = self._flags("2023-05-05", "2023-05-08 23:00")  # Fri..Mon
+        assert not flags.any()
+
+    def test_friday_holiday(self):
+        """Positive: Fri 11 Nov 2022 + weekend = three days off."""
+        flags = self._flags("2022-11-10", "2022-11-14 23:00")
+        assert flags.to_dict() == {
+            "2022-11-10": False,
+            "2022-11-11": True,
+            "2022-11-12": True,
+            "2022-11-13": True,
+            "2022-11-14": False,
+        }
+
+    def test_monday_holiday(self):
+        """Positive: weekend + Easter Monday 10 Apr 2023."""
+        flags = self._flags("2023-04-07", "2023-04-11 23:00")
+        assert flags.to_dict() == {
+            "2023-04-07": False,
+            "2023-04-08": True,
+            "2023-04-09": True,
+            "2023-04-10": True,
+            "2023-04-11": False,
+        }
+
+    def test_thursday_holiday_bridges_friday(self):
+        """Positive: Corpus Christi Thu 8 Jun 2023 + bridge Fri = Thu..Sun."""
+        flags = self._flags("2023-06-07", "2023-06-12 23:00")
+        assert flags.to_dict() == {
+            "2023-06-07": False,
+            "2023-06-08": True,
+            "2023-06-09": True,  # bridge day: a workday, but off in practice
+            "2023-06-10": True,
+            "2023-06-11": True,
+            "2023-06-12": False,
+        }
+
+    def test_bridge_between_two_holidays(self):
+        """Positive: Tue 2 May 2023 between the 1 May and 3 May holidays."""
+        flags = self._flags("2023-04-28", "2023-05-04 23:00")
+        assert flags["2023-05-02"]
+        assert flags[["2023-04-29", "2023-05-01", "2023-05-03"]].all()
+        assert not flags[["2023-04-28", "2023-05-04"]].any()
+
+    def test_midweek_holiday_is_not_long(self):
+        """Negative: Wed 1 Nov 2023 has workdays on both sides."""
+        flags = self._flags("2023-10-30", "2023-11-03 23:00")
+        assert not flags.any()
+
+    def test_run_at_data_edge_measured_completely(self):
+        """Positive: a run reaching past the first row still counts (padding)."""
+        flags = self._flags("2022-11-13", "2022-11-14 23:00")  # Sun, Mon
+        assert flags["2022-11-13"]  # part of Fri 11 .. Sun 13
+
+    def test_bridge_day_is_still_a_legal_workday(self):
+        """Positive: is_workday keeps its legal meaning on a bridge day."""
+        df = pd.DataFrame(
+            {"timestamp": pd.date_range("2023-06-09", periods=24, freq="h", tz="UTC")}
+        )
+        holidays = _get_holiday_dates(df)
+        out = add_long_weekend_feature(add_calendar_features(df, holidays), holidays)
+        assert out["is_workday"].all() and out["is_long_weekend"].all()
 
 
 class TestAddDerivativeFeatures:

@@ -243,7 +243,8 @@ class CalendarBasicConfig(FeatureLeaf):
 
 class CalendarHolidayAdjacentConfig(FeatureLeaf):
     """``features.calendar.holiday_adjacent`` — distance to the nearest
-    holidays (family ``calendar.holiday_adjacent``)."""
+    holidays and ``is_long_weekend`` (a run of >= 3 days off, bridge days
+    included; family ``calendar.holiday_adjacent``)."""
 
 
 class CalendarConfig(_Strict):

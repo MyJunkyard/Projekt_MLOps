@@ -135,8 +135,9 @@ class TestCalendarLeaves:
         assert sorted(schema.select(family="calendar.holiday_adjacent")) == [
             "days_since_last_holiday",
             "days_to_next_holiday",
+            "is_long_weekend",
         ]
-        assert schema.columns["days_to_next_holiday"].availability == "known_future"
+        assert schema.columns["is_long_weekend"].availability == "known_future"
 
     def test_weekly_drops_constant_columns(self):
         """Negative: weekly bins start on Monday -> no dow/workday/hour."""
@@ -145,6 +146,20 @@ class TestCalendarLeaves:
         for name in ("hour", "day_of_week", "is_workday"):
             assert name not in df.columns
         assert "month" in df.columns
+
+    def test_weekly_drops_long_weekend(self):
+        """Negative: a Monday-labelled week bin has no long-weekend meaning."""
+        cfg = _cfg("weekly", calendar={"holiday_adjacent": {"enabled": True}})
+        df, schema = _build(cfg)
+        assert "is_long_weekend" not in df.columns
+        assert "is_long_weekend" not in schema.columns
+        assert "days_to_next_holiday" in df.columns
+
+    def test_daily_keeps_long_weekend(self):
+        """Positive: at daily resolution each day carries its own flag."""
+        cfg = _cfg("daily", calendar={"holiday_adjacent": {"enabled": True}})
+        df, _ = _build(cfg)
+        assert df["is_long_weekend"].dtype == bool
 
     def test_daily_keeps_day_of_week(self):
         """Positive: daily keeps day_of_week, drops hour."""

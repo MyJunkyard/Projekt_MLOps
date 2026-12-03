@@ -46,7 +46,7 @@ features:
   # `select` = what THIS run trains on.
   calendar:
     basic:            {enabled: true}   # hour, day_of_week, month, week_of_year, is_holiday, is_workday
-    holiday_adjacent: {enabled: true}   # days_to_next_holiday, days_since_last_holiday
+    holiday_adjacent: {enabled: true}   # days_to_next_holiday, days_since_last_holiday, is_long_weekend
   weather:
     # Area-level acquisition settings shared by both weather leaves.
     variables: [temperature_2m, wind_speed_100m, shortwave_radiation, cloud_cover,

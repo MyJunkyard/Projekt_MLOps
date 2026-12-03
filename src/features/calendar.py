@@ -167,3 +167,49 @@ def add_holiday_proximity_features(
     )
 
     return df
+
+
+#: Minimum run of consecutive days off that makes a long weekend.
+LONG_WEEKEND_MIN_DAYS = 3
+
+
+def add_long_weekend_feature(
+    df: pd.DataFrame, holidays: pd.DatetimeIndex
+) -> pd.DataFrame:
+    """Add ``is_long_weekend``: the day sits in a run of >= 3 days off.
+
+    A day is *off* when it is a Saturday, a Sunday or a public holiday. A
+    *bridge day* — a weekday with a day off on both sides (e.g. the Friday
+    after a Thursday holiday) — also counts as off: on real Polish data such
+    days behave like a Saturday (load ≈ 0.87, price ≈ 0.89 of a plain
+    Tuesday–Thursday; Saturday 0.885 / 0.877), because many people take it
+    as leave. ``is_workday`` keeps the legal meaning, so a bridge day is
+    still a workday there.
+
+    Computed on whole calendar days (every hour of a day gets the same
+    value). The day range is padded by a week on each side so a run that
+    starts before the first row, or ends after the last, is measured
+    completely.
+
+    Args:
+        df: DataFrame with a ``timestamp`` datetime column.
+        holidays: Sorted holiday midnights (UTC) from ``_get_holiday_dates``.
+
+    Returns:
+        The same DataFrame (mutated in place and returned) with the boolean
+        ``is_long_weekend`` column added.
+    """
+    days = df["timestamp"].dt.normalize()
+    pad = pd.Timedelta(days=7)
+    calendar = pd.date_range(days.min() - pad, days.max() + pad, freq="D")
+    off = pd.Series(
+        (calendar.dayofweek >= 5) | calendar.isin(holidays), index=calendar
+    )
+    bridge = ~off & off.shift(1, fill_value=False) & off.shift(-1, fill_value=False)
+    off = off | bridge
+    # Label each run of consecutive values, then measure the off runs.
+    run_id = (off != off.shift()).cumsum()
+    run_length = off.groupby(run_id).transform("size")
+    long_weekend = off & (run_length >= LONG_WEEKEND_MIN_DAYS)
+    df["is_long_weekend"] = days.map(long_weekend).astype(bool).to_numpy()
+    return df

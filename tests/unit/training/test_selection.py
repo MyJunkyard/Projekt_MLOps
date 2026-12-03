@@ -133,7 +133,11 @@ class TestResolveSelection:
         adjacent = resolve_selection(
             schema, FeatureSelection(families=["calendar.holiday_adjacent"])
         )
-        assert adjacent == ["days_to_next_holiday", "days_since_last_holiday"]
+        assert adjacent == [
+            "days_to_next_holiday",
+            "days_since_last_holiday",
+            "is_long_weekend",
+        ]
         assert not set(basic) & set(adjacent)
 
     def test_columns(self, superset_config):
@@ -173,6 +177,7 @@ class TestResolveSelection:
         assert names == [
             "days_to_next_holiday",
             "days_since_last_holiday",
+            "is_long_weekend",
             "lag_1h",
             "lag_2h",
             "lag_24h",

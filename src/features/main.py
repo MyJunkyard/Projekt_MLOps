@@ -74,6 +74,7 @@ from src.features.calendar import (
     _get_holiday_dates,
     add_calendar_features,
     add_holiday_proximity_features,
+    add_long_weekend_feature,
 )
 from src.features.derivatives import add_derivative_features
 from src.features.lags import add_lag_features, add_rolling_features
@@ -508,13 +509,29 @@ def _run_external(
 
 
 #: Calendar columns that carry no information at a given resolution (daily
-#: bins have no hour; weekly bins all start on Monday, so day-of-week and
-#: workday are constant).
+#: bins have no hour; weekly bins all start on Monday, so day-of-week,
+#: workday and the Monday's long-weekend flag say nothing about the week).
 _CALENDAR_DROPPED_AT: dict[str, frozenset[str]] = {
     "hourly": frozenset(),
     "daily": frozenset({"hour"}),
-    "weekly": frozenset({"hour", "day_of_week", "is_workday"}),
+    "weekly": frozenset({"hour", "day_of_week", "is_workday", "is_long_weekend"}),
 }
+
+
+def _drop_constant_calendar_columns(
+    df: pd.DataFrame,
+    declared: dict[str, ColumnSpec],
+    resolution: str,
+    leaf: str,
+) -> pd.DataFrame:
+    """Drop calendar columns with no information at ``resolution``."""
+    constant = sorted(_CALENDAR_DROPPED_AT[resolution] & set(df.columns))
+    if constant:
+        logger.debug("%s: dropping %s at %s", leaf, constant, resolution)
+        df = df.drop(columns=constant)
+        for name in constant:
+            declared.pop(name, None)
+    return df
 
 
 def _run_calendar_basic(
@@ -533,30 +550,34 @@ def _run_calendar_basic(
         df, "calendar features", lambda d: add_calendar_features(d, holidays)
     )
     _declare_new_columns(df, declared, "calendar.basic", "calendar/holiday feature")
-    constant = sorted(_CALENDAR_DROPPED_AT[resolution] & set(df.columns))
-    if constant:
-        logger.debug("calendar.basic: dropping %s at %s", constant, resolution)
-        df = df.drop(columns=constant)
-        for name in constant:
-            declared.pop(name, None)
-    return df
+    return _drop_constant_calendar_columns(df, declared, resolution, "calendar.basic")
 
 
 def _run_calendar_holiday_adjacent(
     df: pd.DataFrame,
     declared: dict[str, ColumnSpec],
     holidays: pd.DatetimeIndex,
+    resolution: str,
 ) -> pd.DataFrame:
-    """Calendar leaf ``calendar.holiday_adjacent`` (distance to holidays)."""
+    """Calendar leaf ``calendar.holiday_adjacent``.
+
+    Distance to the nearest holidays and ``is_long_weekend`` (a run of >= 3
+    days off, bridge days included — see ``features.calendar``).
+    """
     df = _apply_step(
         df,
         "holiday proximity features",
         lambda d: add_holiday_proximity_features(d, holidays),
     )
-    _declare_new_columns(
-        df, declared, "calendar.holiday_adjacent", "holiday proximity feature"
+    df = _apply_step(
+        df, "long-weekend flag", lambda d: add_long_weekend_feature(d, holidays)
     )
-    return df
+    _declare_new_columns(
+        df, declared, "calendar.holiday_adjacent", "holiday-adjacent feature"
+    )
+    return _drop_constant_calendar_columns(
+        df, declared, resolution, "calendar.holiday_adjacent"
+    )
 
 
 def _run_weather_level(
@@ -788,7 +809,7 @@ def build_features(
         if calendar.basic.enabled:
             df = _run_calendar_basic(df, declared, holidays, resolution)
         if calendar.holiday_adjacent.enabled:
-            df = _run_calendar_holiday_adjacent(df, declared, holidays)
+            df = _run_calendar_holiday_adjacent(df, declared, holidays, resolution)
 
     if features.weather.level.enabled:
         if not weather:
