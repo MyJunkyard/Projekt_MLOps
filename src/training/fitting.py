@@ -1,7 +1,8 @@
 """training/fitting.py — Model fitting with per-family early stopping.
 
 Early stopping dispatches on the model family (a capability probe on the
-class's top-level module, per ``docs/contracts.md``):
+class's top-level module, per ``docs/contracts.md``; a project wrapper
+declares the library it wraps as ``model_family``):
 
 ==============  ===============================================================
 family          early stopping
@@ -14,6 +15,10 @@ sequence model  the wrapper's own val-loss early stopping (``fit`` gets the
                 val split + timestamps + feature availability)
 anything else   ``ValueError`` when early stopping is configured (fail loudly)
 ==============  ===============================================================
+
+A model whose class sets ``needs_feature_names = True`` (e.g. the CatBoost
+categorical wrapper, which resolves configured column names) gets
+``feature_names`` in ``fit`` on every path.
 
 Every path returns a :class:`FitResult` with the learning curve already in
 the contract shape ``{"val_0": [{"iteration": i, "<eval_metric>": v}]}``.
@@ -70,8 +75,39 @@ class SequenceInputs:
 
 
 def model_family(model: object) -> str:
-    """Top-level module of the model's class (``xgboost``, ``lightgbm``, …)."""
+    """The model's library family (``xgboost``, ``lightgbm``, ``catboost``, …).
+
+    The class's declared ``model_family`` (project wrappers), otherwise the
+    top-level module of its class.
+    """
+    declared = getattr(type(model), "model_family", None)
+    if isinstance(declared, str):
+        return declared
     return type(model).__module__.split(".")[0]
+
+
+def _no_catboost_training_files(model: Any) -> None:
+    """Stop CatBoost writing ``catboost_info/`` into the working directory.
+
+    CatBoost logs every fit to disk by default; nothing in the pipeline reads
+    those files (the learning curve comes from ``get_evals_result``). An
+    explicit ``allow_writing_files`` in ``model.params`` is respected.
+    """
+    if model.get_params().get("allow_writing_files") is None:
+        model.set_params(allow_writing_files=False)
+
+
+def _name_kwargs(model: object, feature_names: Sequence[str] | None) -> dict:
+    """``{"feature_names": [...]}`` for models that need them, else ``{}``.
+
+    Raises:
+        ValueError: If the model needs names and none were given.
+    """
+    if not getattr(type(model), "needs_feature_names", False):
+        return {}
+    if feature_names is None:
+        raise ValueError(f"{type(model).__name__}.fit needs feature_names")
+    return {"feature_names": list(feature_names)}
 
 
 def normalise_learning_curve(
@@ -147,8 +183,11 @@ def fit_model(
         )
 
     family = model_family(model)
+    if family == "catboost":
+        _no_catboost_training_files(model)
+    name_kwargs = _name_kwargs(model, feature_names)
     if es_rounds is None:
-        model.fit(X_train, y_train)
+        model.fit(X_train, y_train, **name_kwargs)
         return FitResult(
             model=model, training_history=getattr(model, "training_history_", None)
         )
@@ -163,7 +202,8 @@ def fit_model(
         )
     if family == "catboost":
         return _fit_catboost(
-            model, X_train, y_train, X_val, y_val, es_rounds, eval_metric
+            model, X_train, y_train, X_val, y_val, es_rounds, eval_metric,
+            name_kwargs,
         )
     raise ValueError(
         f"model.params.early_stopping_rounds is set but {type(model).__name__} "
@@ -278,6 +318,7 @@ def _fit_catboost(
     y_val: Any,
     es_rounds: int,
     eval_metric: str | None,
+    name_kwargs: dict,
 ) -> FitResult:
     """CatBoost ``fit(eval_set=…, early_stopping_rounds=…)``."""
     cb_metric = None
@@ -290,6 +331,7 @@ def _fit_catboost(
         eval_set=(X_val, y_val),
         early_stopping_rounds=es_rounds,
         verbose=False,
+        **name_kwargs,
     )
     history = model.get_evals_result().get("validation", {})
     metric_key = cb_metric if cb_metric in history else next(iter(history), None)

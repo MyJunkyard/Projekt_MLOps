@@ -40,6 +40,29 @@ def pytest_collection_modifyitems(
             item.add_marker(getattr(pytest.mark, layer))
 
 
+#: Folders that ML libraries write into the working directory by default.
+#: The pipeline switches these writes off; a test run must not create them.
+_TOOL_ARTIFACT_DIRS = ("catboost_info", "lightning_logs")
+_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _no_tool_artifacts_in_project_root():
+    """Fail the run if a library wrote its default artifact folder into the
+    project root (e.g. CatBoost's ``catboost_info/``)."""
+    before = {name for name in _TOOL_ARTIFACT_DIRS if (_PROJECT_ROOT / name).exists()}
+    yield
+    created = [
+        name
+        for name in _TOOL_ARTIFACT_DIRS
+        if name not in before and (_PROJECT_ROOT / name).exists()
+    ]
+    assert not created, (
+        f"Test run created {created} in the project root — switch the "
+        "library's file writing off (see training.fitting) instead."
+    )
+
+
 @pytest.fixture(autouse=True)
 def _no_project_log_pollution(tmp_path, monkeypatch):
     """Keep pytest runs out of the project-local pipeline log.

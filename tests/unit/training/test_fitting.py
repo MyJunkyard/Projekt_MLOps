@@ -73,6 +73,16 @@ class TestCatBoostEarlyStopping:
         assert model.get_params()["eval_metric"] == "MAE"
         assert result.learning_curve is not None
 
+    def test_no_training_files_written(self, tmp_path, monkeypatch):
+        """Positive: a plain CatBoost fit leaves no catboost_info/ behind."""
+        cb = pytest.importorskip("catboost")
+        monkeypatch.chdir(tmp_path)
+        X_tr, y_tr, X_va, y_va = _data()
+        model = cb.CatBoostRegressor(iterations=20, verbose=False)
+        fit_model(model, X_tr, y_tr, X_va, y_va, FitOptions(early_stopping_rounds=5))
+        fit_model(model, X_tr, y_tr, X_va, y_va, FitOptions())
+        assert not (tmp_path / "catboost_info").exists()
+
 
 class TestUnsupportedEarlyStoppingRaises:
     def test_sklearn_model_with_es_raises(self):
