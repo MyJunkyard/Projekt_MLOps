@@ -71,7 +71,7 @@ report-dm:
 		$(if $(CANDIDATE),--run-id $(CANDIDATE)) \
 		$(if $(REFERENCE),--reference $(REFERENCE)) \
 		$(if $(SERIES),--series $(SERIES)) $(if $(EXP_ID),--exp-id $(EXP_ID)) \
-		$(if $(SPLIT),--split $(SPLIT))
+		$(if $(SPLIT),--split $(SPLIT)) $(if $(DM_MODE),--dm-mode $(DM_MODE))
 
 # --- Docker management ---
 

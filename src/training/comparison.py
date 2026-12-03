@@ -2,11 +2,29 @@
 
 Leaf module: imports only numpy, pandas, scipy.stats.t, and mlflow.
 No imports from training/evaluation orchestration (like common.metrics).
+
+Two comparison modes (``evaluation.dm_mode`` / ``report --dm-mode``):
+
+- ``one_step`` (default): the one-step-ahead errors of both runs (multi-step
+  runs contribute their ``horizon_step == 1`` rows), paired on the target
+  timestamp. Works for every strategy, so it is the common yardstick across
+  series. HLN uses ``h = 1``; the long-run variance uses the automatic
+  Newey–West lag count, because hourly errors stay autocorrelated (one bad
+  evening spike gives several bad hours) whatever the horizon.
+- ``trajectory``: "is the whole H-step forecast better?". Both runs must be
+  multi-step with the same steps 1..H; each forecast origin's loss is the
+  mean loss over its H steps, paired on the origin. HLN uses ``h = H``; the
+  lag count is at least ``H - 1``, because forecasts from origins less than
+  H steps apart share target hours. A ``single_step`` run (no trajectory)
+  or one with a different horizon gets a "not applicable" row.
+
+Results are logged per mode, so one run can carry both.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 
 import mlflow
@@ -14,7 +32,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import t as student_t
 
-from src.config.models import PipelineConfig
+from src.config.models import DMMode, PipelineConfig
 
 MODULE_LOGGER_NAME = "src.training.comparison"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -22,29 +40,52 @@ logger = logging.getLogger(MODULE_LOGGER_NAME)
 __all__ = [
     "DMResult",
     "DMRow",
+    "NoTrajectoryError",
     "compare_runs",
     "dm_test",
     "load_predictions",
+    "load_trajectories",
     "log_dm_result",
     "loss_from_errors",
+    "newey_west_lags",
+    "trajectory_losses",
 ]
 
 #: Significance level for the DM verdict (two-sided).
 _ALPHA = 0.05
 
+_ORIGIN_COL = "origin_timestamp"
+_STEP_COL = "horizon_step"
+
+
+class NoTrajectoryError(ValueError):
+    """The run has no multi-step trajectory (a ``single_step`` run)."""
+
 
 @dataclass(frozen=True)
 class DMResult:
-    """Result of a single Diebold–Mariano test."""
+    """Result of a single Diebold–Mariano test.
+
+    Attributes:
+        statistic: The DM statistic (before the HLN factor).
+        p_value: Two-sided p-value (HLN-corrected, Student-t, T - 1 df).
+        verdict: Human-readable verdict.
+        lags: Autocovariance lags used in the long-run variance.
+    """
 
     statistic: float
     p_value: float
     verdict: str
+    lags: int = 0
 
 
 @dataclass(frozen=True)
 class DMRow:
-    """One row of a DM comparison table (candidate vs reference)."""
+    """One row of a DM comparison table (candidate vs reference).
+
+    ``lags`` and ``n_pairs`` are ``None`` when no test ran (artifact missing,
+    not applicable, candidate == reference).
+    """
 
     candidate_id: str
     reference_id: str
@@ -53,6 +94,9 @@ class DMRow:
     statistic: float | None
     p_value: float | None
     verdict: str
+    mode: DMMode = "one_step"
+    lags: int | None = None
+    n_pairs: int | None = None
 
 
 def loss_from_errors(err: np.ndarray, loss: str) -> np.ndarray:
@@ -79,6 +123,25 @@ def loss_from_errors(err: np.ndarray, loss: str) -> np.ndarray:
     )
 
 
+def newey_west_lags(n: int) -> int:
+    """Automatic HAC lag count, ``floor(4 * (n / 100) ** (2 / 9))``.
+
+    The Newey–West (1994) rule of thumb for Bartlett weights: it grows
+    slowly with the sample (e.g. 11 lags for ~13,000 hourly test rows), so
+    autocorrelation in the loss differential is accounted for without fixing
+    the lag count to the forecast horizon.
+
+    Args:
+        n: Number of paired observations.
+
+    Returns:
+        The lag count (0 for tiny samples).
+    """
+    if n <= 0:
+        return 0
+    return int(math.floor(4.0 * (n / 100.0) ** (2.0 / 9.0)))
+
+
 def _autocovariance(d: np.ndarray, d_bar: float, lag: int) -> float:
     """Sample autocovariance at a given lag (denominator T, not T - lag)."""
     if lag == 0:
@@ -86,20 +149,34 @@ def _autocovariance(d: np.ndarray, d_bar: float, lag: int) -> float:
     return float(np.mean((d[lag:] - d_bar) * (d[:-lag] - d_bar)))
 
 
-def dm_test(loss_a: np.ndarray, loss_b: np.ndarray, h: int) -> DMResult:
+def dm_test(
+    loss_a: np.ndarray,
+    loss_b: np.ndarray,
+    h: int,
+    *,
+    lags: int | None = None,
+) -> DMResult:
     """Diebold–Mariano test with Harvey–Leybourne–Newbold correction.
+
+    The long-run variance of the loss differential uses Bartlett
+    (Newey–West) weights, which keep it non-negative.
 
     Args:
         loss_a: Per-observation losses for the candidate.
         loss_b: Per-observation losses for the reference.
-        h: Forecast horizon (lag order for the long-run variance, L = h - 1).
+        h: Forecast horizon of the compared errors; enters the HLN
+            small-sample factor only.
+        lags: Autocovariance lags for the long-run variance; ``None`` uses
+            :func:`newey_west_lags`. Capped at ``T - 1``.
 
     Returns:
-        ``DMResult(statistic, p_value, verdict)``.
+        ``DMResult(statistic, p_value, verdict, lags)``.
 
     Raises:
         ValueError: If the loss differential has fewer than 3 observations
-            (the HLN correction and t-distribution need T >= 3).
+            (the HLN correction and t-distribution need T >= 3), ``lags`` is
+            negative, or ``T`` is too small for ``h`` (the HLN factor is not
+            positive).
     """
     d = np.asarray(loss_a, dtype=float) - np.asarray(loss_b, dtype=float)
     T = len(d)
@@ -108,32 +185,39 @@ def dm_test(loss_a: np.ndarray, loss_b: np.ndarray, h: int) -> DMResult:
             f"Diebold–Mariano test needs at least 3 observations (got {T}); "
             "the loss differential is too short for a reliable statistic."
         )
+    if lags is not None and lags < 0:
+        raise ValueError(f"DM lags must be >= 0, got {lags}")
+    L = min(newey_west_lags(T) if lags is None else lags, T - 1)
 
     d_bar = float(np.mean(d))
 
     # Degenerate: identical losses — no test needed.
     if np.allclose(d, 0.0):
-        return DMResult(statistic=0.0, p_value=1.0, verdict="no significant difference")
+        return DMResult(
+            statistic=0.0, p_value=1.0, verdict="no significant difference", lags=L
+        )
 
-    # Long-run variance (Bartlett/Newey-West, lag L = h - 1).
-    L = max(h - 1, 0)
-    gamma_0 = _autocovariance(d, d_bar, 0)
-    v = gamma_0
+    # Long-run variance with Bartlett weights 1 - lag / (L + 1).
+    v = _autocovariance(d, d_bar, 0)
     for lag in range(1, L + 1):
-        gamma_lag = _autocovariance(d, d_bar, lag)
-        v += 2.0 * (1.0 - lag / (L + 1)) * gamma_lag
+        v += 2.0 * (1.0 - lag / (L + 1)) * _autocovariance(d, d_bar, lag)
 
-    # Naive DM statistic.
     if v <= 0.0:
         # Zero long-run variance — the differential is constant; treat as
         # degenerate (no significant difference).
-        return DMResult(statistic=0.0, p_value=1.0, verdict="no significant difference")
+        return DMResult(
+            statistic=0.0, p_value=1.0, verdict="no significant difference", lags=L
+        )
 
     stat = d_bar / np.sqrt(v / T)
 
     # Harvey–Leybourne–Newbold small-sample correction.
-    hln_factor = np.sqrt((T + 1 - 2 * h + h * (h - 1) / T) / T)
-    stat_hln = stat * hln_factor
+    hln_term = (T + 1 - 2 * h + h * (h - 1) / T) / T
+    if hln_term <= 0:
+        raise ValueError(
+            f"Too few paired observations ({T}) for a DM test at h={h}"
+        )
+    stat_hln = stat * np.sqrt(hln_term)
 
     # Two-sided p-value from the t-distribution with T - 1 df.
     p_value = float(2.0 * (1.0 - student_t.cdf(abs(stat_hln), df=T - 1)))
@@ -147,7 +231,7 @@ def dm_test(loss_a: np.ndarray, loss_b: np.ndarray, h: int) -> DMResult:
     else:
         verdict = "no significant difference"
 
-    return DMResult(statistic=float(stat), p_value=p_value, verdict=verdict)
+    return DMResult(statistic=float(stat), p_value=p_value, verdict=verdict, lags=L)
 
 
 def _loss_for_primary_metric(primary_metric: str) -> str:
@@ -172,23 +256,12 @@ def _loss_for_primary_metric(primary_metric: str) -> str:
     )
 
 
-def load_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFrame:
-    """Download ``predictions_{split}.parquet`` from an MLflow run.
-
-    Args:
-        cfg: Pipeline config (MLflow tracking URI/experiment).
-        run_id: MLflow run ID that logged the predictions artifact.
-        split: ``"val"`` or ``"test"`` — selects the artifact name.
-
-    Returns:
-        DataFrame with columns ``timestamp``, ``y_true``, ``y_pred`` (extra
-        columns are kept). Multi-step runs log long-format predictions with a
-        ``horizon_step`` column; only step 1 is returned, so the DM test
-        compares one-step-ahead errors (the convention for mixed strategies).
+def _read_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFrame:
+    """Download ``predictions_{split}.parquet`` from an MLflow run (all rows).
 
     Raises:
         ValueError: If the artifact is missing (actionable error naming
-            ``make evaluate RUN_ID=``).
+            ``make evaluate RUN_ID=``) or lacks a required column.
     """
     artifact_name = f"predictions_{split}.parquet"
     try:
@@ -210,9 +283,163 @@ def load_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFra
             f"Predictions artifact {artifact_name!r} for run {run_id} is missing "
             f"columns {sorted(missing)}; expected {sorted(required)}."
         )
-    if "horizon_step" in df.columns:
-        df = df[df["horizon_step"] == 1].reset_index(drop=True)
     return df
+
+
+def load_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFrame:
+    """One-step-ahead predictions of a run (the ``one_step`` mode input).
+
+    Args:
+        cfg: Pipeline config (MLflow tracking URI/experiment).
+        run_id: MLflow run ID that logged the predictions artifact.
+        split: ``"val"`` or ``"test"`` — selects the artifact name.
+
+    Returns:
+        DataFrame with columns ``timestamp``, ``y_true``, ``y_pred`` (extra
+        columns are kept). Multi-step runs log long-format predictions with a
+        ``horizon_step`` column; only step 1 is returned.
+
+    Raises:
+        ValueError: If the artifact is missing (actionable error naming
+            ``make evaluate RUN_ID=``).
+    """
+    df = _read_predictions(cfg, run_id, split)
+    if _STEP_COL in df.columns:
+        df = df[df[_STEP_COL] == 1].reset_index(drop=True)
+    return df
+
+
+def load_trajectories(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFrame:
+    """Every ``(origin, step)`` prediction of a multi-step run.
+
+    Args:
+        cfg: Pipeline config (MLflow tracking URI/experiment).
+        run_id: MLflow run ID that logged the predictions artifact.
+        split: ``"val"`` or ``"test"``.
+
+    Returns:
+        The long-format frame (``origin_timestamp``, ``horizon_step``,
+        ``timestamp``, ``y_true``, ``y_pred``).
+
+    Raises:
+        NoTrajectoryError: If the run has no ``horizon_step`` /
+            ``origin_timestamp`` columns (a ``single_step`` run).
+        ValueError: If the artifact is missing.
+    """
+    df = _read_predictions(cfg, run_id, split)
+    if not {_STEP_COL, _ORIGIN_COL} <= set(df.columns):
+        raise NoTrajectoryError(
+            f"Run {run_id} has no multi-step trajectory (single_step run)"
+        )
+    return df
+
+
+def trajectory_losses(df: pd.DataFrame, loss: str) -> pd.Series:
+    """Mean loss over each origin's steps, indexed by origin (sorted).
+
+    Args:
+        df: Long-format predictions from :func:`load_trajectories`.
+        loss: ``"abs"`` or ``"sq"``.
+
+    Returns:
+        One loss per forecast origin.
+
+    Raises:
+        ValueError: If an origin lacks some of the run's steps.
+    """
+    per_step = loss_from_errors(
+        df["y_true"].to_numpy(dtype=float) - df["y_pred"].to_numpy(dtype=float),
+        loss,
+    )
+    frame = pd.DataFrame(
+        {_ORIGIN_COL: df[_ORIGIN_COL].to_numpy(), "loss": per_step}
+    )
+    grouped = frame.groupby(_ORIGIN_COL, sort=True)["loss"]
+    counts = grouped.size()
+    n_steps = df[_STEP_COL].nunique()
+    if (counts != n_steps).any():
+        raise ValueError(
+            f"{int((counts != n_steps).sum())} forecast origin(s) lack some of "
+            f"the {n_steps} horizon steps — the trajectories are incomplete."
+        )
+    return grouped.mean()
+
+
+def _row(
+    cand_id: str,
+    reference_id: str,
+    split: str,
+    loss: str,
+    mode: DMMode,
+    verdict: str,
+) -> DMRow:
+    """A row for a candidate that was not tested."""
+    return DMRow(
+        candidate_id=cand_id,
+        reference_id=reference_id,
+        split=split,
+        loss=loss,
+        statistic=None,
+        p_value=None,
+        verdict=verdict,
+        mode=mode,
+    )
+
+
+#: Minimum share of each run's observations that must find a partner. A
+#: ``direct`` run lacks its last H - 1 origins and selections can drop a few
+#: NaN rows, so exact equality is too strict; a different split or
+#: resolution (daily vs hourly overlaps in 1 of 24 timestamps) must still fail.
+_MIN_PAIRED_SHARE = 0.9
+
+
+def _paired(
+    cand: pd.Series,
+    ref: pd.Series,
+    key: str,
+    cand_id: str,
+    reference_id: str,
+    split: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Losses of both runs on their shared ``key`` values (sorted).
+
+    Raises:
+        ValueError: If the shared keys cover less than ``_MIN_PAIRED_SHARE``
+            of either run (different split, resolution or horizon grid).
+    """
+    shared = cand.index.intersection(ref.index).sort_values()
+    if len(shared) < _MIN_PAIRED_SHARE * max(len(cand), len(ref)):
+        raise ValueError(
+            f"{key} mismatch between candidate {cand_id} and reference "
+            f"{reference_id} on split {split!r}: only {len(shared)} shared of "
+            f"{len(cand)} / {len(ref)} — re-score both with the same "
+            "split/resolution before comparing."
+        )
+    if len(shared) < max(len(cand), len(ref)):
+        logger.info(
+            "DM %s vs %s: pairing %d shared %s values (%d / %d available)",
+            cand_id,
+            reference_id,
+            len(shared),
+            key,
+            len(cand),
+            len(ref),
+        )
+    return cand.loc[shared].to_numpy(), ref.loc[shared].to_numpy()
+
+
+def _one_step_losses(df: pd.DataFrame, loss: str) -> pd.Series:
+    """One-step losses indexed by target timestamp."""
+    err = df["y_true"].to_numpy(dtype=float) - df["y_pred"].to_numpy(dtype=float)
+    losses = pd.Series(loss_from_errors(err, loss), index=df["timestamp"].to_numpy())
+    if losses.index.has_duplicates:
+        raise ValueError("One-step predictions hold duplicate timestamps")
+    return losses
+
+
+def _steps(df: pd.DataFrame) -> tuple[int, ...]:
+    """The sorted horizon steps a long-format frame holds."""
+    return tuple(sorted(int(s) for s in df[_STEP_COL].unique()))
 
 
 def compare_runs(
@@ -222,77 +449,111 @@ def compare_runs(
     *,
     split: str,
     loss: str,
+    mode: DMMode = "one_step",
 ) -> list[DMRow]:
     """Compare candidate runs against a reference run via the DM test.
 
     Args:
-        cfg: Pipeline config (horizon, primary metric, MLflow URI).
+        cfg: Pipeline config (MLflow URI).
         candidate_ids: MLflow run IDs to test against the reference.
         reference_id: MLflow run ID of the reference (baseline) run.
         split: ``"val"`` or ``"test"`` — which predictions artifact to compare.
         loss: ``"abs"`` or ``"sq"`` — per-observation loss binding.
+        mode: ``"one_step"`` or ``"trajectory"`` (module docstring).
 
     Returns:
-        One ``DMRow`` per candidate. Candidates whose predictions artifact is
-        missing get a row with ``statistic=None``, ``p_value=None`` and the
-        verdict ``"artifact missing"``.
+        One ``DMRow`` per candidate. A candidate that could not be tested
+        gets ``statistic=None`` / ``p_value=None`` and a verdict saying why:
+        ``"artifact missing"``, ``"candidate == reference"``, or (trajectory
+        mode) ``"not applicable (single_step run)"`` /
+        ``"not applicable (steps 1..N, reference 1..M)"``.
+
+    Observations are paired on the target timestamp (one_step) or the
+    forecast origin (trajectory); keys only one run has are left out, as long
+    as the shared keys cover at least 90% of each run.
+
+    Raises:
+        ValueError: If the reference artifact is missing, a candidate does not
+            share enough observations with the reference, or (trajectory
+            mode) the reference is not a multi-step run.
     """
-    reference_df = load_predictions(cfg, reference_id, split)
-    reference_ts = reference_df["timestamp"].reset_index(drop=True)
+    if mode == "trajectory":
+        try:
+            reference_df = load_trajectories(cfg, reference_id, split)
+        except NoTrajectoryError as exc:
+            raise ValueError(
+                f"DM trajectory mode needs a multi-step reference run; {exc}. "
+                "Pick a direct/shared/native run with the same horizon as the "
+                "candidates."
+            ) from exc
+        reference_steps = _steps(reference_df)
+        reference_losses = trajectory_losses(reference_df, loss)
+        h = len(reference_steps)
+    else:
+        reference_losses = _one_step_losses(
+            load_predictions(cfg, reference_id, split), loss
+        )
+        h = 1
 
     rows: list[DMRow] = []
     for cand_id in candidate_ids:
         if cand_id == reference_id:
             rows.append(
-                DMRow(
-                    candidate_id=cand_id,
-                    reference_id=reference_id,
-                    split=split,
-                    loss=loss,
-                    statistic=None,
-                    p_value=None,
-                    verdict="candidate == reference",
-                )
+                _row(cand_id, reference_id, split, loss, mode, "candidate == reference")
             )
             continue
 
         try:
-            cand_df = load_predictions(cfg, cand_id, split)
-        except ValueError:
+            if mode == "trajectory":
+                cand_df = load_trajectories(cfg, cand_id, split)
+            else:
+                cand_df = load_predictions(cfg, cand_id, split)
+        except NoTrajectoryError:
             rows.append(
-                DMRow(
-                    candidate_id=cand_id,
-                    reference_id=reference_id,
-                    split=split,
-                    loss=loss,
-                    statistic=None,
-                    p_value=None,
-                    verdict="artifact missing",
+                _row(
+                    cand_id, reference_id, split, loss, mode,
+                    "not applicable (single_step run)",
                 )
             )
             continue
-
-        # Alignment guard: timestamps must match exactly.
-        cand_ts = cand_df["timestamp"].reset_index(drop=True)
-        if not cand_ts.equals(reference_ts):
-            raise ValueError(
-                f"Timestamp mismatch between candidate {cand_id} and "
-                f"reference {reference_id} on split {split!r} — the two "
-                "predictions frames are not row-aligned; re-score with the "
-                "same split/resolution before comparing."
+        except ValueError:
+            rows.append(
+                _row(cand_id, reference_id, split, loss, mode, "artifact missing")
             )
+            continue
 
-        err_a = cand_df["y_true"].to_numpy(dtype=float) - cand_df["y_pred"].to_numpy(
-            dtype=float
-        )
-        err_b = reference_df["y_true"].to_numpy(dtype=float) - reference_df[
-            "y_pred"
-        ].to_numpy(dtype=float)
-        loss_a = loss_from_errors(err_a, loss)
-        loss_b = loss_from_errors(err_b, loss)
+        if mode == "trajectory":
+            cand_steps = _steps(cand_df)
+            if cand_steps != reference_steps:
+                rows.append(
+                    _row(
+                        cand_id, reference_id, split, loss, mode,
+                        f"not applicable (steps 1..{max(cand_steps)}, "
+                        f"reference 1..{max(reference_steps)})",
+                    )
+                )
+                continue
+            loss_a, loss_b = _paired(
+                trajectory_losses(cand_df, loss),
+                reference_losses,
+                "Forecast-origin",
+                cand_id,
+                reference_id,
+                split,
+            )
+            lags = max(h - 1, newey_west_lags(len(loss_a)))
+        else:
+            loss_a, loss_b = _paired(
+                _one_step_losses(cand_df, loss),
+                reference_losses,
+                "Timestamp",
+                cand_id,
+                reference_id,
+                split,
+            )
+            lags = None
 
-        h = cfg.temporal.horizon
-        result = dm_test(loss_a, loss_b, h)
+        result = dm_test(loss_a, loss_b, h, lags=lags)
         rows.append(
             DMRow(
                 candidate_id=cand_id,
@@ -302,6 +563,9 @@ def compare_runs(
                 statistic=result.statistic,
                 p_value=result.p_value,
                 verdict=result.verdict,
+                mode=mode,
+                lags=result.lags,
+                n_pairs=len(loss_a),
             )
         )
 
@@ -316,10 +580,12 @@ def log_dm_result(
 ) -> None:
     """Log a DM comparison result to the candidate's MLflow run.
 
-    The verdict and reference are **tags**, not params: MLflow params are
-    immutable, so a param could not record a re-run of ``report --dm``
-    against a different reference. Tags (and the ``dm_pvalue`` metric)
-    simply record the latest comparison.
+    Keys carry the mode (``dm_pvalue_one_step``, ``dm_verdict_trajectory``,
+    ...), so a run compared in both modes keeps both results. The verdict and
+    reference are **tags**, not params: MLflow params are immutable, so a
+    param could not record a re-run against a different reference. Tags (and
+    the ``dm_pvalue_<mode>`` / ``dm_lags_<mode>`` metrics) record the latest
+    comparison per mode.
 
     Args:
         cfg: Pipeline config (MLflow tracking URI).
@@ -327,9 +593,12 @@ def log_dm_result(
         reference_run_id: MLflow run ID of the reference (logged as a tag).
         row: The comparison row from :func:`compare_runs`.
     """
+    suffix = row.mode
     mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
     with mlflow.start_run(run_id=candidate_run_id):
         if row.p_value is not None:
-            mlflow.log_metric("dm_pvalue", row.p_value)
-        mlflow.set_tag("dm_verdict", row.verdict)
-        mlflow.set_tag("dm_reference_run_id", reference_run_id)
+            mlflow.log_metric(f"dm_pvalue_{suffix}", row.p_value)
+        if row.lags is not None:
+            mlflow.log_metric(f"dm_lags_{suffix}", row.lags)
+        mlflow.set_tag(f"dm_verdict_{suffix}", row.verdict)
+        mlflow.set_tag(f"dm_reference_run_id_{suffix}", reference_run_id)

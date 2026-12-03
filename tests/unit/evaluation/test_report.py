@@ -15,6 +15,7 @@ from src.evaluation.report import (
     REPORT_PARAM_COLUMNS,
     _build_filter_string,
     _format_row,
+    build_parser,
     build_report,
 )
 from src.training import comparison
@@ -329,3 +330,74 @@ class TestBuildReport:
         assert "DM disabled by evaluation.dm_test" in table
         assert "arm-a" in table
         assert "DM requested but evaluation.dm_test is false" in caplog.text
+
+
+
+class TestDmMode:
+    """``--dm-mode`` / ``evaluation.dm_mode`` select the DM comparison mode."""
+
+    def _run(self, sample_config, **kwargs):
+        sample_config.evaluation.dm_reference_run_id = "r-ref"
+        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
+            client = mock_mlflow.MlflowClient.return_value
+            client.get_experiment_by_name.return_value = mock.MagicMock(
+                experiment_id="exp-1"
+            )
+            client.search_runs.return_value = [_fake_run("r-cand", "cand", {}, {})]
+            with (
+                mock.patch.object(comparison, "load_predictions") as one_step,
+                mock.patch.object(comparison, "load_trajectories") as trajectory,
+                mock.patch.object(comparison, "compare_runs") as cmp,
+                mock.patch.object(comparison, "log_dm_result"),
+            ):
+                cmp.return_value = [
+                    comparison.DMRow(
+                        candidate_id="r-cand",
+                        reference_id="r-ref",
+                        split="test",
+                        loss="abs",
+                        statistic=1.0,
+                        p_value=0.2,
+                        verdict="no significant difference",
+                        mode=kwargs.get("dm_mode") or "one_step",
+                        lags=23,
+                        n_pairs=480,
+                    )
+                ]
+                table = build_report(sample_config, dm=True, **kwargs)
+        return table, cmp, one_step, trajectory
+
+    def test_default_mode_is_one_step(self, sample_config):
+        table, cmp, one_step, trajectory = self._run(sample_config)
+        assert cmp.call_args.kwargs["mode"] == "one_step"
+        one_step.assert_called_once()
+        trajectory.assert_not_called()
+        assert "Mode one_step" in table
+
+    def test_argument_overrides_config(self, sample_config):
+        sample_config.evaluation.dm_mode = "one_step"
+        table, cmp, _, trajectory = self._run(sample_config, dm_mode="trajectory")
+        assert cmp.call_args.kwargs["mode"] == "trajectory"
+        trajectory.assert_called_once()
+        assert "Mode trajectory" in table
+        assert "| 480 |" in table and "| 23 |" in table
+
+    def test_single_step_reference_in_trajectory_mode_raises(self, sample_config):
+        sample_config.evaluation.dm_reference_run_id = "r-ref"
+        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
+            client = mock_mlflow.MlflowClient.return_value
+            client.get_experiment_by_name.return_value = mock.MagicMock(
+                experiment_id="exp-1"
+            )
+            client.search_runs.return_value = [_fake_run("r-cand", "cand", {}, {})]
+            with mock.patch.object(
+                comparison,
+                "load_trajectories",
+                side_effect=comparison.NoTrajectoryError("single_step"),
+            ):
+                with pytest.raises(ValueError, match="single_step run"):
+                    build_report(sample_config, dm=True, dm_mode="trajectory")
+
+    def test_parser_accepts_dm_mode(self):
+        args = build_parser().parse_args(["--dm", "--dm-mode", "trajectory"])
+        assert args.dm_mode == "trajectory"

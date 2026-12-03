@@ -4,8 +4,9 @@
 comparison of runs, which makes logged runs *readable back* as experiments.
 The plain table is a pure reader (no MLflow writes, no files; it only prints
 to stdout). ``--dm`` is the one exception: it records each
-candidate's result on that candidate run (``dm_pvalue`` metric, ``dm_verdict``
-/ ``dm_reference_run_id`` tags — see ``training.comparison.log_dm_result``).
+candidate's result on that candidate run, per DM mode (``dm_pvalue_<mode>`` /
+``dm_lags_<mode>`` metrics, ``dm_verdict_<mode>`` / ``dm_reference_run_id_<mode>``
+tags — see ``training.comparison.log_dm_result``).
 
 Selection is **explicit-args-first**: a ``run_id`` (one run) wins over the tag
 filters; ``series`` / ``exp_id`` become an MLflow filter string on the
@@ -17,8 +18,9 @@ accidental full dump stays readable.
 using ``predictions_{split}.parquet`` artifacts and the loss binding from
 ``src.training.comparison``. A single candidate (``--run-id``) or a whole
 series (``--series``) may be compared against one reference
-(``--reference`` or ``evaluation.dm_reference_run_id``). See
-``docs/contracts.md`` §6.
+(``--reference`` or ``evaluation.dm_reference_run_id``), in the mode set by
+``--dm-mode`` or ``evaluation.dm_mode`` (``one_step`` / ``trajectory``, see
+``training.comparison``). See ``docs/contracts.md`` §6.
 """
 
 import argparse
@@ -28,7 +30,7 @@ from collections.abc import Sequence
 import mlflow
 
 from src.config import load_config
-from src.config.models import PipelineConfig
+from src.config.models import DMMode, PipelineConfig
 from src.training import comparison
 
 MODULE_LOGGER_NAME = "src.evaluation.report"
@@ -186,6 +188,7 @@ def build_report(
     dm: bool | None = None,
     reference: str | None = None,
     split: str = "test",
+    dm_mode: DMMode | None = None,
 ) -> str:
     """Build the cross-run comparison table as a markdown string.
 
@@ -200,6 +203,8 @@ def build_report(
         reference: Optional MLflow run ID of the DM reference run. Falls back
             to ``cfg.evaluation.dm_reference_run_id``.
         split: Predictions split to compare — ``"test"`` or ``"val"``.
+        dm_mode: DM mode override (``one_step`` / ``trajectory``); falls back
+            to ``cfg.evaluation.dm_mode``.
 
     Returns:
         The markdown table.
@@ -216,6 +221,7 @@ def build_report(
             exp_id=exp_id,
             reference=reference,
             split=split,
+            dm_mode=dm_mode,
         )
 
     mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
@@ -248,6 +254,7 @@ def build_dm_report(
     exp_id: str | None = None,
     reference: str | None = None,
     split: str = "test",
+    dm_mode: DMMode | None = None,
 ) -> str:
     """Build a Diebold–Mariano comparison table as a markdown string.
 
@@ -262,10 +269,12 @@ def build_dm_report(
         reference: Optional MLflow run ID of the DM reference run. Falls back
             to ``cfg.evaluation.dm_reference_run_id``.
         split: Predictions split to compare — ``"test"`` or ``"val"``.
+        dm_mode: ``one_step`` or ``trajectory``; falls back to
+            ``cfg.evaluation.dm_mode``.
 
     Returns:
         The markdown table, one row per candidate, with a footnote on
-        reading the verdict.
+        reading the verdict and the mode's lag rule.
 
     Raises:
         ValueError: If no reference can be resolved, if the candidate is the
@@ -325,9 +334,20 @@ def build_dm_report(
     if not candidate_ids:
         return "_No candidate runs found for the given filter._"
 
+    mode: DMMode = dm_mode or cfg.evaluation.dm_mode
+
     # --- reference predictions (hard guard: missing → whole command fails) --
     try:
-        comparison.load_predictions(cfg, ref_id, split)
+        if mode == "trajectory":
+            comparison.load_trajectories(cfg, ref_id, split)
+        else:
+            comparison.load_predictions(cfg, ref_id, split)
+    except comparison.NoTrajectoryError as exc:
+        raise ValueError(
+            f"Reference run {ref_id} is a single_step run — DM trajectory mode "
+            "needs a multi-step reference with the candidates' horizon "
+            "(a direct/shared/native run)."
+        ) from exc
     except ValueError as exc:
         raise ValueError(
             f"Reference run {ref_id} has no predictions_{split}.parquet "
@@ -355,6 +375,7 @@ def build_dm_report(
         ref_id,
         split=split,
         loss=loss,
+        mode=mode,
     )
     for row in rows:
         comparison.log_dm_result(cfg, row.candidate_id, ref_id, row)
@@ -363,8 +384,11 @@ def build_dm_report(
     dm_columns = [
         "candidate",
         "reference",
+        "mode",
         "split",
         "loss",
+        "n_pairs",
+        "lags",
         "statistic",
         "p_value",
         "verdict",
@@ -373,8 +397,11 @@ def build_dm_report(
         {
             "candidate": r.candidate_id[:12],
             "reference": r.reference_id[:12],
+            "mode": r.mode,
             "split": r.split,
             "loss": r.loss,
+            "n_pairs": str(r.n_pairs) if r.n_pairs is not None else "—",
+            "lags": str(r.lags) if r.lags is not None else "—",
             "statistic": (f"{r.statistic:.4f}" if r.statistic is not None else "—"),
             "p_value": f"{r.p_value:.4f}" if r.p_value is not None else "—",
             "verdict": r.verdict,
@@ -383,13 +410,29 @@ def build_dm_report(
     ]
     table = _render_markdown(dm_rows, dm_columns)
 
-    # --- verdict footnote -------------------------------------------------
+    # --- footnotes ----------------------------------------------------------
+    table += _DM_MODE_NOTES[mode]
     table += (
         '\n\n_F8: verdict column is paired with this footnote — “significant" '
         "means a measurable difference on this split, not a ship-it signal. "
         "Promotion stays `evaluate`-champion-alias only._"
     )
     return table
+
+
+#: Footnote per DM mode: what is paired and which lag rule applies.
+_DM_MODE_NOTES: dict[str, str] = {
+    "one_step": (
+        "\n\n_Mode one_step: one-step-ahead errors paired on the target time "
+        "(multi-step runs contribute step 1); HLN with h=1; HAC lags = "
+        "floor(4·(n/100)^(2/9)) (Newey–West)._"
+    ),
+    "trajectory": (
+        "\n\n_Mode trajectory: per forecast origin, the mean loss over steps "
+        "1..H, paired on the origin; HLN with h=H; HAC lags = max(H−1, "
+        "floor(4·(n/100)^(2/9)))._"
+    ),
+}
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -426,6 +469,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["test", "val"],
         help="Predictions split to compare (default: test).",
     )
+    parser.add_argument(
+        "--dm-mode",
+        default=None,
+        choices=["one_step", "trajectory"],
+        help="DM comparison mode (overrides evaluation.dm_mode).",
+    )
     return parser
 
 
@@ -442,6 +491,7 @@ def main(argv: list[str] | None = None) -> None:
         dm=args.dm,
         reference=args.reference,
         split=args.split,
+        dm_mode=args.dm_mode,
     )
     print(table)
 

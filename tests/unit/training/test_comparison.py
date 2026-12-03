@@ -14,11 +14,14 @@ import pytest
 from src.config.models import PipelineConfig
 from src.training.comparison import (
     DMRow,
+    NoTrajectoryError,
     compare_runs,
     dm_test,
     load_predictions,
     log_dm_result,
     loss_from_errors,
+    newey_west_lags,
+    trajectory_losses,
 )
 
 # ---------------------------------------------------------------------------
@@ -332,12 +335,12 @@ class TestLogDmResult:
         log_dm_result(cfg, "cand-run", "ref-run", row)
 
         mock_mlflow.set_tracking_uri.assert_called_once_with("http://localhost:5000")
-        mock_mlflow.log_metric.assert_called_once_with("dm_pvalue", 0.03)
+        mock_mlflow.log_metric.assert_called_once_with("dm_pvalue_one_step", 0.03)
         calls = {
             call.args[0]: call.args[1] for call in mock_mlflow.set_tag.call_args_list
         }
-        assert calls["dm_verdict"] == row.verdict
-        assert calls["dm_reference_run_id"] == "ref-run"
+        assert calls["dm_verdict_one_step"] == row.verdict
+        assert calls["dm_reference_run_id_one_step"] == "ref-run"
 
     @mock.patch("src.training.comparison.mlflow")
     def test_skips_pvalue_when_none(self, mock_mlflow, tmp_path):
@@ -360,4 +363,241 @@ class TestLogDmResult:
         calls = {
             call.args[0]: call.args[1] for call in mock_mlflow.set_tag.call_args_list
         }
-        assert calls["dm_verdict"] == "artifact missing"
+        assert calls["dm_verdict_one_step"] == "artifact missing"
+
+
+    @mock.patch("src.training.comparison.mlflow")
+    def test_keys_carry_the_mode(self, mock_mlflow, tmp_path):
+        """Positive: a trajectory result never overwrites the one_step one."""
+        row = DMRow(
+            candidate_id="cand-run",
+            reference_id="ref-run",
+            split="test",
+            loss="abs",
+            statistic=1.0,
+            p_value=0.2,
+            verdict="no significant difference",
+            mode="trajectory",
+            lags=23,
+            n_pairs=500,
+        )
+        log_dm_result(_make_cfg(tmp_path), "cand-run", "ref-run", row)
+        metrics = {c.args[0]: c.args[1] for c in mock_mlflow.log_metric.call_args_list}
+        assert metrics == {"dm_pvalue_trajectory": 0.2, "dm_lags_trajectory": 23}
+        tags = {c.args[0] for c in mock_mlflow.set_tag.call_args_list}
+        assert tags == {"dm_verdict_trajectory", "dm_reference_run_id_trajectory"}
+
+
+# ---------------------------------------------------------------------------
+# HAC lag rule
+# ---------------------------------------------------------------------------
+
+
+class TestNeweyWestLags:
+    @pytest.mark.parametrize(
+        ("n", "expected"), [(0, 0), (10, 2), (100, 4), (13_000, 11)]
+    )
+    def test_formula(self, n, expected):
+        assert newey_west_lags(n) == expected
+
+    def test_dm_test_reports_automatic_lags(self):
+        rng = np.random.default_rng(0)
+        loss = rng.normal(5.0, 1.0, size=1000)
+        result = dm_test(loss + rng.normal(0, 1, 1000), loss, h=1)
+        assert result.lags == newey_west_lags(1000)
+
+    def test_explicit_lags_capped_at_t_minus_one(self):
+        result = dm_test(np.array([1.0, 3.0, 2.0]), np.zeros(3), h=1, lags=10)
+        assert result.lags == 2
+
+    def test_negative_lags_rejected(self):
+        with pytest.raises(ValueError, match=">= 0"):
+            dm_test(np.ones(5), np.zeros(5), h=1, lags=-1)
+
+    def test_autocorrelated_differential_rejects_less_with_hac(self):
+        """Positive: HAC lags curb over-rejection on AR(1) noise with mean 0."""
+        rng = np.random.default_rng(1)
+        rejections_iid, rejections_hac = 0, 0
+        for _ in range(200):
+            e = rng.normal(size=400)
+            d = np.empty(400)
+            d[0] = e[0]
+            for t in range(1, 400):
+                d[t] = 0.8 * d[t - 1] + e[t]
+            zeros = np.zeros(400)
+            rejections_iid += dm_test(d, zeros, h=1, lags=0).p_value < 0.05
+            rejections_hac += dm_test(d, zeros, h=1).p_value < 0.05
+        assert rejections_hac < rejections_iid
+        assert rejections_iid > 50  # far above the nominal 10 of 200
+
+    def test_alternating_differential_keeps_positive_variance(self):
+        """Positive: Bartlett weights keep the long-run variance >= 0."""
+        d = np.tile([1.0, -1.0], 50) + 0.01
+        result = dm_test(d, np.zeros_like(d), h=1, lags=10)
+        assert 0.0 <= result.p_value <= 1.0
+        assert np.isfinite(result.statistic)
+
+
+# ---------------------------------------------------------------------------
+# trajectory mode
+# ---------------------------------------------------------------------------
+
+
+def _long(n_origins=40, steps=3, seed=0, start="2024-01-01"):
+    """Long-format predictions: n_origins hourly origins x steps."""
+    rng = np.random.default_rng(seed)
+    origins = pd.date_range(start, periods=n_origins, freq="h", tz="UTC")
+    rows = []
+    for origin in origins:
+        for h in range(1, steps + 1):
+            y = float(rng.normal(50, 5))
+            rows.append(
+                {
+                    "origin_timestamp": origin,
+                    "horizon_step": h,
+                    "timestamp": origin + pd.Timedelta(hours=h - 1),
+                    "y_true": y,
+                    "y_pred": y + h,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def _single(n=40):
+    ts = pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC")
+    return pd.DataFrame({"timestamp": ts, "y_true": 1.0, "y_pred": 1.5})
+
+
+class TestTrajectoryLosses:
+    def test_mean_over_steps_per_origin(self):
+        df = _long(n_origins=2, steps=3)
+        losses = trajectory_losses(df, "abs")
+        assert len(losses) == 2
+        assert losses.iloc[0] == pytest.approx(2.0)  # |errors| 1, 2, 3
+
+    def test_incomplete_origin_raises(self):
+        df = _long(n_origins=3, steps=3).iloc[:-1]
+        with pytest.raises(ValueError, match="lack some"):
+            trajectory_losses(df, "abs")
+
+
+def _trajectory_loader(frames):
+    """A load_trajectories stand-in serving ``frames[run_id]``."""
+
+    def load(cfg, run_id, split):
+        df = frames[run_id]
+        if "horizon_step" not in df.columns:
+            raise NoTrajectoryError(f"Run {run_id} has no multi-step trajectory")
+        return df
+
+    return load
+
+
+class TestCompareRunsTrajectory:
+    def _compare(self, tmp_path, frames, candidates):
+        with mock.patch(
+            "src.training.comparison.load_trajectories",
+            side_effect=_trajectory_loader(frames),
+        ):
+            return compare_runs(
+                _make_cfg(tmp_path),
+                candidate_ids=candidates,
+                reference_id="ref",
+                split="test",
+                loss="abs",
+                mode="trajectory",
+            )
+
+    def test_pairs_origins_with_horizon_lags(self, tmp_path):
+        ref = _long()
+        noise = np.random.default_rng(9).normal(0, 0.3, len(ref))
+        cand = ref.assign(y_pred=ref["y_pred"] + 0.5 + noise)
+        frames = {"ref": ref, "cand": cand}
+        (row,) = self._compare(tmp_path, frames, ["cand"])
+        assert row.mode == "trajectory"
+        assert row.n_pairs == 40
+        assert row.lags == max(3 - 1, newey_west_lags(40))
+        assert "worse" in row.verdict
+
+    def test_single_step_candidate_not_applicable(self, tmp_path):
+        frames = {"ref": _long(), "flat": _single()}
+        (row,) = self._compare(tmp_path, frames, ["flat"])
+        assert row.verdict == "not applicable (single_step run)"
+        assert row.p_value is None
+
+    def test_other_horizon_not_applicable(self, tmp_path):
+        frames = {"ref": _long(steps=3), "h4": _long(steps=4)}
+        (row,) = self._compare(tmp_path, frames, ["h4"])
+        assert row.verdict == "not applicable (steps 1..4, reference 1..3)"
+
+    def test_single_step_reference_raises(self, tmp_path):
+        frames = {"ref": _single(), "cand": _long()}
+        with pytest.raises(ValueError, match="multi-step reference"):
+            self._compare(tmp_path, frames, ["cand"])
+
+    def test_origin_mismatch_raises(self, tmp_path):
+        frames = {"ref": _long(), "cand": _long(start="2024-02-01")}
+        with pytest.raises(ValueError, match="origin mismatch"):
+            self._compare(tmp_path, frames, ["cand"])
+
+
+class TestCompareRunsOneStepRule:
+    @mock.patch("src.training.comparison.load_predictions")
+    def test_hln_h1_and_automatic_lags(self, mock_load, tmp_path):
+        """Positive: one_step ignores temporal.horizon (HLN h=1, NW lags)."""
+        cfg = _make_cfg(tmp_path)
+        cfg.temporal.horizon = 168
+        ts = pd.date_range("2024-01-01", periods=200, freq="h", tz="UTC")
+        rng = np.random.default_rng(3)
+        y = rng.normal(50, 5, 200)
+        ref = pd.DataFrame({"timestamp": ts, "y_true": y, "y_pred": y + 1.0})
+        cand = ref.assign(y_pred=y + rng.normal(0, 1, 200))
+        mock_load.side_effect = [ref, cand]
+        with mock.patch(
+            "src.training.comparison.dm_test", wraps=dm_test
+        ) as spy:
+            (row,) = compare_runs(
+                cfg, candidate_ids=["cand"], reference_id="ref",
+                split="test", loss="abs",
+            )
+        assert spy.call_args.args[2] == 1
+        assert spy.call_args.kwargs["lags"] is None
+        assert row.lags == newey_west_lags(200)
+        assert row.n_pairs == 200
+        assert row.mode == "one_step"
+
+
+class TestPairingOnSharedKeys:
+    @staticmethod
+    def _frame(ts, seed):
+        rng = np.random.default_rng(seed)
+        y = rng.normal(50, 5, len(ts))
+        return pd.DataFrame(
+            {"timestamp": ts, "y_true": y, "y_pred": y + rng.normal(0, 1, len(ts))}
+        )
+
+    @mock.patch("src.training.comparison.load_predictions")
+    def test_shorter_multi_step_run_is_paired(self, mock_load, tmp_path):
+        """Positive: a direct run lacking its last H-1 targets still compares."""
+        ts = pd.date_range("2024-01-01", periods=400, freq="h", tz="UTC")
+        ref = self._frame(ts, 1)
+        cand = self._frame(ts[:-23], 2).assign(y_true=ref["y_true"][:-23])
+        mock_load.side_effect = [ref, cand]
+        (row,) = compare_runs(
+            _make_cfg(tmp_path), candidate_ids=["cand"], reference_id="ref",
+            split="test", loss="abs",
+        )
+        assert row.n_pairs == 377
+        assert row.p_value is not None
+
+    @mock.patch("src.training.comparison.load_predictions")
+    def test_daily_against_hourly_rejected(self, mock_load, tmp_path):
+        """Negative: 1-in-24 shared timestamps is a resolution mismatch."""
+        hourly = pd.date_range("2024-01-01", periods=24 * 20, freq="h", tz="UTC")
+        daily = pd.date_range("2024-01-01", periods=20, freq="D", tz="UTC")
+        mock_load.side_effect = [self._frame(hourly, 1), self._frame(daily, 2)]
+        with pytest.raises(ValueError, match="Timestamp mismatch.*20 shared"):
+            compare_runs(
+                _make_cfg(tmp_path), candidate_ids=["cand"], reference_id="ref",
+                split="test", loss="abs",
+            )

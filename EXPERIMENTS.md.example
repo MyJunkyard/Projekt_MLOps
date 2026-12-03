@@ -25,14 +25,15 @@ series.
    MLflow run id(s).
 
 5. **(Optional) Candidate-vs-reference DM test.** Run
-   `make report-dm` (CLI: `--reference <run_id> --split test`) to compare one
-   or more candidate runs against a DM reference run using per-step
-   `predictions_{split}.parquet` artifacts. Each candidate row shows its
-   Stage-4 metrics plus `dm_pvalue` / `dm_verdict`; a candidate missing the
-   predictions artifact renders "artifact missing" instead of failing the
-   whole command. Use `--reference` to override
-   `evaluation.dm_reference_run_id`. The DM test is a suggestion, not an
-   auto-promote — promotion stays `evaluate`-champion-alias only.
+   `make report-dm` (CLI: `--reference <run_id> --split test --dm-mode
+   one_step`) to compare one or more candidate runs against a DM reference run
+   using their `predictions_{split}.parquet` artifacts. Each row shows the
+   mode, paired observations (`n_pairs`), HAC lags, statistic, p-value and
+   verdict; a candidate missing the predictions artifact renders "artifact
+   missing" instead of failing the whole command. Use `--reference` to
+   override `evaluation.dm_reference_run_id` and `--dm-mode` (`DM_MODE=` in
+   make) to override `evaluation.dm_mode`. The DM test is a suggestion, not
+   an auto-promote — promotion stays `evaluate`-champion-alias only.
 
 **Run ↔ entry traceability.** Set `mlflow.run_tags` in `params.yaml` to link a
 run to its entry — `exp_id` matches the heading (e.g. `EXP-010`), `series` is
@@ -65,10 +66,19 @@ These apply across the notebook — read them before quoting any number.
 - **Stage boundary** — Stage-2/3 runs contain `mape`; Stage-4 runs will not.
   The UI shows a gap, which is useful (it flags methodologically different
   runs). A Stage-2/3 artifact is **not a valid Diebold–Mariano reference** (D14).
-- **DM glossary** (`make report-dm`) — `dm_pvalue` is the Diebold–Mariano
-  p-value of the loss-differential mean-vs-zero test (candidate vs reference);
-  `dm_verdict` is the two-sided significance call at `alpha=0.05` (`reject` /
-  `fail to reject`). `dm_pvalue` is empty when the candidate lacks
+- **DM glossary** (`make report-dm`) — `dm_pvalue_<mode>` is the
+  Diebold–Mariano p-value of the loss-differential mean-vs-zero test
+  (candidate vs reference); `dm_verdict_<mode>` is the two-sided significance
+  call at `alpha=0.05`; `dm_lags_<mode>` is the HAC lag count used. Modes:
+  - `one_step` (default, every series) — one-step-ahead errors paired on the
+    target time (multi-step runs contribute step 1); HLN with h=1; lags =
+    floor(4·(n/100)^(2/9)) (Newey–West).
+  - `trajectory` (Series C, multi-step runs with the same horizon H) — per
+    forecast origin, the mean loss over steps 1..H; HLN with h=H; lags =
+    max(H−1, Newey–West). A `single_step` run or a different H renders
+    "not applicable".
+
+  `dm_pvalue_<mode>` is empty when the candidate lacks
   `predictions_{split}.parquet` (renders "artifact missing"). The DM test is a
   *suggestion*, not an auto-promote; promotion remains
   `evaluate`-champion-alias only.

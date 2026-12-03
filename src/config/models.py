@@ -83,6 +83,8 @@ TemporalResolution = Literal["hourly", "daily", "weekly"]
 #: EXP-021) — the pipeline scores every step.
 ForecastStrategy = Literal["single_step", "direct", "shared", "native"]
 TargetAggregation = Literal["mean", "load_weighted"]
+#: Diebold–Mariano comparison mode (``training.comparison``).
+DMMode = Literal["one_step", "trajectory"]
 
 #: Model types that need preceding history (an encoder window) at predict
 #: time. They train and evaluate but cannot be served by ``/predict``.
@@ -705,6 +707,10 @@ class EvaluationConfig(_Strict):
     dm_test: bool = True
     # Fixed Diebold–Mariano reference run for `report --dm`.
     dm_reference_run_id: str | None = None
+    # DM comparison mode: one-step errors (every run) or whole H-step
+    # trajectories (multi-step runs with the same horizon); `--dm-mode`
+    # overrides it per report.
+    dm_mode: DMMode = "one_step"
 
     @field_validator("residual_quantiles")
     @classmethod

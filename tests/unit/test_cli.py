@@ -37,3 +37,17 @@ class TestGlobalConfigFlag:
         with patch.dict(cli.COMMANDS, {"featurise": lambda: None}):
             cli.main(["featurise"])
         assert cli.os.environ[CONFIG_ENV_VAR] == "preset.yaml"
+
+
+class TestReportDmMode:
+    """``python -m src report --dm --dm-mode trajectory`` reaches the report."""
+
+    def test_dm_mode_passed_through(self):
+        with patch.object(cli, "report_main") as report:
+            cli.main(["report", "--dm", "--dm-mode", "trajectory"])
+        argv = report.call_args.kwargs["argv"]
+        assert argv[argv.index("--dm-mode") + 1] == "trajectory"
+
+    def test_unknown_dm_mode_rejected(self):
+        with pytest.raises(SystemExit):
+            cli.main(["report", "--dm", "--dm-mode", "h24"])

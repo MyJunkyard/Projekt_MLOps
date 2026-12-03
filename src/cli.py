@@ -95,6 +95,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["test", "val"],
         help="Predictions split to compare (default: test).",
     )
+    report_parser.add_argument(
+        "--dm-mode",
+        default=None,
+        choices=["one_step", "trajectory"],
+        help="DM comparison mode (overrides evaluation.dm_mode).",
+    )
 
     return parser
 
@@ -135,6 +141,7 @@ def main(argv: list[str] | None = None) -> None:
                 *(["--dm"] if args.dm else []),
                 *(["--reference", args.reference] if args.reference else []),
                 *(["--split", args.split] if args.split else []),
+                *(["--dm-mode", args.dm_mode] if args.dm_mode else []),
             ]
         )
     else:

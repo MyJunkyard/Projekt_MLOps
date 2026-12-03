@@ -567,6 +567,17 @@ class TestEvaluationControls:
         assert ev.metrics == ["mae", "rmse", "smape", "rmae", "r2"]
         assert ev.dm_reference_run_id is None
 
+    def test_dm_mode_defaults_to_one_step(self):
+        assert PipelineConfig.model_validate(_minimal_raw()).evaluation.dm_mode == (
+            "one_step"
+        )
+
+    def test_dm_mode_rejects_unknown(self):
+        raw = _minimal_raw()
+        raw["evaluation"] = {"dm_mode": "h24"}
+        with pytest.raises(ValidationError):
+            PipelineConfig.model_validate(raw)
+
     def test_dm_reference_run_id_accepts_run_id(self):
         """Positive: the DM reference slot holds a run id when set."""
         raw = _minimal_raw()
