@@ -73,12 +73,18 @@ class TestFeaturiseMain:
                     "val_end": "2024-01-01",
                 },
                 "features": {
-                    "calendar": {"enabled": True},
-                    "lags": {"enabled": True, "periods": [1, 2, 24]},
-                    "derivatives": {
-                        "enabled": False,
-                        "order": [1, 2],
-                        "smooth_windows": [3],
+                    "calendar": {
+                        "basic": {"enabled": True},
+                        "holiday_adjacent": {"enabled": True},
+                    },
+                    "target": {
+                        "lag": {"enabled": True, "periods": [1, 2, 24]},
+                        "rolling": {"enabled": True},
+                        "derivative": {
+                            "enabled": False,
+                            "order": [1, 2],
+                            "smooth_windows": [3],
+                        },
                     },
                 },
                 "model": {"type": "sklearn.dummy.DummyRegressor"},

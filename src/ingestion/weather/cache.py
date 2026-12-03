@@ -250,7 +250,7 @@ def load_weather_cache(
     if entry is None:
         raise ValueError(
             f"No weather cache for {location!r} under {cache_dir} — run "
-            "`python -m src ingest` with features.weather.enabled: true."
+            "`python -m src ingest` with features.weather.level.enabled: true."
         )
     if entry.get("source") == SOURCE_SYNTHETIC and not allow_synthetic:
         raise RuntimeError(

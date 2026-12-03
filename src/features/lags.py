@@ -20,7 +20,7 @@ import pandas as pd
 from src.features.naming import make_lag_name, make_rolling_name
 
 #: Fallback windows for direct library callers. The pipeline path always
-#: passes ``features.lags.rolling_windows`` explicitly (see
+#: passes ``features.target.rolling.windows`` explicitly (see
 #: ``features.main.build_features``); this constant only guards ad-hoc use.
 DEFAULT_ROLLING_WINDOWS: tuple[int, int] = (24, 168)
 

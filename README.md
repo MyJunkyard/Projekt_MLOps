@@ -74,8 +74,8 @@ used for any stage without editing `params.yaml`:
 - **No `nuclear` in the generation mix**: Poland has no operating nuclear
   plants, so ENTSO-E has no matching PSR type — the column would be all-NaN
   and, with `data.drop_long_gaps: true`, would drop every row at ingest.
-  `nuclear_mw` is therefore absent from `features.generation_mix.sources`
-  and `features.availability_lags`.
+  `nuclear_mw` is therefore absent from
+  `features.external.generation.sources`.
 
 ## Usage
 

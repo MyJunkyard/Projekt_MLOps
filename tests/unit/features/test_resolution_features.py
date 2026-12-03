@@ -3,8 +3,8 @@
 At daily/weekly resolution every name suffix must encode the resolution
 (``lag_1d``, ``rolling_mean_7d``, ``load_mw_lag1d``), availability lags
 configured in hours must convert to native periods (rounded up), and the
-calendar block must honour ``features.calendar.include`` and drop columns
-that carry no information at the resolution.
+calendar leaves must emit their own family and drop columns that carry no
+information at the resolution.
 """
 
 import numpy as np
@@ -29,8 +29,11 @@ def _hourly(n_days=40, start="2024-01-01"):
 
 def _cfg(resolution, **features):
     base = {
-        "lags": {"enabled": True, "periods": [1, 7], "rolling_windows": [7]},
-        "availability_lags": {"load_mw": 1},
+        "target": {
+            "lag": {"enabled": True, "periods": [1, 7]},
+            "rolling": {"enabled": True, "windows": [7]},
+        },
+        "external": {"load": {"enabled": True, "availability_lag_hours": 1}},
     }
     base.update(features)
     return PipelineConfig.model_validate(
@@ -83,7 +86,7 @@ class TestResolutionSuffix:
 
 
 class TestResolutionAwareLagSteps:
-    """``features.availability_lags`` hours -> native periods (ceil)."""
+    """``availability_lag_hours`` -> native periods (ceil)."""
 
     @pytest.mark.parametrize(
         ("hours", "resolution", "periods"),
@@ -99,7 +102,7 @@ class TestResolutionAwareLagSteps:
         _, schema = _build(_cfg("daily"))
         spec = schema.columns["load_mw_lag1d"]
         assert spec.availability_lag_hours == 24
-        assert spec.group == "availability_lag"
+        assert spec.family == "external.load"
 
     def test_hourly_unchanged(self):
         """Negative: hourly output keeps the historical ``_lag1h`` / 1 hour."""
@@ -107,18 +110,37 @@ class TestResolutionAwareLagSteps:
         assert schema.columns["load_mw_lag1h"].availability_lag_hours == 1
 
 
-class TestCalendarIncludeFilter:
-    """``features.calendar.include`` filters the emitted calendar columns."""
+class TestCalendarLeaves:
+    """Each calendar leaf emits exactly its own family."""
 
-    def test_only_included_columns_emitted(self):
-        """Positive: include=[hour, month] emits exactly those two."""
-        cfg = _cfg("hourly", calendar={"enabled": True, "include": ["hour", "month"]})
+    def test_basic_only(self):
+        """Positive: calendar.basic alone emits no holiday distances."""
+        cfg = _cfg("hourly", calendar={"basic": {"enabled": True}})
         _, schema = _build(cfg)
-        assert sorted(schema.select(group="calendar")) == ["hour", "month"]
+        assert sorted(schema.select(family="calendar.basic")) == [
+            "day_of_week",
+            "hour",
+            "is_holiday",
+            "is_workday",
+            "month",
+            "week_of_year",
+        ]
+        assert not schema.select(family="calendar.holiday_adjacent")
+
+    def test_holiday_adjacent_only(self):
+        """Positive: calendar.holiday_adjacent alone emits only its columns."""
+        cfg = _cfg("hourly", calendar={"holiday_adjacent": {"enabled": True}})
+        _, schema = _build(cfg)
+        assert not schema.select(family="calendar.basic")
+        assert sorted(schema.select(family="calendar.holiday_adjacent")) == [
+            "days_since_last_holiday",
+            "days_to_next_holiday",
+        ]
+        assert schema.columns["days_to_next_holiday"].availability == "known_future"
 
     def test_weekly_drops_constant_columns(self):
         """Negative: weekly bins start on Monday -> no dow/workday/hour."""
-        cfg = _cfg("weekly", calendar={"enabled": True})
+        cfg = _cfg("weekly", calendar={"basic": {"enabled": True}})
         df, _ = _build(cfg)
         for name in ("hour", "day_of_week", "is_workday"):
             assert name not in df.columns
@@ -126,7 +148,7 @@ class TestCalendarIncludeFilter:
 
     def test_daily_keeps_day_of_week(self):
         """Positive: daily keeps day_of_week, drops hour."""
-        cfg = _cfg("daily", calendar={"enabled": True})
+        cfg = _cfg("daily", calendar={"basic": {"enabled": True}})
         df, _ = _build(cfg)
         assert "day_of_week" in df.columns and "hour" not in df.columns
         assert df["day_of_week"].nunique() == 7

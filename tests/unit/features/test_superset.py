@@ -29,12 +29,18 @@ def superset_config(tmp_path, sample_df):
                 "superset_dir": str(tmp_path / "superset") + "/",
             },
             "features": {
-                "calendar": {"enabled": True},
-                "lags": {"enabled": True, "periods": [1, 2, 24]},
-                "derivatives": {
-                    "enabled": True,
-                    "order": [1, 2],
-                    "smooth_windows": [3, 6, 12],
+                "calendar": {
+                    "basic": {"enabled": True},
+                    "holiday_adjacent": {"enabled": True},
+                },
+                "target": {
+                    "lag": {"enabled": True, "periods": [1, 2, 24]},
+                    "rolling": {"enabled": True},
+                    "derivative": {
+                        "enabled": True,
+                        "order": [1, 2],
+                        "smooth_windows": [3, 6, 12],
+                    },
                 },
             },
             "model": {"type": "sklearn.dummy.DummyRegressor"},

@@ -8,7 +8,7 @@ because a half-materialised superset must not train a model on the wrong
 columns.
 
 The superset covers every enabled feature block. Each experiment narrows it
-via ``features.select`` (groups and/or explicit columns), so the dropna
+via ``features.select`` (families and/or explicit columns), so the dropna
 policy is *per selection*: rows are dropped only where the selected feature
 columns (or the target) are NaN. That is what lets a selection without
 weekly-scale lags keep rows a union-dropna artifact would discard.

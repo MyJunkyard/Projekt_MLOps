@@ -82,13 +82,16 @@ class TestFormatRow:
         run = _fake_run(
             "r1",
             "xgboost-single_step",
-            params={"temporal_strategy": "single_step", "derivative_order": "1,2"},
+            params={
+                "temporal.strategy": "single_step",
+                "features.target.derivative.order": "1,2",
+            },
             metrics={"rmse": 1.23456},
         )
         row = _format_row(run, ["rmse", "mae"])
         assert row["run_name"] == "xgboost-single_step"
-        assert row["temporal_strategy"] == "single_step"
-        assert row["derivative_order"] == "1,2"
+        assert row["temporal.strategy"] == "single_step"
+        assert row["features.target.derivative.order"] == "1,2"
         assert row["rmse"] == "1.2346"
         assert row["mae"] == ""  # missing metric → blank, not 0
 
@@ -123,7 +126,7 @@ class TestBuildReport:
             experiment_id="exp-1"
         )
         client.get_run.return_value = _fake_run(
-            "r-target", "arm-c", {"temporal_strategy": "direct"}, {"rmse": 2.0}
+            "r-target", "arm-c", {"temporal.strategy": "direct"}, {"rmse": 2.0}
         )
 
         table = build_report(sample_config, run_id="r-target")
@@ -166,7 +169,7 @@ class TestBuildReport:
         assert "run_name" in header
         assert "rmse" in header and "mae" in header
         # The experiment params are columns too.
-        assert "temporal_strategy" in header
+        assert "temporal.strategy" in header
 
     @mock.patch("src.evaluation.report.mlflow")
     def test_experiment_missing_returns_note(self, mock_mlflow, sample_config):

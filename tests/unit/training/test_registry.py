@@ -13,7 +13,7 @@ import pytest
 
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.config.models import FeatureSelection
-from src.training.registry import _join, log_to_mlflow
+from src.training.registry import _join, config_echo, log_to_mlflow
 
 
 def _run_ctx(mock_mlflow, run_id="run-1", registered=None):
@@ -42,21 +42,25 @@ def _subset_schema() -> FeatureSchema:
     """
     return FeatureSchema(
         columns={
-            "hour": ColumnSpec(name="hour", role=ColumnRole.FEATURE, group="calendar"),
-            "lag_1h": ColumnSpec(name="lag_1h", role=ColumnRole.FEATURE, group="lag"),
+            "hour": ColumnSpec(
+                name="hour", role=ColumnRole.FEATURE, family="calendar.basic"
+            ),
+            "lag_1h": ColumnSpec(
+                name="lag_1h", role=ColumnRole.FEATURE, family="target.lag"
+            ),
         }
     )
 
 
-class TestExperimentParams:
-    """The flat experiment params: temporal strategy, derivatives, selection."""
+class TestConfigEchoParams:
+    """Config echoes are keyed by dotted config path; the selection follows."""
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
-    def test_temporal_and_derivative_params(
+    def test_config_leaves_logged_by_path(
         self, mock_mlflow, mock_log_model, sample_config
     ):
-        """Positive: temporal/derivative params are logged with joined lists."""
+        """Positive: temporal/feature/model leaves use their config paths."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
 
@@ -68,38 +72,39 @@ class TestExperimentParams:
         )
 
         params = _logged_params(mock_mlflow)
-        assert params["temporal_strategy"] == sample_config.temporal.strategy
-        # Lists are comma-joined, not str(list).
-        assert params["derivative_order"] == "1,2"
-        assert params["derivative_smooth_windows"] == "3,6,12"
-        assert params["weather_derivative_order"] == "1"
-        assert params["weather_derivative_smooth_windows"] == "3"
+        assert params["temporal.strategy"] == sample_config.temporal.strategy
+        assert params["temporal.horizon"] == sample_config.temporal.horizon
+        assert params["model.type"] == "sklearn.dummy.DummyRegressor"
+        assert params["model.params.strategy"] == "mean"
+        # Lists are comma-joined, not str(list); disabled leaves are echoed too.
+        assert params["features.target.lag.periods"] == "1,2,24"
+        assert params["features.target.derivative.order"] == "1,2"
+        assert params["features.target.derivative.smooth_windows"] == "3,6,12"
+        assert params["features.weather.derivative.enabled"] is False
+        assert params["features.weather.derivative.order"] == "1"
+        assert params["features.external.load.availability_lag_hours"] == 1
+        # Old hand-picked names are gone; select is not part of the echo.
+        assert "temporal_strategy" not in params
+        assert "n_estimators" not in params
+        assert not any(k.startswith("features.select.") and k.count(".") > 2
+                       for k in params)
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_weather_params_present_when_disabled(
-        self, mock_mlflow, mock_log_model, sample_config
-    ):
-        """Positive: weather-derivative params logged even when block disabled."""
-        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
-        _run_ctx(mock_mlflow)
-        assert sample_config.features.weather.derivatives.enabled is False
-
-        log_to_mlflow(
-            mock.MagicMock(),
-            {"rmse": 1.0},
-            sample_config,
-            registered_model_name="xgboost",
-        )
-
-        params = _logged_params(mock_mlflow)
-        assert params["weather_derivative_order"] == "1"
-        assert params["weather_derivative_smooth_windows"] == "3"
+    def test_config_echo_covers_every_feature_leaf(self, sample_config):
+        """Positive: a new config leaf is echoed without registry changes."""
+        echo = config_echo(sample_config)
+        leaves = sample_config.features.model_dump(exclude={"select"})
+        for area, area_value in leaves.items():
+            for key, value in area_value.items():
+                if isinstance(value, dict):
+                    for leaf_key in value:
+                        assert f"features.{area}.{key}.{leaf_key}" in echo
+                else:
+                    assert f"features.{area}.{key}" in echo
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
     def test_select_none_reads_all(self, mock_mlflow, mock_log_model, sample_config):
-        """Positive: select_groups='all' and select_columns_n=0 when no selection."""
+        """Positive: families 'all' and columns '-' when no selection."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
         assert sample_config.features.select is None
@@ -112,18 +117,20 @@ class TestExperimentParams:
         )
 
         params = _logged_params(mock_mlflow)
-        assert params["select_groups"] == "all"
-        assert params["select_columns_n"] == 0
+        assert params["features.select.families"] == "all"
+        assert params["features.select.columns"] == "-"
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
-    def test_select_groups_and_columns(
+    def test_select_families_and_columns(
         self, mock_mlflow, mock_log_model, sample_config
     ):
-        """Positive: a groups selection echoes joined groups; '-' when empty."""
+        """Positive: the selection echoes joined families and columns."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
-        sample_config.features.select = FeatureSelection(groups=["calendar", "lags"])
+        sample_config.features.select = FeatureSelection(
+            families=["calendar.basic", "target.lag"], columns=["lag_24h"]
+        )
 
         log_to_mlflow(
             mock.MagicMock(),
@@ -133,15 +140,15 @@ class TestExperimentParams:
         )
 
         params = _logged_params(mock_mlflow)
-        assert params["select_groups"] == "calendar,lags"
-        assert params["select_columns_n"] == 0  # no explicit column list
+        assert params["features.select.families"] == "calendar.basic,target.lag"
+        assert params["features.select.columns"] == "lag_24h"
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
     def test_select_columns_only_reads_dash(
         self, mock_mlflow, mock_log_model, sample_config
     ):
-        """Positive: a columns-only selection echoes '-' groups and the count."""
+        """Positive: a columns-only selection echoes '-' families."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
         sample_config.features.select = FeatureSelection(columns=["hour", "lag_1h"])
@@ -154,8 +161,8 @@ class TestExperimentParams:
         )
 
         params = _logged_params(mock_mlflow)
-        assert params["select_groups"] == "-"
-        assert params["select_columns_n"] == 2
+        assert params["features.select.families"] == "-"
+        assert params["features.select.columns"] == "hour,lag_1h"
 
 
 class TestJoin:
@@ -292,7 +299,7 @@ class TestSupersetManifest:
         assert "superset_path" not in tagged
         # The rest of the run is unaffected.
         assert (
-            _logged_params(mock_mlflow)["temporal_strategy"]
+            _logged_params(mock_mlflow)["temporal.strategy"]
             == sample_config.temporal.strategy
         )
 
@@ -348,17 +355,22 @@ class TestParamGuard:
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
     def test_collision_raises_loudly(self, mock_mlflow, mock_log_model, sample_config):
-        """Negative: a model.params key colliding with a pipeline param raises.
+        """Negative: a param key logged twice raises before MLflow does.
 
-        ``temporal_strategy`` is logged by the pipeline; model.params must not
-        reuse it. The guard fails here, before the run is committed, instead of
-        deep inside MLflow's "Changing param values" error.
+        Config-echo keys are dotted config paths, so a collision is a pipeline
+        bug; the guard names the key instead of failing inside MLflow's
+        "Changing param values" error.
         """
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
-        sample_config.model.params = {"temporal_strategy": "forged"}
 
-        with pytest.raises(ValueError, match="temporal_strategy"):
+        with (
+            mock.patch(
+                "src.training.registry.config_echo",
+                return_value={"features.select.families": "forged"},
+            ),
+            pytest.raises(ValueError, match="features.select.families"),
+        ):
             log_to_mlflow(
             mock.MagicMock(),
             {"rmse": 1.0},
@@ -367,21 +379,17 @@ class TestParamGuard:
         )
 
 
-class TestGroupParams:
-    """superset_groups (always) and feature_groups/n_features (schema only)."""
+class TestFamilyParams:
+    """superset_families (from the manifest) and the run's own families."""
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
-    def test_superset_groups_from_enabled_flags(
-        self, mock_mlflow, mock_log_model, sample_config
+    def test_superset_families_from_manifest(
+        self, mock_mlflow, mock_log_model, sample_config, superset_dir
     ):
-        """Positive: superset_groups reflects the enabled feature blocks."""
+        """Positive: superset_families lists what the superset materialised."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
-        # sample_config has calendar + lags enabled only.
-        assert sample_config.features.calendar.enabled is True
-        assert sample_config.features.lags.enabled is True
-        assert sample_config.features.weather.enabled is False
 
         log_to_mlflow(
             mock.MagicMock(),
@@ -391,14 +399,33 @@ class TestGroupParams:
         )
 
         params = _logged_params(mock_mlflow)
-        assert params["superset_groups"] == "calendar,lags"
+        assert params["superset_families"] == "calendar.basic,target.lag"
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
-    def test_feature_groups_only_with_schema(
+    def test_no_manifest_no_superset_families(
+        self, mock_mlflow, mock_log_model, sample_config, tmp_path
+    ):
+        """Negative: without a materialised superset nothing is claimed."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+        sample_config.data.superset_dir = str(tmp_path / "none") + "/"
+
+        log_to_mlflow(
+            mock.MagicMock(),
+            {"rmse": 1.0},
+            sample_config,
+            registered_model_name="xgboost",
+        )
+
+        assert "superset_families" not in _logged_params(mock_mlflow)
+
+    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.training.registry.mlflow")
+    def test_feature_families_only_with_schema(
         self, mock_mlflow, mock_log_model, sample_config
     ):
-        """Positive: feature_groups/n_features come from the passed subset schema."""
+        """Positive: family/count params come from the passed subset schema."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
 
@@ -412,14 +439,16 @@ class TestGroupParams:
 
         params = _logged_params(mock_mlflow)
         assert params["n_features"] == 2  # hour + lag_1h
-        assert params["feature_groups"] == "calendar,lag"
+        assert params["feature_families"] == "calendar.basic,target.lag"
+        assert params["n_features_known"] == 1  # hour
+        assert params["n_features_observed"] == 1  # lag_1h
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
-    def test_baselines_carry_neither_group_param(
+    def test_baselines_carry_no_family_param(
         self, mock_mlflow, mock_log_model, sample_config
     ):
-        """Negative: no feature_schema → no feature_groups/n_features (baselines)."""
+        """Negative: no feature_schema → no feature_families/n_features (baselines)."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
 
@@ -432,9 +461,10 @@ class TestGroupParams:
 
         params = _logged_params(mock_mlflow)
         assert "n_features" not in params
-        assert "feature_groups" not in params
+        assert "feature_families" not in params
+        assert "n_features_known" not in params
         # But the config echo is still there.
-        assert "superset_groups" in params
+        assert "features.select.families" in params
 
 
 def _capture_logged_files(mock_mlflow) -> dict[str, object]:

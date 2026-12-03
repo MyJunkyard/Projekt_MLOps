@@ -37,7 +37,7 @@ END = pd.Timestamp("2024-01-03 23:00", tz="UTC")
 def _weather_cfg(**overrides) -> WeatherConfig:
     """WeatherConfig for warsaw with the two test variables."""
     fields = {
-        "enabled": True,
+        "level": {"enabled": True},
         "variables": VARIABLES,
         "locations": ["warsaw"],
         "allow_synthetic": False,

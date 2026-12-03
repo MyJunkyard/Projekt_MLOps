@@ -11,6 +11,7 @@ import mlflow
 import pandas as pd
 from mlflow.sklearn import log_model
 
+from src.common.families import is_known_future
 from src.common.hashing import compute_params_hash, get_git_commit_hash
 from src.common.schema import FeatureSchema
 from src.common.schema_artifact import SCHEMA_ARTIFACT_NAME
@@ -56,10 +57,10 @@ def log_predictions_artifact(predictions: pd.DataFrame, artifact_name: str) -> N
 def _log_param_once(key: str, value: object, seen: set[str]) -> None:
     """Log one MLflow param, refusing to overwrite an already-logged key.
 
-    ``model.params`` is a free-form dict flattened into the same namespace as
-    the pipeline's own params, and MLflow raises on a duplicate key with a
-    different value — so a collision must fail here, with a message naming
-    both keys, rather than deep inside the tracking store.
+    MLflow raises on a duplicate key with a different value, so a collision
+    (a pipeline bug, since config-echo keys are dotted config paths and
+    derived params are plain names) must fail here, naming the key, rather
+    than deep inside the tracking store.
 
     Args:
         key: Param name (already section-prefixed by the caller).
@@ -71,9 +72,8 @@ def _log_param_once(key: str, value: object, seen: set[str]) -> None:
     """
     if key in seen:
         raise ValueError(
-            f"MLflow param {key!r} would be logged twice in one run — "
-            "rename the colliding model.params entry (see "
-            "docs/contracts.md §6 for the param naming convention)."
+            f"MLflow param {key!r} would be logged twice in one run "
+            "(see docs/contracts.md §6 for the param naming convention)."
         )
     seen.add(key)
     mlflow.log_param(key, value)
@@ -93,6 +93,38 @@ def _join(values: list) -> str:
         The comma-joined string (``""`` for an empty list).
     """
     return ",".join(str(v) for v in values)
+
+
+def _flatten(prefix: str, value: object, out: dict[str, object]) -> None:
+    """Flatten nested dicts into ``{dotted.path: scalar}`` (lists joined)."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            _flatten(f"{prefix}.{key}", child, out)
+    elif isinstance(value, list):
+        out[prefix] = _join(value)
+    else:
+        out[prefix] = "null" if value is None else value
+
+
+def config_echo(cfg: PipelineConfig) -> dict[str, object]:
+    """The run params that echo the configuration, keyed by config path.
+
+    Covers every leaf of ``temporal``, ``features`` (except ``select``, which
+    the caller logs as the run's selection) and ``model`` — e.g.
+    ``temporal.strategy``, ``features.target.derivative.smooth_windows``,
+    ``model.params.n_estimators``. Lists are comma-joined (:func:`_join`).
+
+    Args:
+        cfg: The validated pipeline configuration.
+
+    Returns:
+        ``{dotted config path: scalar value}``.
+    """
+    out: dict[str, object] = {}
+    _flatten("temporal", cfg.temporal.model_dump(), out)
+    _flatten("features", cfg.features.model_dump(exclude={"select"}), out)
+    _flatten("model", cfg.model.model_dump(), out)
+    return out
 
 
 def log_feature_importances(model, feature_names: list[str]) -> None:
@@ -143,15 +175,18 @@ def log_to_mlflow(
     """Log model, params, and metrics to MLflow.
 
     Logs:
-    - Model parameters (from ``model.params``)
-    - Model type and temporal config (resolution, horizon)
-    - Experiment params: temporal strategy, derivative order/smoothing
-      windows (comma-joined), the resolved column selection
-      (``select_groups``/``select_columns_n``), the superset contents
-      (``superset_groups``) and — only when ``feature_schema`` is passed — the
-      run's own selection (``feature_groups``, ``n_features``). Every param
-      goes through :func:`_log_param_once` so a ``model.params``
-      collision fails loudly here, not inside MLflow.
+    - The config echo (:func:`config_echo`): every leaf of ``temporal``,
+      ``features`` and ``model`` as a param keyed by its dotted config path
+      (``temporal.strategy``, ``features.target.lag.periods``,
+      ``model.params.n_estimators``, …), lists comma-joined
+    - The run's selection (``features.select.families`` /
+      ``features.select.columns``), the families of the superset it read
+      (``superset_families``, from the superset manifest) and — only when
+      ``feature_schema`` is passed — the families it trained on
+      (``feature_families``, ``n_features``, ``n_features_known``,
+      ``n_features_observed``). Every param goes through
+      :func:`_log_param_once`, so a duplicate key fails loudly here, not
+      inside MLflow.
     - Per-split row counts as ``n_rows_train/_val/_test`` when given
     - ``run_tags`` from config as MLflow tags; ``stage`` (``STAGE``)
     - The resolved subset feature schema as ``config/features_schema.json``
@@ -179,8 +214,8 @@ def log_to_mlflow(
             on. Logged as ``config/features_schema.json`` so serving and
             evaluation can resolve this model's exact input contract from its
             own run. When ``None`` the artifact is skipped
-            with a warning and the schema-derived params (``feature_groups``,
-            ``n_features``) are omitted.
+            with a warning and the schema-derived params (``feature_families``,
+            ``n_features``, ``n_features_known``/``_observed``) are omitted.
         row_counts: Optional ``{"train": n, "val": n, "test": n}`` of rows per
             split *after* the NaN/warm-up policy — the number the model
             actually saw. Logged as ``n_rows_train/_val/_test`` so a
@@ -227,50 +262,27 @@ def log_to_mlflow(
         # message, instead of inside MLflow's "Changing param values" error.
         seen: set[str] = set()
 
-        # Log model parameters (verbatim — model.params is a free-form dict).
-        for key, value in cfg.model.params.items():
+        # Config echo: every leaf of temporal / features (minus select) /
+        # model, keyed by its dotted config path, so a run's params mirror
+        # the config tree and a new config leaf is echoed automatically.
+        for key, value in config_echo(cfg).items():
             _log_param_once(key, value, seen)
 
-        # Log model type and temporal config.
-        _log_param_once("model_type", cfg.model.type, seen)
-        _log_param_once("resolution", cfg.temporal.resolution, seen)
-        _log_param_once("horizon", cfg.temporal.horizon, seen)
-
-        # Experiment params: the settings that define an experiment, as
-        # flat scalars so the compare table can filter/sort on them. Lists
-        # are comma-joined; weather-derivative params are logged
-        # unconditionally, although the block is not built yet, so EXP-011
-        # runs stay comparable once it is.
-        _log_param_once("temporal_strategy", cfg.temporal.strategy, seen)
-        _log_param_once("derivative_order", _join(cfg.features.derivatives.order), seen)
-        _log_param_once(
-            "derivative_smooth_windows",
-            _join(cfg.features.derivatives.smooth_windows),
-            seen,
-        )
-        _log_param_once(
-            "weather_derivative_order",
-            _join(cfg.features.weather.derivatives.order),
-            seen,
-        )
-        _log_param_once(
-            "weather_derivative_smooth_windows",
-            _join(cfg.features.weather.derivatives.smooth_windows),
-            seen,
-        )
-
-        # Resolved column selection (the config echo of this run's subset).
+        # The run's selection (config echo of features.select).
         select = cfg.features.select
-        if select is None:
-            _log_param_once("select_groups", "all", seen)
-            _log_param_once("select_columns_n", 0, seen)
-        else:
-            groups = _join(select.groups) if select.groups else "-"
-            _log_param_once("select_groups", groups, seen)
-            _log_param_once("select_columns_n", len(select.columns), seen)
+        _log_param_once(
+            "features.select.families",
+            "all" if select is None else (_join(select.families) or "-"),
+            seen,
+        )
+        _log_param_once(
+            "features.select.columns",
+            "-" if select is None else (_join(select.columns) or "-"),
+            seen,
+        )
 
-        # Log superset contents (enabled feature groups)
-        _log_superset_params(cfg, seen)
+        # What the superset the run read actually contains (its manifest).
+        _log_superset_families(cfg, seen)
 
         # Log the run's own feature selection (from resolved subset schema)
         _log_selection_params(feature_schema, seen)
@@ -423,28 +435,38 @@ def _log_manifest_provenance(cfg: PipelineConfig) -> None:
             logger.warning("Could not read %s: %s", raw_manifest_path, exc)
 
 
-def _log_superset_params(cfg: PipelineConfig, seen: set[str]) -> None:
-    """Log superset contents (enabled feature groups)."""
-    superset_groups = sorted(
-        group
-        for group, settings in cfg.features.model_dump().items()
-        if isinstance(settings, dict) and settings.get("enabled") is True
-    )
-    _log_param_once("superset_groups", _join(superset_groups), seen)
+def _log_superset_families(cfg: PipelineConfig, seen: set[str]) -> None:
+    """Log ``superset_families`` from the manifest of the superset read.
+
+    The families come from what was materialised, not from the config, so
+    a config edited after the last featurise cannot misreport the superset.
+    Baselines and runs without a manifest log nothing.
+    """
+    manifest = read_manifest(superset_paths(cfg))
+    if manifest is not None:
+        _log_param_once("superset_families", _join(sorted(manifest.families)), seen)
 
 
 def _log_selection_params(
     feature_schema: FeatureSchema | None, seen: set[str]
 ) -> None:
-    """Log the run's own feature selection from the resolved subset schema."""
+    """Log the run's own feature selection from the resolved subset schema.
+
+    ``n_features_known`` counts known-future inputs (availability
+    ``known_future``/``forecastable``); ``n_features_observed`` the rest.
+    """
     if feature_schema is not None:
+        names = feature_schema.feature_names()
+        n_known = sum(
+            is_known_future(feature_schema.columns[n].availability)
+            for n in names
+        )
+        _log_param_once("n_features", len(names), seen)
+        _log_param_once("n_features_known", n_known, seen)
+        _log_param_once("n_features_observed", len(names) - n_known, seen)
         _log_param_once(
-            "n_features", len(feature_schema.feature_names()), seen
+            "feature_families", _join(feature_schema.families()), seen
         )
-        feature_groups = sorted(
-            {spec.group for spec in feature_schema.columns.values()}
-        )
-        _log_param_once("feature_groups", _join(feature_groups), seen)
 
 
 def _log_row_counts(

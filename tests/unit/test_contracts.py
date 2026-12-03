@@ -65,22 +65,33 @@ ROLLING_WINDOWS = [24]
 # ---------------------------------------------------------------------------
 
 
+def _merge(*sections: dict[str, Any]) -> dict[str, Any]:
+    """Deep-merge feature sections (two leaves of one area share a key)."""
+    merged: dict[str, Any] = {}
+    for section in sections:
+        for key, value in section.items():
+            if isinstance(value, dict) and isinstance(merged.get(key), dict):
+                merged[key] = _merge(merged[key], value)
+            else:
+                merged[key] = value
+    return merged
+
+
 def _make_config(
-    *,
+    *feature_sections: dict[str, Any],
     raw_path=None,
     superset_dir=None,
     include_load=True,
     add_is_imputed=True,
     allow_synthetic=False,
-    **feature_sections,
 ):
-    """Minimal valid PipelineConfig; every feature group defaults to off.
+    """Minimal valid PipelineConfig; every feature leaf defaults to off.
 
-    ``feature_sections`` are merged into the ``features`` mapping (keys
-    such as ``calendar``, ``lags``, ``derivatives``, ``weather``,
-    ``generation_mix``, ``availability_lags``), so each test states
-    exactly the flags whose contract it pins. ``raw_path`` and
-    ``superset_dir`` belong to ``data`` and are routed there.
+    ``feature_sections`` (e.g. ``_calendar_flags()``) are deep-merged into
+    the ``features`` tree, so each test states exactly the leaves whose
+    contract it pins. ``include_load`` enables ``features.external.load``
+    — the switch that makes ingest acquire load and featurise align it.
+    ``raw_path`` and ``superset_dir`` belong to ``data``.
     """
     data = {
         "target_col": "price_eur_mwh",
@@ -90,7 +101,6 @@ def _make_config(
         "entsoe": {
             "bidding_zone": "PL",
             "start_date": "2023-06-01",
-            "include_load": include_load,
             "allow_synthetic": allow_synthetic,
         },
     }
@@ -98,25 +108,40 @@ def _make_config(
         data["raw_path"] = str(raw_path)
     if superset_dir is not None:
         data["superset_dir"] = str(superset_dir)
+    features = _merge(
+        {"external": {"load": {"enabled": include_load}}}, *feature_sections
+    )
     return PipelineConfig.model_validate(
         {
             "data": data,
-            "features": feature_sections,
+            "features": features,
             "model": {"type": "sklearn.dummy.DummyRegressor"},
         }
     )
 
 
 def _calendar_flags() -> dict[str, Any]:
-    return {"calendar": {"enabled": True, "include": CALENDAR_COLUMNS}}
+    return {
+        "calendar": {
+            "basic": {"enabled": True},
+            "holiday_adjacent": {"enabled": True},
+        }
+    }
 
 
 def _lags_flags() -> dict[str, Any]:
     return {
-        "lags": {
-            "enabled": True,
-            "periods": LAG_PERIODS,
-            "rolling_windows": ROLLING_WINDOWS,
+        "target": {
+            "lag": {"enabled": True, "periods": LAG_PERIODS},
+            "rolling": {"enabled": True, "windows": ROLLING_WINDOWS},
+        }
+    }
+
+
+def _derivative_flags() -> dict[str, Any]:
+    return {
+        "target": {
+            "derivative": {"enabled": True, "order": [1, 2], "smooth_windows": [3]}
         }
     }
 
@@ -124,22 +149,17 @@ def _lags_flags() -> dict[str, Any]:
 def _weather_flags() -> dict[str, Any]:
     return {
         "weather": {
-            "enabled": True,
             "variables": WEATHER_VARIABLES,
             "locations": ["warsaw"],
             "allow_synthetic": False,
+            "level": {"enabled": True},
         }
     }
 
 
 def _generation_flags() -> dict[str, Any]:
-    """Generation enabled plus the availability_lags its validator demands."""
     return {
-        "generation_mix": {"enabled": True, "sources": GENERATION_SOURCES},
-        "availability_lags": {
-            "load_mw": 1,
-            **{f"{source}_mw": 1 for source in GENERATION_SOURCES},
-        },
+        "external": {"generation": {"enabled": True, "sources": GENERATION_SOURCES}}
     }
 
 
@@ -231,11 +251,11 @@ def _run_ingest(cfg, *, natural=False):
                     mock.patch(
                         "src.ingestion.main.download_entsoe_data",
                         return_value=_download_frame(
-                            cfg.data.entsoe.include_load
+                            cfg.features.external.load.enabled
                         ),
                     )
                 )
-                if cfg.features.generation_mix.enabled:
+                if cfg.features.external.generation.enabled:
                     stack.enter_context(
                         mock.patch(
                             "src.ingestion.entsoe.download_generation_mix",
@@ -291,20 +311,20 @@ def _schema_of(superset_parquet_path) -> FeatureSchema:
     return FeatureSchema.from_file(sidecar)
 
 
-def _superset_config(tmp_path, cfg, **flags):
+def _superset_config(tmp_path, cfg, *sections):
     """Build a config pointed at a temp superset dir with feature flags set.
 
     Args:
         tmp_path: Pytest temp directory.
         cfg: Base config to copy (``sample_config``).
-        **flags: ``**kwargs`` merged into the config dict.
+        *sections: Feature sections deep-merged into the config.
 
     Returns:
         A validated ``PipelineConfig`` writing to ``tmp_path``.
     """
     return _make_config(
+        *sections,
         superset_dir=str(tmp_path / "superset") + "/",
-        **flags,
     )
 
 
@@ -369,7 +389,7 @@ class TestIngestOutputContract:
 
     def test_generation_mw_columns_present_when_enabled(self, tmp_path):
         """Positive: generation flag on → every {source}_mw persisted."""
-        cfg = _make_config(raw_path=tmp_path / "raw", **_generation_flags())
+        cfg = _make_config(_generation_flags(), raw_path=tmp_path / "raw")
         df = pd.read_csv(_run_ingest(cfg), parse_dates=["timestamp"])
         assert set(df.columns) == {
             "timestamp",
@@ -452,7 +472,7 @@ class TestIngestOutputContract:
         rejected a mixed run.
         """
         cfg = _make_config(
-            raw_path=tmp_path / "raw", allow_synthetic=True, **_generation_flags()
+            _generation_flags(), raw_path=tmp_path / "raw", allow_synthetic=True
         )
         csv_path = _run_ingest(cfg, natural=True)
         df = pd.read_csv(csv_path, parse_dates=["timestamp"])
@@ -478,25 +498,31 @@ class TestIngestOutputContract:
 class TestFeaturiseOutputContract:
     """Pin the 'featurise output' row of docs/contracts.md §3."""
 
-    def test_all_feature_groups_disabled_exact_columns(self):
-        """Positive: every group off → the ingest columns pass through."""
+    def test_all_feature_leaves_disabled_exact_columns(self):
+        """Positive: every leaf off → only identifier, target and meta remain.
+
+        The raw ``load_mw`` of the disabled ``external.load`` leaf is
+        dropped — a raw external never reaches the superset unlagged.
+        """
         raw = _raw_df()
-        cfg = _make_config()
+        cfg = _make_config(include_load=False)
         out, schema = build_features(raw, cfg.features, cfg.data.target_col)
-        assert set(out.columns) == set(raw.columns)
+        assert set(out.columns) == {"timestamp", "price_eur_mwh", "is_imputed"}
         schema.assert_matches_dataframe(out)
 
     def test_calendar_columns_when_enabled(self):
         """Positive: calendar flag on → exactly the configured names."""
         raw = _raw_df()
-        cfg = _make_config(**_calendar_flags())
+        cfg = _make_config(_calendar_flags(), include_load=False)
         out, _ = build_features(raw, cfg.features, cfg.data.target_col)
-        assert set(out.columns) == set(raw.columns) | set(CALENDAR_COLUMNS)
+        assert set(out.columns) == (set(raw.columns) - {"load_mw"}) | set(
+            CALENDAR_COLUMNS
+        )
 
     def test_lag_columns_match_config_periods(self):
         """Positive: lag_{p}h for each configured period, no others."""
         raw = _raw_df()
-        cfg = _make_config(**_lags_flags())
+        cfg = _make_config(_lags_flags())
         out, _ = build_features(raw, cfg.features, cfg.data.target_col)
         lag_cols = {c for c in out.columns if c.startswith("lag_")}
         assert lag_cols == {"lag_1h", "lag_24h"}
@@ -504,7 +530,7 @@ class TestFeaturiseOutputContract:
     def test_rolling_columns_match_config_windows(self):
         """Positive: rolling_{stat}_{w}h for each configured window."""
         raw = _raw_df()
-        cfg = _make_config(**_lags_flags())
+        cfg = _make_config(_lags_flags())
         out, _ = build_features(raw, cfg.features, cfg.data.target_col)
         rolling_cols = {c for c in out.columns if c.startswith("rolling_")}
         assert rolling_cols == {"rolling_mean_24h", "rolling_std_24h"}
@@ -512,13 +538,7 @@ class TestFeaturiseOutputContract:
     def test_derivative_columns_when_enabled(self):
         """Positive: {target}_diff_{n}_w{window} for each order × window."""
         raw = _raw_df()
-        cfg = _make_config(
-            derivatives={
-                "enabled": True,
-                "order": [1, 2],
-                "smooth_windows": [3],
-            }
-        )
+        cfg = _make_config(_derivative_flags(), include_load=False)
         out, _ = build_features(raw, cfg.features, cfg.data.target_col)
         assert set(out.columns) - set(raw.columns) == {
             "price_eur_mwh_diff_1_w3",
@@ -528,7 +548,7 @@ class TestFeaturiseOutputContract:
     def test_weather_columns_when_enabled(self):
         """Positive: {location}__{variable} names, pinned."""
         raw = _raw_df()
-        cfg = _make_config(**_weather_flags())
+        cfg = _make_config(_weather_flags())
         out, schema = build_features(
             raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw)
         )
@@ -537,12 +557,12 @@ class TestFeaturiseOutputContract:
             "warsaw__temperature_2m",
             "warsaw__wind_speed_100m",
         }
-        assert set(schema.select(group="weather")) == weather_cols
+        assert set(schema.select(family="weather.level")) == weather_cols
 
     def test_no_weather_columns_when_disabled(self):
         """Negative: weather flag off → no {location}__{variable} columns."""
         raw = _raw_df()
-        cfg = _make_config(**_calendar_flags())
+        cfg = _make_config(_calendar_flags())
         out, _ = build_features(raw, cfg.features, cfg.data.target_col)
         assert not any("__" in c for c in out.columns)
 
@@ -554,7 +574,7 @@ class TestFeaturiseOutputContract:
         boundaries) and contradicted the schema's declared dtype.
         """
         raw = _raw_df()
-        cfg = _make_config(**_weather_flags())
+        cfg = _make_config(_weather_flags())
         out, schema = build_features(
             raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw)
         )
@@ -564,30 +584,42 @@ class TestFeaturiseOutputContract:
     def test_availability_lags_replace_raw_externals(self):
         """No-leakage: raw externals never survive when lagged."""
         raw = _raw_df(include_generation=True)
-        cfg = _make_config(**_generation_flags())
+        cfg = _make_config(_generation_flags())
         out, schema = build_features(raw, cfg.features, cfg.data.target_col)
         assert not {"load_mw", "wind_mw", "solar_mw"} & set(out.columns)
         lagged = {"load_mw_lag1h", "wind_mw_lag1h", "solar_mw_lag1h"}
         assert lagged <= set(out.columns)
-        assert set(schema.select(group="availability_lag")) == lagged
+        assert schema.select(family="external.load") == ["load_mw_lag1h"]
+        assert set(schema.select(family="external.generation")) == {
+            "wind_mw_lag1h",
+            "solar_mw_lag1h",
+        }
 
-    def test_raw_external_kept_when_no_lag_configured(self):
-        """Positive: no availability_lags entry → the raw column stays."""
+    def test_raw_external_of_disabled_leaf_dropped(self):
+        """No-leakage: a disabled external leaf's raw column is dropped."""
+        raw = _raw_df(include_generation=True)
+        cfg = _make_config(include_load=False)
+        out, _ = build_features(raw, cfg.features, cfg.data.target_col)
+        assert not {"load_mw", "wind_mw", "solar_mw"} & set(out.columns)
+        assert not any("_lag" in c and c.endswith("h") for c in out.columns)
+
+    def test_unknown_raw_column_raises(self):
+        """Negative: a column outside the ingest contract fails fast."""
         raw = _raw_df()
+        raw["unexpected"] = 1.0
         cfg = _make_config()
-        out, schema = build_features(raw, cfg.features, cfg.data.target_col)
-        assert "load_mw" in out.columns
-        assert schema.columns["load_mw"].group == "external"
+        with pytest.raises(ValueError, match="unexpected"):
+            build_features(raw, cfg.features, cfg.data.target_col)
 
     def test_schema_drift_guard_and_order(self):
         """Positive: schema covers exactly the frame, in frame order."""
         raw = _raw_df(include_generation=True)
         cfg = _make_config(
-            **_calendar_flags(),
-            **_lags_flags(),
-            **_generation_flags(),
-            **_weather_flags(),
-            derivatives={"enabled": True, "order": [1, 2], "smooth_windows": [3]},
+            _calendar_flags(),
+            _lags_flags(),
+            _generation_flags(),
+            _weather_flags(),
+            _derivative_flags(),
         )
         out, schema = build_features(
             raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw)
@@ -598,7 +630,7 @@ class TestFeaturiseOutputContract:
     def test_feature_names_exclude_identifier_target_meta(self):
         """Positive: feature_names() is exactly the model matrix X."""
         raw = _raw_df(include_generation=True)
-        cfg = _make_config(**_calendar_flags(), **_generation_flags())
+        cfg = _make_config(_calendar_flags(), _generation_flags())
         out, schema = build_features(raw, cfg.features, cfg.data.target_col)
         assert schema.columns["timestamp"].role == ColumnRole.IDENTIFIER
         assert schema.columns["price_eur_mwh"].role == ColumnRole.TARGET
@@ -614,11 +646,11 @@ class TestFeaturiseOutputContract:
         """The §3 contract end-to-end: every group on, exact output."""
         raw = _raw_df(include_generation=True)
         cfg = _make_config(
-            **_calendar_flags(),
-            **_lags_flags(),
-            **_generation_flags(),
-            **_weather_flags(),
-            derivatives={"enabled": True, "order": [1, 2], "smooth_windows": [3]},
+            _calendar_flags(),
+            _lags_flags(),
+            _generation_flags(),
+            _weather_flags(),
+            _derivative_flags(),
         )
         out, schema = build_features(
             raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw)
@@ -664,7 +696,7 @@ class TestTrainInputContract:
         """
         raw = _raw_df()
         cfg = _superset_config(
-            tmp_path, _make_config(), **_calendar_flags(), **_lags_flags()
+            tmp_path, _make_config(), _calendar_flags(), _lags_flags()
         )
         path, schema_path, schema = _write_features(tmp_path, cfg, raw)
         return path, schema_path, schema, cfg
@@ -739,14 +771,16 @@ class TestTrainInputContract:
             load_superset_features(cfg)
 
     def test_selection_narrows_columns(self, feature_bundle):
-        """Positive: a group selection trains on a strict subset."""
+        """Positive: a family selection trains on a strict subset."""
         import copy
 
         _, _, _, cfg = feature_bundle
         all_cols = load_superset_features(cfg)[2]
 
         narrowed = copy.deepcopy(cfg)
-        narrowed.features.select = FeatureSelection(groups=["lags"])
+        narrowed.features.select = FeatureSelection(
+            families=["target.lag", "target.rolling"]
+        )
         subset_cols = load_superset_features(narrowed)[2]
 
         assert 0 < len(subset_cols) < len(all_cols)

@@ -6,7 +6,6 @@ Validation must fail at load time, before any pipeline stage runs.
 """
 
 from datetime import date
-from typing import get_args
 
 import pytest
 import yaml
@@ -18,10 +17,9 @@ from src.config.models import (
     RESERVED_RUN_TAGS,
     SEQUENCE_MODEL_TYPES,
     SUPPORTED_METRICS,
-    CalendarFeature,
-    CrossBorderFlowsConfig,
     DataConfig,
     EntsoeConfig,
+    ExternalCrossBorderConfig,
     FeatureSelection,
     LoggingConfig,
     MlflowConfig,
@@ -59,16 +57,15 @@ class TestLoadConfig:
         assert cfg.data.superset_dir == "data/processed/superset/"
         assert cfg.temporal.strategy == "single_step"
         assert cfg.features.select is None
-        assert cfg.features.cross_border_flows.enabled is False
-        assert set(cfg.features.cross_border_flows.neighbours) == {
+        assert cfg.features.external.cross_border.enabled is False
+        assert set(cfg.features.external.cross_border.neighbours) == {
             "DE_LU",
             "CZ",
             "SK",
             "LT",
             "SE_4",
         }
-        assert cfg.features.weather.derivatives.enabled is False
-        assert "is_long_weekend" not in cfg.features.calendar.include
+        assert cfg.features.weather.derivative.enabled is False
         assert cfg.evaluation.sample_week == date(2024, 3, 4)
         assert cfg.evaluation.naive_period is None
         assert cfg.evaluation.dm_test is True
@@ -119,7 +116,7 @@ class TestPipelineConfigSchema:
         assert cfg.data.target_col == "price_eur_mwh"
         assert cfg.data.train_end == date(2023, 12, 31)
         assert cfg.model.type == "sklearn.dummy.DummyRegressor"
-        assert cfg.features.lags.enabled is False
+        assert cfg.features.target.lag.enabled is False
 
     def test_missing_required_key_raises(self):
         """Negative: missing required key fails before any stage runs."""
@@ -209,14 +206,16 @@ class TestPipelineConfigSchema:
     def test_non_positive_lag_period_raises(self):
         """Negative: lag periods must be positive ints."""
         raw = _minimal_raw()
-        raw["features"] = {"lags": {"enabled": True, "periods": [0, 24]}}
+        raw["features"] = {"target": {"lag": {"enabled": True, "periods": [0, 24]}}}
         with pytest.raises(ValidationError):
             PipelineConfig.model_validate(raw)
 
     def test_invalid_weather_location_raises(self):
         """Negative: empty or uppercase location names fail validation."""
         raw = _minimal_raw()
-        raw["features"] = {"weather": {"enabled": True, "locations": ["Warsaw"]}}
+        raw["features"] = {
+            "weather": {"level": {"enabled": True}, "locations": ["Warsaw"]}
+        }
         with pytest.raises(ValidationError):
             PipelineConfig.model_validate(raw)
 
@@ -229,25 +228,75 @@ class TestPipelineConfigSchema:
 
 
 # ---------------------------------------------------------------------------
-# LagsConfig
+# features.target (lag / rolling / derivative leaves)
 # ---------------------------------------------------------------------------
-class TestLagsConfig:
+class TestTargetLeaves:
     def test_rolling_windows_default(self):
         """Positive: rolling windows default to [24, 168] when omitted."""
         cfg = PipelineConfig.model_validate(_minimal_raw())
-        assert cfg.features.lags.rolling_windows == [24, 168]
+        assert cfg.features.target.rolling.windows == [24, 168]
 
     def test_periods_deduped_and_sorted(self):
         """Positive: duplicate/unsorted periods normalize to unique sorted."""
         raw = _minimal_raw()
-        raw["features"] = {"lags": {"enabled": True, "periods": [168, 24, 24, 1]}}
+        raw["features"] = {
+            "target": {"lag": {"enabled": True, "periods": [168, 24, 24, 1]}}
+        }
         cfg = PipelineConfig.model_validate(raw)
-        assert cfg.features.lags.periods == [1, 24, 168]
+        assert cfg.features.target.lag.periods == [1, 24, 168]
 
     def test_non_positive_rolling_window_raises(self):
         """Negative: rolling windows must be positive ints."""
         raw = _minimal_raw()
-        raw["features"] = {"lags": {"enabled": True, "rolling_windows": [0, 24]}}
+        raw["features"] = {"target": {"rolling": {"windows": [0, 24]}}}
+        with pytest.raises(ValidationError):
+            PipelineConfig.model_validate(raw)
+
+    def test_every_leaf_disabled_by_default(self):
+        """Positive: a minimal config enables no feature leaf."""
+        features = PipelineConfig.model_validate(_minimal_raw()).features
+        leaves = [
+            features.calendar.basic,
+            features.calendar.holiday_adjacent,
+            features.weather.level,
+            features.weather.derivative,
+            features.target.lag,
+            features.target.rolling,
+            features.target.derivative,
+            *features.external.leaves().values(),
+        ]
+        assert not any(leaf.enabled for leaf in leaves)
+
+
+class TestLegacyFeatureKeys:
+    """Removed block keys fail at load and name their place in the tree."""
+
+    @pytest.mark.parametrize(
+        ("key", "hint"),
+        [
+            ("lags", "features.target.lag"),
+            ("derivatives", "features.target.derivative"),
+            ("generation_mix", "features.external.generation"),
+            ("cross_border_flows", "features.external.cross_border"),
+            ("availability_lags", "availability_lag_hours"),
+        ],
+    )
+    def test_legacy_key_rejected_with_hint(self, key, hint):
+        """Negative: the old key raises with a pointer to the new leaf."""
+        raw = _minimal_raw()
+        raw["features"] = {key: {}}
+        with pytest.raises(ValidationError, match=hint):
+            PipelineConfig.model_validate(raw)
+
+    def test_legacy_include_load_rejected_with_hint(self):
+        """Negative: data.entsoe.include_load points to external.load."""
+        with pytest.raises(ValidationError, match="features.external.load"):
+            EntsoeConfig.model_validate({"include_load": True})
+
+    def test_calendar_include_rejected(self):
+        """Negative: calendar columns are chosen by family, not include lists."""
+        raw = _minimal_raw()
+        raw["features"] = {"calendar": {"include": ["hour"]}}
         with pytest.raises(ValidationError):
             PipelineConfig.model_validate(raw)
 
@@ -258,35 +307,40 @@ class TestLagsConfig:
 class TestFeatureSelection:
     """``features.select`` — train-time column subset."""
 
-    def test_groups_only_validates(self):
-        """Positive: a groups-only selection validates."""
-        sel = FeatureSelection(groups=["calendar", "lags"])
-        assert sel.groups == ["calendar", "lags"]
+    def test_families_only_validates(self):
+        """Positive: a families-only selection validates."""
+        sel = FeatureSelection(families=["calendar.basic", "target.lag"])
+        assert sel.families == ["calendar.basic", "target.lag"]
         assert sel.columns == []
 
     def test_columns_only_validates(self):
         """Positive: an explicit column list validates."""
         sel = FeatureSelection(columns=["hour", "price_diff_1"])
         assert sel.columns == ["hour", "price_diff_1"]
-        assert sel.groups == []
+        assert sel.families == []
 
-    def test_groups_and_columns_combine(self):
-        """Positive: groups (union) and explicit columns may be combined."""
-        sel = FeatureSelection(groups=["calendar"], columns=["load_mw_lag1h"])
-        assert sel.groups == ["calendar"]
+    def test_families_and_columns_combine(self):
+        """Positive: families (union) and explicit columns may be combined."""
+        sel = FeatureSelection(families=["calendar.basic"], columns=["load_mw_lag1h"])
+        assert sel.families == ["calendar.basic"]
         assert sel.columns == ["load_mw_lag1h"]
 
     def test_empty_selection_raises(self):
         """Negative: an explicit selection must pick at least one thing."""
         with pytest.raises(ValidationError, match="features.select"):
-            FeatureSelection(groups=[], columns=[])
+            FeatureSelection(families=[], columns=[])
+
+    def test_legacy_groups_key_rejected_with_hint(self):
+        """Negative: ``groups`` fails at load and points to ``families``."""
+        with pytest.raises(ValidationError, match="features.select.families"):
+            FeatureSelection.model_validate({"groups": ["calendar"]})
 
     @pytest.mark.parametrize(
         "raw",
         [
-            {"groups": [""]},
+            {"families": [""]},
             {"columns": ["   "]},
-            {"groups": ["calendar"], "columns": [""]},
+            {"families": ["calendar.basic"], "columns": [""]},
         ],
     )
     def test_blank_entry_raises(self, raw):
@@ -302,10 +356,10 @@ class TestFeatureSelection:
     def test_select_inside_pipeline_config(self):
         """Positive: features.select parses as a nested model."""
         raw = _minimal_raw()
-        raw["features"] = {"select": {"groups": ["calendar"]}}
+        raw["features"] = {"select": {"families": ["calendar.basic"]}}
         cfg = PipelineConfig.model_validate(raw)
         assert cfg.features.select is not None
-        assert cfg.features.select.groups == ["calendar"]
+        assert cfg.features.select.families == ["calendar.basic"]
 
 
 class TestDataConfigSupersetDir:
@@ -353,81 +407,38 @@ class TestTemporalStrategy:
             TemporalConfig(strategy="one_step")
 
 
-class TestCrossBorderFlowsConfig:
-    """``features.cross_border_flows.neighbours`` (EXP-006)."""
+class TestExternalCrossBorderConfig:
+    """``features.external.cross_border`` (EXP-006)."""
 
     def test_defaults(self):
         """Positive: disabled by default with the plan's ENTSO-E zones."""
-        cfg = CrossBorderFlowsConfig()
+        cfg = ExternalCrossBorderConfig()
         assert cfg.enabled is False
         assert set(cfg.neighbours) == {"DE_LU", "CZ", "SK", "LT", "SE_4"}
+        assert cfg.availability_lag_hours == 1
 
     def test_neighbours_deduped_and_sorted(self):
         """Positive: duplicates collapse and order normalises (mirror of sources)."""
-        cfg = CrossBorderFlowsConfig(neighbours=["SK", "CZ", "SK"])
+        cfg = ExternalCrossBorderConfig(neighbours=["SK", "CZ", "SK"])
         assert cfg.neighbours == ["CZ", "SK"]
+        assert cfg.raw_columns() == ["flow_cz_mw", "flow_sk_mw"]
 
     def test_unknown_zone_raises(self):
         """Negative: an ENTSO-E area typo fails at load."""
         with pytest.raises(ValidationError):
-            CrossBorderFlowsConfig(neighbours=["DE_LU", "XX"])
+            ExternalCrossBorderConfig(neighbours=["DE_LU", "XX"])
 
 
 # ---------------------------------------------------------------------------
-# availability_lags × cross-border flows (EXP-006)
+# features.weather.derivative (EXP-011)
 # ---------------------------------------------------------------------------
-class TestAvailabilityLagsFlows:
-    """Flow columns obey the same availability-lag contract as generation."""
-
-    def test_flow_key_accepted(self):
-        """Positive: a known flow column may declare its publication lag."""
-        raw = _minimal_raw()
-        raw["features"] = {"availability_lags": {"flow_de_lu_mw": 1}}
-        cfg = PipelineConfig.model_validate(raw)
-        assert cfg.features.availability_lags["flow_de_lu_mw"] == 1
-
-    def test_unknown_flow_zone_raises(self):
-        """Negative: a flow-zone typo is still rejected at load."""
-        raw = _minimal_raw()
-        raw["features"] = {"availability_lags": {"flow_xx_mw": 1}}
-        with pytest.raises(ValidationError, match="availability_lags"):
-            PipelineConfig.model_validate(raw)
-
-    def test_enabled_flows_require_lag_entries(self):
-        """Negative: enabled flows without lag entries fail at load."""
-        raw = _minimal_raw()
-        raw["features"] = {"cross_border_flows": {"enabled": True}}
-        with pytest.raises(ValidationError, match="cross_border_flows"):
-            PipelineConfig.model_validate(raw)
-
-    def test_enabled_flows_with_entries_validate(self):
-        """Positive: one lag entry per enabled neighbour is accepted."""
-        raw = _minimal_raw()
-        raw["features"] = {
-            "cross_border_flows": {"enabled": True, "neighbours": ["CZ"]},
-            "availability_lags": {"flow_cz_mw": 1},
-        }
-        cfg = PipelineConfig.model_validate(raw)
-        assert cfg.features.cross_border_flows.enabled is True
-        assert cfg.features.availability_lags["flow_cz_mw"] == 1
-
-    def test_disabled_flows_impose_no_requirement(self):
-        """Positive: flows off (default) need no availability_lags entries."""
-        cfg = PipelineConfig.model_validate(_minimal_raw())
-        assert cfg.features.cross_border_flows.enabled is False
-        assert cfg.features.availability_lags == {}
-
-
-# ---------------------------------------------------------------------------
-# features.weather.derivatives (EXP-011)
-# ---------------------------------------------------------------------------
-class TestWeatherDerivatives:
-    """``features.weather.derivatives`` — weather-derivative controls."""
+class TestWeatherDerivative:
+    """``features.weather.derivative`` — weather-derivative leaf."""
 
     def test_defaults_are_inert(self):
-        """Positive: disabled by default with the plan's default block."""
+        """Positive: disabled by default with the plan's default leaf."""
         cfg = PipelineConfig.model_validate(_minimal_raw())
-        wd = cfg.features.weather.derivatives
+        wd = cfg.features.weather.derivative
         assert wd.enabled is False
         assert wd.variables == ["wind_speed_100m"]
         assert wd.order == [1]
@@ -438,13 +449,20 @@ class TestWeatherDerivatives:
         raw = _minimal_raw()
         raw["features"] = {
             "weather": {
-                "enabled": True,
                 "variables": ["temperature_2m", "wind_speed_100m"],
-                "derivatives": {"enabled": True, "variables": ["wind_speed_100m"]},
+                "level": {"enabled": True},
+                "derivative": {"enabled": True, "variables": ["wind_speed_100m"]},
             }
         }
         cfg = PipelineConfig.model_validate(raw)
-        assert cfg.features.weather.derivatives.enabled is True
+        assert cfg.features.weather.derivative.enabled is True
+
+    def test_requires_level(self):
+        """Negative: a derivative without its level columns fails at load."""
+        raw = _minimal_raw()
+        raw["features"] = {"weather": {"derivative": {"enabled": True}}}
+        with pytest.raises(ValidationError, match="weather.level"):
+            PipelineConfig.model_validate(raw)
 
     def test_variable_outside_weather_variables_raises(self):
         """Negative: a derivative over an unconfigured variable fails at load."""
@@ -452,60 +470,30 @@ class TestWeatherDerivatives:
         raw["features"] = {
             "weather": {
                 "variables": ["temperature_2m"],
-                "derivatives": {"enabled": True, "variables": ["wind_speed_100m"]},
+                "level": {"enabled": True},
+                "derivative": {"enabled": True, "variables": ["wind_speed_100m"]},
             }
         }
-        with pytest.raises(ValidationError, match="derivatives"):
+        with pytest.raises(ValidationError, match="derivative.variables"):
             PipelineConfig.model_validate(raw)
 
-    def test_disabled_block_ignores_subset(self):
-        """Positive: derivatives off ⇒ narrowed weather.variables still loads."""
+    def test_disabled_leaf_ignores_subset(self):
+        """Positive: derivative off ⇒ narrowed weather.variables still loads."""
         raw = _minimal_raw()
         raw["features"] = {
             "weather": {
                 "variables": ["temperature_2m"],
-                "derivatives": {"enabled": False, "variables": ["wind_speed_100m"]},
+                "derivative": {"enabled": False, "variables": ["wind_speed_100m"]},
             }
         }
         cfg = PipelineConfig.model_validate(raw)
-        assert cfg.features.weather.derivatives.enabled is False
+        assert cfg.features.weather.derivative.enabled is False
 
-    @pytest.mark.parametrize("field", [{"smooth_window": 0}, {"order": [0]}])
+    @pytest.mark.parametrize("field", [{"smooth_windows": [0]}, {"order": [0]}])
     def test_non_positive_values_raise(self, field):
-        """Negative: smooth_window and order must be positive ints."""
+        """Negative: smooth_windows and order must be positive ints."""
         raw = _minimal_raw()
-        raw["features"] = {"weather": {"derivatives": field}}
-        with pytest.raises(ValidationError):
-            PipelineConfig.model_validate(raw)
-
-
-# ---------------------------------------------------------------------------
-# calendar.include + is_long_weekend (EXP-007)
-# ---------------------------------------------------------------------------
-class TestCalendarInclude:
-    """``CalendarFeature`` vocabulary and the config-driven include gate."""
-
-    def test_is_long_weekend_in_vocabulary(self):
-        """Contract: the CalendarFeature Literal admits is_long_weekend."""
-        assert "is_long_weekend" in get_args(CalendarFeature)
-
-    def test_default_include_omits_unimplemented_feature(self):
-        """Positive: the default list holds only implemented features."""
-        cfg = PipelineConfig.model_validate(_minimal_raw())
-        assert "is_long_weekend" not in cfg.features.calendar.include
-        assert "hour" in cfg.features.calendar.include
-
-    def test_is_long_weekend_rejected_until_ws3(self):
-        """Negative: listing the unimplemented feature fails at load."""
-        raw = _minimal_raw()
-        raw["features"] = {"calendar": {"include": ["hour", "is_long_weekend"]}}
-        with pytest.raises(ValidationError, match="WS3"):
-            PipelineConfig.model_validate(raw)
-
-    def test_unknown_calendar_feature_raises(self):
-        """Negative: a typo in include still fails at load."""
-        raw = _minimal_raw()
-        raw["features"] = {"calendar": {"include": ["is_long_weekendx"]}}
+        raw["features"] = {"weather": {"derivative": field}}
         with pytest.raises(ValidationError):
             PipelineConfig.model_validate(raw)
 

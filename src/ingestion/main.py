@@ -61,7 +61,9 @@ def main():
     # the source-consistency gate below can reject real/synthetic mixes.
     try:
         logger.info("Attempting ENTSO-E data download")
-        df = download_entsoe_data(cfg.data.entsoe)
+        df = download_entsoe_data(
+            cfg.data.entsoe, include_load=cfg.features.external.load.enabled
+        )
         logger.info("Downloaded %s rows from ENTSO-E", f"{len(df):,}")
         entsoe_source = SOURCE_ENTSOE
     except InvalidBiddingZoneError:
@@ -89,7 +91,7 @@ def main():
         # (ingest_generation_mix); generating it here too would duplicate
         # {source}_mw on the merge (wind_mw_x / wind_mw_y suffixes).
         df = generate_synthetic_data(
-            include_load=cfg.data.entsoe.include_load,
+            include_load=cfg.features.external.load.enabled,
         )
         logger.info("Generated %s synthetic rows", f"{len(df):,}")
         entsoe_source = SOURCE_SYNTHETIC
@@ -123,13 +125,13 @@ def main():
     # columns are aligned to their availability lag by the featurise
     # stage — they never become features unlagged.
     run_sources = {"entsoe": entsoe_source}
-    if cfg.features.generation_mix.enabled:
+    if cfg.features.external.generation.enabled:
         logger.info(
             "Fetching generation mix for sources: %s",
-            cfg.features.generation_mix.sources,
+            cfg.features.external.generation.sources,
         )
         generation_df, generation_source = ingest_generation_mix(
-            cfg.features.generation_mix,
+            cfg.features.external.generation,
             cfg.data.entsoe,
             raw_path,
             df["timestamp"].min(),
@@ -140,7 +142,7 @@ def main():
         )
         run_sources["entsoe/generation"] = generation_source
     else:
-        logger.debug("Generation mix disabled — skipping generation ingest")
+        logger.debug("external.generation disabled — skipping generation ingest")
 
     # Validate
     logger.debug("Data columns: %s", list(df.columns))
@@ -177,7 +179,7 @@ def main():
                 "generation source the ENTSO-E data does not cover, or a gap "
                 "longer than max_gap_periods spanning the whole range). Fix "
                 "the source coverage or drop the column from "
-                "features.generation_mix.sources."
+                "features.external.generation.sources."
             )
         n_dropped = before - len(df)
         if n_dropped > 0:
@@ -218,7 +220,7 @@ def main():
     # all network I/O; featurise later reads the cache strictly offline.
     # The range comes from the frame just downloaded and validated, so
     # weather exactly covers the price data.
-    if cfg.features.weather.enabled:
+    if cfg.features.weather.acquired:
         logger.info(
             "Fetching weather for locations: %s", cfg.features.weather.locations
         )
@@ -232,7 +234,7 @@ def main():
             {f"weather/{loc}": src for loc, src in weather_sources.items()}
         )
     else:
-        logger.debug("Weather features disabled — skipping weather ingest")
+        logger.debug("weather.level disabled — skipping weather ingest")
 
     # Source-consistency gate: all-synthetic runs are a
     # valid offline mode; any real+synthetic mix poisons training and is

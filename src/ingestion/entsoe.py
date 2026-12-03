@@ -8,8 +8,9 @@ no API key is available.
 Generation mix — deployment-leakage note: the actual
 generation per type is only published with a real-time lag (~1h). The
 raw ``{source}_mw`` columns stored here are therefore **aligned to
-their availability** by the featurise stage (``features.availability_lags``
-→ ``{source}_mw_lag{L}h``) before they can become model features; the
+their availability** by the featurise stage (the ``availability_lag_hours``
+of ``features.external.generation`` → ``{source}_mw_lag{L}h``) before they
+can become model features; the
 raw current-hour values never reach the feature superset.
 
 TODO: download the ENTSO-E day-ahead generation *forecast* as an alternative
@@ -27,7 +28,7 @@ import numpy as np
 import pandas as pd
 from entsoe import EntsoePandasClient as EntsoeClient
 
-from src.config.models import EntsoeConfig, GenerationMixConfig
+from src.config.models import EntsoeConfig, ExternalGenerationConfig
 from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC, save_raw_data
 
 # Stable module name (not `__name__` — under `python -m` it is `"__main__"`
@@ -361,7 +362,7 @@ def generate_synthetic_data(
         # Synthetic actual load (MW): strong daily/weekly seasonality plus
         # noise, loosely correlated with the price seasonality. Keeps the
         # synthetic fallback schema-compatible with real ENTSO-E downloads
-        # made with data.entsoe.include_load: true.
+        # made with features.external.load.enabled: true.
         load = (
             10000.0
             + 3000.0 * np.sin(2 * np.pi * time_steps / 24)
@@ -384,7 +385,9 @@ def generate_synthetic_data(
     return df
 
 
-def download_entsoe_data(entsoe: EntsoeConfig) -> pd.DataFrame:
+def download_entsoe_data(
+    entsoe: EntsoeConfig, *, include_load: bool = True
+) -> pd.DataFrame:
     """Download day-ahead prices and actual load from ENTSO-E.
 
     Uses the entsoe-py client to fetch data for the configured bidding zone
@@ -393,13 +396,14 @@ def download_entsoe_data(entsoe: EntsoeConfig) -> pd.DataFrame:
     (Docker secret file) inside containers.
 
     Args:
-        entsoe: ``EntsoeConfig`` with ``bidding_zone``, ``start_date``,
-            and ``include_load``.
+        entsoe: ``EntsoeConfig`` with ``bidding_zone`` and ``start_date``.
+        include_load: Also download actual load as ``load_mw`` (ingest
+            passes ``features.external.load.enabled``).
 
     Returns:
         A DataFrame with ``timestamp`` (tz-aware UTC) and ``price_eur_mwh``
         (float) columns, plus ``load_mw`` (float) when ``include_load``
-        is true (the default).
+        is true.
 
     Raises:
         InvalidBiddingZoneError: If ``bidding_zone`` is not a known
@@ -463,7 +467,7 @@ def download_entsoe_data(entsoe: EntsoeConfig) -> pd.DataFrame:
 
     # Download actual load and merge it as a load_mw column. Gated by
     # include_load.
-    if entsoe.include_load:
+    if include_load:
         logger.debug("Downloading ENTSO-E actual load for zone %s", bidding_zone)
         try:
             load = _normalize_load_series(
@@ -736,7 +740,7 @@ def _write_generation_cache(
 
 
 def ingest_generation_mix(
-    generation: GenerationMixConfig,
+    generation: ExternalGenerationConfig,
     entsoe: EntsoeConfig,
     raw_dir: str | Path,
     start: pd.Timestamp,
@@ -751,7 +755,7 @@ def ingest_generation_mix(
     on the run's overall source consistency).
 
     Args:
-        generation: ``GenerationMixConfig`` with the configured sources.
+        generation: ``ExternalGenerationConfig`` with the configured sources.
         entsoe: ``EntsoeConfig`` with bidding zone and start date.
         raw_dir: Project raw-data directory (cache lives under
             ``<raw_dir>/entsoe/generation/``).

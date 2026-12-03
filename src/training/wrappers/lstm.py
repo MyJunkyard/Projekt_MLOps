@@ -231,7 +231,7 @@ class LSTMRegressor:
         y: npt.ArrayLike,
         *,
         timestamps: pd.Series | None = None,
-        feature_groups: Mapping[str, str] | None = None,
+        feature_availability: Mapping[str, str] | None = None,
         X_val: npt.ArrayLike | None = None,
         y_val: npt.ArrayLike | None = None,
         val_timestamps: pd.Series | None = None,
@@ -242,7 +242,7 @@ class LSTMRegressor:
             X: Training features, time-ordered.
             y: Training target.
             timestamps: Row timestamps (``None`` = consecutive steps).
-            feature_groups: Unused (the LSTM treats all inputs alike).
+            feature_availability: Unused (the LSTM treats all inputs alike).
             X_val: Validation features (enables val loss + early stopping).
             y_val: Validation target.
             val_timestamps: Validation timestamps.

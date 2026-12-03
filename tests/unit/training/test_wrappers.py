@@ -14,7 +14,7 @@ import cloudpickle
 import numpy as np
 import pytest
 
-from src.training.sequence import feature_groups, predict_sequence
+from src.training.sequence import feature_availability, predict_sequence
 
 FEATURES = [
     "hour",
@@ -29,21 +29,21 @@ TARGET = "price_eur_mwh"
 
 @pytest.fixture
 def split_frame(sample_superset_frame):
-    """Clean frame + train/val/test masks + feature groups."""
+    """Clean frame + train/val/test masks + feature availability."""
     frame, schema = sample_superset_frame
     clean = frame.dropna(subset=[*FEATURES, TARGET]).reset_index(drop=True)
     pos = np.arange(len(clean))
     masks = (pos < 400, (pos >= 400) & (pos < 500), pos >= 500)
-    return clean, masks, feature_groups(schema, FEATURES)
+    return clean, masks, feature_availability(schema, FEATURES)
 
 
-def _fit(model, clean, masks, groups):
+def _fit(model, clean, masks, availability):
     train, val, _ = masks
     return model.fit(
         clean.loc[train, FEATURES],
         clean.loc[train, TARGET],
         timestamps=clean.loc[train, "timestamp"],
-        feature_groups=groups,
+        feature_availability=availability,
         X_val=clean.loc[val, FEATURES],
         y_val=clean.loc[val, TARGET],
         val_timestamps=clean.loc[val, "timestamp"],
@@ -109,16 +109,16 @@ class TestLSTMRegressor:
 
     def test_fit_predict_finite_one_per_row(self, split_frame):
         """Positive: history warms the windows up — no NaN rows."""
-        clean, masks, groups = split_frame
-        model = _fit(self._model(), clean, masks, groups)
+        clean, masks, availability = split_frame
+        model = _fit(self._model(), clean, masks, availability)
         preds = predict_sequence(model, clean, masks[2], FEATURES, TARGET)
         assert preds.shape == (int(masks[2].sum()),)
         assert np.isfinite(preds).all()
 
     def test_history_records_train_and_val_loss(self, split_frame):
         """Positive: per-epoch losses for the loss-curve artifact."""
-        clean, masks, groups = split_frame
-        model = _fit(self._model(), clean, masks, groups)
+        clean, masks, availability = split_frame
+        model = _fit(self._model(), clean, masks, availability)
         assert 1 <= len(model.training_history_) <= 2
         entry = model.training_history_[0]
         assert {"iteration", "loss", "val_loss"} <= set(entry)
@@ -126,15 +126,15 @@ class TestLSTMRegressor:
 
     def test_predict_without_history_raises(self, split_frame):
         """Negative: a bare predict (pyfunc / serving) is refused."""
-        clean, masks, groups = split_frame
-        model = _fit(self._model(max_epochs=1), clean, masks, groups)
+        clean, masks, availability = split_frame
+        model = _fit(self._model(max_epochs=1), clean, masks, availability)
         with pytest.raises(ValueError, match="history"):
             model.predict(clean.loc[masks[2], FEATURES])
 
     def test_cloudpickle_round_trip(self, split_frame):
         """Positive: weights survive pickling; trainer is not pickled."""
-        clean, masks, groups = split_frame
-        model = _fit(self._model(max_epochs=1), clean, masks, groups)
+        clean, masks, availability = split_frame
+        model = _fit(self._model(max_epochs=1), clean, masks, availability)
         before = predict_sequence(model, clean, masks[2], FEATURES, TARGET)
         restored = cloudpickle.loads(cloudpickle.dumps(model))
         after = predict_sequence(restored, clean, masks[2], FEATURES, TARGET)
@@ -166,8 +166,8 @@ class TestTFTRegressor:
 
     @pytest.fixture
     def fitted(self, split_frame):
-        clean, masks, groups = split_frame
-        return _fit(self._model(), clean, masks, groups), split_frame
+        clean, masks, availability = split_frame
+        return _fit(self._model(), clean, masks, availability), split_frame
 
     def test_flags_and_params(self):
         """Positive: sequence + native flags; sklearn-style params."""
@@ -240,8 +240,8 @@ class TestTFTRegressor:
 
     def test_gap_in_data_handled(self, split_frame):
         """Positive: the fixture's 3-hour gap does not break windows."""
-        clean, masks, groups = split_frame
+        clean, masks, availability = split_frame
         assert (clean["timestamp"].diff().dt.total_seconds() > 3600).any()
-        model = _fit(self._model(), clean, masks, groups)
+        model = _fit(self._model(), clean, masks, availability)
         preds = predict_sequence(model, clean, masks[1], FEATURES, TARGET)
         assert np.isfinite(preds).all()

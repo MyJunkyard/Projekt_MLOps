@@ -1,7 +1,8 @@
 """Unit tests for lag/rolling features and their orchestration.
 
 Covers ``features.lags`` (pure helpers), ``features.main.build_features``
-(the pre-split orchestration), and the no-leakage ordering guarantee:
+(target lag/rolling leaves and the weather level leaf)
+— the pre-split orchestration — and the no-leakage ordering guarantee:
 lags/rollings are computed on the full frame before the train/val/test
 split, so split-boundary rows carry values from preceding actuals.
 """
@@ -30,7 +31,7 @@ def _hourly_frame(n=300, start="2023-06-01"):
 
 
 def _lags_only_config(periods=(1, 24), windows=(24, 168)):
-    """Minimal valid config with only the lags group enabled."""
+    """Minimal valid config with only the target lag/rolling leaves enabled."""
     return PipelineConfig.model_validate(
         {
             "data": {
@@ -39,10 +40,9 @@ def _lags_only_config(periods=(1, 24), windows=(24, 168)):
                 "val_end": "2023-06-08",
             },
             "features": {
-                "lags": {
-                    "enabled": True,
-                    "periods": list(periods),
-                    "rolling_windows": list(windows),
+                "target": {
+                    "lag": {"enabled": True, "periods": list(periods)},
+                    "rolling": {"enabled": True, "windows": list(windows)},
                 }
             },
             "model": {"type": "sklearn.dummy.DummyRegressor"},
@@ -170,8 +170,9 @@ class TestAddRollingFeatures:
 
 class TestBuildFeatures:
     def test_lags_disabled_yields_no_lag_columns(self, sample_df, sample_config):
-        """Positive: ``lags.enabled: false`` leaves no lag/rolling columns."""
-        sample_config.features.lags.enabled = False
+        """Positive: disabled target lag/rolling leaves add no columns."""
+        sample_config.features.target.lag.enabled = False
+        sample_config.features.target.rolling.enabled = False
         result, schema = build_features(
             sample_df, sample_config.features, sample_config.data.target_col
         )
@@ -179,15 +180,15 @@ class TestBuildFeatures:
         assert not any(c.startswith("rolling_") for c in result.columns)
         # Schema metadata registry covers exactly the frame columns
         assert schema.assert_matches_dataframe(result) is None
-        assert not schema.select(group="lag")
-        assert not schema.select(group="rolling")
+        assert not schema.select(family="target.lag")
+        assert not schema.select(family="target.rolling")
 
     def test_lags_enabled_uses_configured_periods_and_windows(
         self, sample_df, sample_config
     ):
         """Positive: generated columns follow the config exactly."""
-        sample_config.features.lags.periods = [1, 48]
-        sample_config.features.lags.rolling_windows = [48]
+        sample_config.features.target.lag.periods = [1, 48]
+        sample_config.features.target.rolling.windows = [48]
         result, schema = build_features(
             sample_df, sample_config.features, sample_config.data.target_col
         )
@@ -197,8 +198,8 @@ class TestBuildFeatures:
         assert "rolling_std_48h" in result.columns
         assert "lag_24h" not in result.columns
         assert "rolling_mean_24h" not in result.columns
-        assert sorted(schema.select(group="lag")) == ["lag_1h", "lag_48h"]
-        assert sorted(schema.select(group="rolling")) == [
+        assert sorted(schema.select(family="target.lag")) == ["lag_1h", "lag_48h"]
+        assert sorted(schema.select(family="target.rolling")) == [
             "rolling_mean_48h",
             "rolling_std_48h",
         ]
@@ -233,7 +234,7 @@ class TestBuildFeatures:
     def test_empty_frame_raises_actionable_error(self, sample_config):
         """Negative: lag history longer than the data fails fast, not silently."""
         tiny = _hourly_frame(n=5)
-        sample_config.features.lags.periods = [168]
+        sample_config.features.target.lag.periods = [168]
         with pytest.raises(ValueError, match="empty DataFrame"):
             build_features(tiny, sample_config.features, sample_config.data.target_col)
 
@@ -255,7 +256,7 @@ class TestBuildFeaturesWeather:
 
     def test_disabled_yields_no_weather_columns(self, sample_df, sample_config):
         """Positive: ``weather.enabled: false`` adds no weather columns."""
-        sample_config.features.weather.enabled = False
+        sample_config.features.weather.level.enabled = False
         weather = {"warsaw": _weather_frame()}
         result, _ = build_features(
             sample_df,
@@ -267,7 +268,7 @@ class TestBuildFeaturesWeather:
 
     def test_enabled_merges_location_suffixed_columns(self, sample_config):
         """Positive: enabled merge adds ``{location}__{variable}`` columns."""
-        sample_config.features.weather.enabled = True
+        sample_config.features.weather.level.enabled = True
         weather = {"warsaw": _weather_frame()}
         df = _hourly_frame(n=400)  # long enough for the configured windows
         result, schema = build_features(
@@ -278,14 +279,14 @@ class TestBuildFeaturesWeather:
         )
         assert "warsaw__temperature_2m" in result.columns
         assert "warsaw__wind_speed_100m" in result.columns
-        assert sorted(schema.select(group="weather")) == [
+        assert sorted(schema.select(family="weather.level")) == [
             "warsaw__temperature_2m",
             "warsaw__wind_speed_100m",
         ]
 
     def test_enabled_without_data_raises(self, sample_df, sample_config):
         """Negative: enabled flag with no weather frames fails fast."""
-        sample_config.features.weather.enabled = True
+        sample_config.features.weather.level.enabled = True
         with pytest.raises(ValueError, match="no weather data was supplied"):
             build_features(
                 sample_df, sample_config.features, sample_config.data.target_col
@@ -293,7 +294,7 @@ class TestBuildFeaturesWeather:
 
     def test_enabled_missing_location_raises(self, sample_df, sample_config):
         """Negative: enabled flag with a location frame missing fails fast."""
-        sample_config.features.weather.enabled = True
+        sample_config.features.weather.level.enabled = True
         sample_config.features.weather.locations = ["warsaw", "krakow"]
         with pytest.raises(ValueError, match="krakow"):
             build_features(

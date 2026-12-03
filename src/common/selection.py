@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.common.schema import FeatureSchema
+from src.common.schema import ColumnRole, FeatureSchema
 from src.common.superset import (
     SupersetManifest,
     compute_materialisation_hash,
@@ -31,25 +31,20 @@ MODULE_LOGGER_NAME = "src.common.selection"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 __all__ = [
-    "GROUP_ALIASES",
     "drop_selected_nan_rows",
     "open_superset",
     "resolve_selection",
 ]
-
-#: Group-name aliases so ``features.select.groups: [lags]`` matches the
-#: schema's finer-grained ``lag``/``rolling`` groups. Values are matched
-#: against ``ColumnSpec.group``.
-GROUP_ALIASES: dict[str, tuple[str, ...]] = {
-    "lags": ("lag", "rolling"),
-    "derivatives": ("derivative",),
-}
 
 
 def resolve_selection(
     schema: FeatureSchema, select: FeatureSelection | None
 ) -> list[str]:
     """Resolve ``features.select`` against the superset schema.
+
+    Families match ``ColumnSpec.family`` exactly (leaf names, no prefixes or
+    aliases): a family added to the superset later never joins an existing
+    selection.
 
     Args:
         schema: Schema of the materialised superset.
@@ -60,29 +55,27 @@ def resolve_selection(
         Selected feature column names in canonical (schema) order.
 
     Raises:
-        ValueError: If a requested group or column is absent from the
-            superset — e.g. a selection naming ``weather`` when the superset
-            was materialised with ``weather.enabled: false``. The message
-            lists what IS available so the fix is obvious.
+        ValueError: If a requested family or column is absent from the
+            superset — e.g. ``weather.level`` when the superset was
+            materialised with ``weather.level.enabled: false``. The message lists
+            what IS available so the fix is obvious.
     """
     available = schema.feature_names()
     if select is None:
         return available
 
     wanted: set[str] = set()
-    available_groups = {spec.group for spec in schema.columns.values()}
-    for group in select.groups:
-        targets = GROUP_ALIASES.get(group, (group,))
-        matched = [t for t in targets if t in available_groups]
-        if not matched:
+    available_families = schema.families()
+    for family in select.families:
+        if family not in available_families:
             raise ValueError(
-                f"features.select.groups: group '{group}' is not in the "
-                f"superset. Available groups: {sorted(available_groups)}. "
-                "Enable the feature block in params.yaml and re-run "
-                "`make featurise` to materialise it."
+                f"features.select.families: family '{family}' is not in the "
+                f"superset. Available families: {available_families}. "
+                "Families are matched exactly (leaf names from "
+                "src/common/families.py); if the family is right, enable its "
+                "feature block in params.yaml and re-run `make featurise`."
             )
-        for group_name in matched:
-            wanted.update(schema.select(group=group_name))
+        wanted.update(schema.select(role=ColumnRole.FEATURE, family=family))
 
     for column in select.columns:
         if column not in available:
@@ -148,7 +141,15 @@ def open_superset(cfg: PipelineConfig) -> tuple[pd.DataFrame, FeatureSchema]:
         _require_superset_file(paths.manifest, "manifest")
 
     frame = pd.read_parquet(paths.parquet)
-    schema = FeatureSchema.from_file(paths.schema)
+    try:
+        schema = FeatureSchema.from_file(paths.schema)
+    except ValueError as exc:  # JSONDecodeError and pydantic errors
+        raise ValueError(
+            f"Feature superset schema sidecar {paths.schema} cannot be read "
+            "with the current schema model (e.g. a sidecar written before "
+            "feature families replaced groups). Re-run `make featurise` "
+            f"(python -m src featurise) to re-materialise it. Cause: {exc}"
+        ) from exc
     schema.assert_matches_dataframe(frame)
 
     _warn_if_stale(cfg, read_manifest(paths))

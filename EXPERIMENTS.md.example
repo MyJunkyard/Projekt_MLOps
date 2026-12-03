@@ -10,12 +10,14 @@ series.
 
 ## Workflow
 
-1. Edit `params.yaml` for the experiment (with the WS0 superset in place, most
-   diffs are a `features.select` edit over one frozen superset — no
-   re-featurise needed).
-2. `make train` — logs a run with the flat experiment params
-   (`temporal_strategy`, `derivative_order`, `select_groups`,
-   `superset_groups`, …) as MLflow params.
+1. Edit `params.yaml` for the experiment. Most diffs are a
+   `features.select.families` edit over one frozen superset (families are the
+   exact leaf names of `src/common/families.py`, mirrored by the
+   `features.<area>.<leaf>` config tree) — no re-featurise needed.
+2. `make train` — logs a run whose params echo the config by dotted path
+   (`temporal.strategy`, `features.target.derivative.smooth_windows`,
+   `features.select.families`, `model.params.*`, …) plus run facts
+   (`superset_families`, `feature_families`, `n_features_known`, …).
 3. `make evaluate` — scores the champion on the test split; or
    `make evaluate RUN_ID=<id>` to score a specific run (e.g. one arm of a
    multi-arm experiment).
@@ -68,7 +70,7 @@ These apply across the notebook — read them before quoting any number.
 
 ## Series A — Feature ablation
 
-*Question: which feature groups add value?*
+*Question: which feature families add value?*
 
 ### EXP-001: Calendar features only
 

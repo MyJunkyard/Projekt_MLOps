@@ -39,12 +39,12 @@ class TestIngestToFeaturise:
         loaded = load_raw_data(str(raw_path))
         loaded = loaded.sort_values("timestamp").reset_index(drop=True)
 
-        if sample_config.features.calendar.enabled:
+        if sample_config.features.calendar.basic.enabled:
             holidays = _get_holiday_dates(loaded)
             loaded = add_calendar_features(loaded, holidays)
 
-        if sample_config.features.lags.enabled:
-            periods = sample_config.features.lags.periods
+        if sample_config.features.target.lag.enabled:
+            periods = sample_config.features.target.lag.periods
             loaded = add_lag_features(loaded, sample_config.data.target_col, periods)
 
         loaded = loaded.dropna().reset_index(drop=True)
@@ -121,16 +121,19 @@ class TestEntsoeToFeaturise:
         loaded = load_raw_data(str(raw_path))
         loaded = loaded.sort_values("timestamp").reset_index(drop=True)
 
-        if cfg.features.calendar.enabled:
-            holidays = _get_holiday_dates(loaded)
+        calendar = cfg.features.calendar
+        holidays = _get_holiday_dates(loaded)
+        if calendar.basic.enabled:
             loaded = add_calendar_features(loaded, holidays)
+        if calendar.holiday_adjacent.enabled:
             loaded = add_holiday_proximity_features(loaded, holidays)
 
-        if cfg.features.lags.enabled:
-            periods = cfg.features.lags.periods
-            loaded = add_lag_features(loaded, cfg.data.target_col, periods)
+        target = cfg.features.target
+        if target.lag.enabled:
+            loaded = add_lag_features(loaded, cfg.data.target_col, target.lag.periods)
+        if target.rolling.enabled:
             loaded = add_rolling_features(
-                loaded, cfg.data.target_col, cfg.features.lags.rolling_windows
+                loaded, cfg.data.target_col, target.rolling.windows
             )
 
         loaded = loaded.dropna().reset_index(drop=True)
@@ -202,7 +205,7 @@ class TestDailyFromHourly:
                     "entsoe": {"start_date": "2024-01-01"},
                 },
                 "temporal": {"resolution": "daily"},
-                "features": {"lags": {"enabled": True, "periods": [1]}},
+                "features": {"target": {"lag": {"enabled": True, "periods": [1]}}},
                 "model": {"type": "sklearn.dummy.DummyRegressor"},
             }
         )

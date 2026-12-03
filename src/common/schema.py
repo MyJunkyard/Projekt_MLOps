@@ -12,9 +12,15 @@ Design rules:
 
 - **Flat names stay opaque identifiers.** Nothing in this module
   interprets name structure; semantics live in the metadata fields
-  (``role``, ``group``, ``availability_lag_hours``, ``derived_from``).
-- **Strict leaf.** Imports only stdlib + pydantic — same layering as
-  ``config/models.py``; every package may depend on it.
+  (``role``, ``family``, ``availability``, ``availability_lag_hours``,
+  ``derived_from``).
+- **Families come from one registry.** ``family`` must be registered in
+  ``common/families.py``; ``availability`` is filled from the registry (an
+  explicit value must agree with it), so the selection unit and the
+  known-future/observed split can never drift apart per column.
+- **Strict leaf.** Imports only stdlib + pydantic (and the stdlib-only
+  family registry) — same layering as ``config/models.py``; every package
+  may depend on it.
 - **Drift guard.** :meth:`FeatureSchema.assert_matches_dataframe` pins
   the schema to the actual frame columns, so a block that adds a column
   without declaring it (or declares one it fails to add) fails fast.
@@ -27,11 +33,14 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
 
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from src.common.families import Availability, availability_of
 
 MODULE_LOGGER_NAME = "src.common.schema"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -52,10 +61,13 @@ class ColumnSpec(BaseModel):
     Attributes:
         name: Column name (the flat string used in the DataFrame).
         role: Semantic role (see :class:`ColumnRole`).
-        group: Feature family that produced the column (``"base"``,
-            ``"calendar"``, ``"lag"``, ``"rolling"``, ``"weather"``,
-            ``"generation"``, ``"availability_lag"``, ``"derivative"``,
-            ``"external"``, ...).
+        family: Registered family (``common/families.py``), e.g.
+            ``"calendar.basic"``, ``"target.lag"``, ``"external.load"``;
+            non-feature columns use ``"base"``, ``"target"`` or ``"meta"``.
+            The unit of ``features.select.families``.
+        availability: When the value is known relative to the forecast
+            origin. Filled from the family registry; ``None`` for
+            non-feature families.
         dtype: Pandas/numpy dtype string of the column values.
         availability_lag_hours: Real-time publication lag of the
             underlying measurement in hours (0 = current value known at
@@ -70,11 +82,36 @@ class ColumnSpec(BaseModel):
 
     name: str
     role: ColumnRole
-    group: str = "base"
+    family: str = "base"
+    availability: Availability | None = None
     dtype: str = "float64"
     availability_lag_hours: int = Field(default=0, ge=0)
     derived_from: list[str] = Field(default_factory=list)
     description: str = ""
+
+    @model_validator(mode="after")
+    def _availability_from_registry(self) -> "ColumnSpec":
+        """Fill ``availability`` from the family registry and check it.
+
+        Raises:
+            ValueError: If the family is unregistered, an explicit
+                availability disagrees with the registry, or a FEATURE
+                column sits in a non-feature family.
+        """
+        expected = availability_of(self.family)
+        if self.availability is None:
+            self.availability = expected
+        elif self.availability != expected:
+            raise ValueError(
+                f"column {self.name!r}: availability {self.availability!r} "
+                f"disagrees with family {self.family!r} ({expected!r})"
+            )
+        if self.role == ColumnRole.FEATURE and expected is None:
+            raise ValueError(
+                f"feature column {self.name!r} is in non-feature family "
+                f"{self.family!r} — declare it in a feature family"
+            )
+        return self
 
 
 class FeatureSchema(BaseModel):
@@ -108,13 +145,15 @@ class FeatureSchema(BaseModel):
     def select(
         self,
         role: ColumnRole | None = None,
-        group: str | None = None,
+        family: str | None = None,
+        availability: str | None = None,
     ) -> list[str]:
-        """Names matching the given role and/or group (AND semantics).
+        """Names matching the given role, family and availability (AND).
 
         Args:
             role: Restrict to this role (``None`` = any).
-            group: Restrict to this group (``None`` = any).
+            family: Restrict to this exact family (``None`` = any).
+            availability: Restrict to this availability (``None`` = any).
 
         Returns:
             Matching column names in canonical order.
@@ -123,8 +162,26 @@ class FeatureSchema(BaseModel):
             name
             for name, spec in self.columns.items()
             if (role is None or spec.role == role)
-            and (group is None or spec.group == group)
+            and (family is None or spec.family == family)
+            and (availability is None or spec.availability == availability)
         ]
+
+    def families(self, role: ColumnRole | None = ColumnRole.FEATURE) -> list[str]:
+        """Distinct families present, sorted.
+
+        Args:
+            role: Only count columns of this role (``None`` = any).
+
+        Returns:
+            Sorted family names.
+        """
+        return sorted(
+            {
+                spec.family
+                for spec in self.columns.values()
+                if role is None or spec.role == role
+            }
+        )
 
     # -- drift guard -------------------------------------------------------
 
@@ -221,45 +278,57 @@ def schema_from_dataframe(
     df: pd.DataFrame,
     *,
     target_col: str,
+    families: Mapping[str, str],
     timestamp_col: str = "timestamp",
     meta_cols: tuple[str, ...] = ("is_imputed",),
 ) -> FeatureSchema:
-    """Build a minimal schema for a frame with no engineered features.
+    """Build a schema for a hand-made frame (tests, bootstrapping).
 
-    Convenience for tests and for bootstrapping: declares the timestamp
-    identifier, the target, known meta columns, and treats every other
-    column as an ``external`` feature. Production feature groups always
-    declare their columns explicitly via blocks in
+    Declares the timestamp identifier, the target, known meta columns, and
+    every other column as a feature of the family given in ``families``.
+    Production frames are declared by the feature runners in
     ``features.main.build_features``.
 
     Args:
         df: The DataFrame to describe.
         target_col: Name of the target column.
+        families: ``{feature column: registered feature family}`` for every
+            column that is not the identifier, target or a meta column.
         timestamp_col: Name of the identifier column.
         meta_cols: Column names to declare as ``META`` when present.
 
     Returns:
         A :class:`FeatureSchema` covering exactly ``df.columns``.
+
+    Raises:
+        ValueError: If a feature column has no family in ``families`` (or
+            its family is not a registered feature family).
     """
     columns: dict[str, ColumnSpec] = {}
     columns[timestamp_col] = ColumnSpec(
         name=timestamp_col,
         role=ColumnRole.IDENTIFIER,
-        group="base",
+        family="base",
         dtype="datetime64[ns, UTC]",
     )
     columns[target_col] = ColumnSpec(
-        name=target_col, role=ColumnRole.TARGET, group="base", dtype="float64"
+        name=target_col, role=ColumnRole.TARGET, family="target", dtype="float64"
     )
     for col in meta_cols:
         if col in df.columns:
             columns[col] = ColumnSpec(
-                name=col, role=ColumnRole.META, group="imputation", dtype="bool"
+                name=col, role=ColumnRole.META, family="meta", dtype="bool"
             )
+    unmapped = [c for c in df.columns if c not in columns and c not in families]
+    if unmapped:
+        raise ValueError(
+            f"schema_from_dataframe: no family given for feature column(s) "
+            f"{unmapped}"
+        )
     for col in df.columns:
         if col not in columns:
             columns[col] = ColumnSpec(
-                name=col, role=ColumnRole.FEATURE, group="external"
+                name=col, role=ColumnRole.FEATURE, family=families[col]
             )
     return FeatureSchema(columns=columns)
 

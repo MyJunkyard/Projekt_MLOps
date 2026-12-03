@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.config.models import EntsoeConfig, GenerationMixConfig
+from src.config.models import EntsoeConfig, ExternalGenerationConfig
 from src.ingestion.entsoe import (
     InvalidBiddingZoneError,
     MissingApiKeyError,
@@ -245,7 +245,7 @@ class TestDownloadGenerationMix:
             pytest.raises(InvalidBiddingZoneError, match="bidding_zone.*PSE"),
         ):
             ingest_generation_mix(
-                GenerationMixConfig(enabled=True, sources=["wind"]),
+                ExternalGenerationConfig(enabled=True, sources=["wind"]),
                 bad,
                 tmp_path,
                 pd.Timestamp("2024-01-01", tz="UTC"),
@@ -267,7 +267,7 @@ class TestDownloadGenerationMix:
             pytest.raises(RuntimeError, match="allow_synthetic is false"),
         ):
             ingest_generation_mix(
-                GenerationMixConfig(enabled=True, sources=["wind"]),
+                ExternalGenerationConfig(enabled=True, sources=["wind"]),
                 cfg,
                 tmp_path,
                 pd.Timestamp("2024-01-01", tz="UTC"),
@@ -307,7 +307,7 @@ class TestDownloadGenerationMix:
         )
         with pytest.raises(RuntimeError, match="SYNTHETIC"):
             ingest_generation_mix(
-                GenerationMixConfig(enabled=True, sources=["wind"]),
+                ExternalGenerationConfig(enabled=True, sources=["wind"]),
                 cfg,
                 tmp_path,
                 pd.Timestamp("2024-01-01", tz="UTC"),
@@ -369,7 +369,7 @@ class TestIngestGenerationMix:
                 }
             )
             df, source = ingest_generation_mix(
-                GenerationMixConfig(enabled=True, sources=["wind"]),
+                ExternalGenerationConfig(enabled=True, sources=["wind"]),
                 _entsoe_cfg(),
                 tmp_path,
                 pd.Timestamp("2024-01-01", tz="UTC"),
@@ -402,7 +402,7 @@ class TestIngestGenerationMix:
             ) as mock_dl,
         ):
             ingest_generation_mix(
-                GenerationMixConfig(enabled=True, sources=["wind"]),
+                ExternalGenerationConfig(enabled=True, sources=["wind"]),
                 _entsoe_cfg(),
                 tmp_path,
                 pd.Timestamp("2024-01-01", tz="UTC"),
@@ -412,7 +412,7 @@ class TestIngestGenerationMix:
 
             # Second call: same range → cache hit, no new download
             df2, source2 = ingest_generation_mix(
-                GenerationMixConfig(enabled=True, sources=["wind"]),
+                ExternalGenerationConfig(enabled=True, sources=["wind"]),
                 _entsoe_cfg(),
                 tmp_path,
                 pd.Timestamp("2024-01-01", tz="UTC"),
@@ -426,7 +426,7 @@ class TestIngestGenerationMix:
         """Positive: a cache wider than the config returns only wanted cols.
 
         A stale cache written before a source was dropped (e.g. 'nuclear'
-        removed from ``features.generation_mix.sources``) must not leak its
+        removed from ``features.external.generation.sources``) must not leak its
         all-NaN column back into the frame — ``data.drop_long_gaps`` would
         then delete every row at ingest.
         """
@@ -448,7 +448,7 @@ class TestIngestGenerationMix:
         ):
             # First call writes the wider cache (sources listed as given).
             ingest_generation_mix(
-                GenerationMixConfig.model_validate(
+                ExternalGenerationConfig.model_validate(
                     {"enabled": True, "sources": ["wind", "nuclear"]}
                 ),
                 _entsoe_cfg(),
@@ -459,7 +459,7 @@ class TestIngestGenerationMix:
             # Second call with 'nuclear' dropped from the config: cache hit
             # must return only the configured columns.
             df, source = ingest_generation_mix(
-                GenerationMixConfig(enabled=True, sources=["wind"]),
+                ExternalGenerationConfig(enabled=True, sources=["wind"]),
                 _entsoe_cfg(),
                 tmp_path,
                 pd.Timestamp("2024-01-01", tz="UTC"),
@@ -481,14 +481,14 @@ class TestIngestGenerationMix:
         )
         with mock.patch.dict("os.environ", {}, clear=True):
             df, source = ingest_generation_mix(
-                GenerationMixConfig(enabled=True, sources=["wind", "solar"]),
+                ExternalGenerationConfig(enabled=True, sources=["wind", "solar"]),
                 cfg,
                 tmp_path,
                 pd.Timestamp("2024-01-01", tz="UTC"),
                 pd.Timestamp("2024-01-03", tz="UTC"),
             )
         assert source == "synthetic"
-        # Column order follows GenerationMixConfig.sources (sorted by validator)
+        # Column order follows ExternalGenerationConfig.sources (sorted by validator)
         assert list(df.columns) == ["timestamp", "solar_mw", "wind_mw"]
         manifest = json.loads(
             (tmp_path / "entsoe" / "generation" / "manifest.json").read_text()

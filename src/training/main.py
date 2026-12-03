@@ -61,7 +61,7 @@ from src.training.loader import (
 )
 from src.training.registry import log_to_mlflow
 from src.training.sequence import (
-    feature_groups,
+    feature_availability,
     is_native_horizon,
     predict_sequence,
     requires_context,
@@ -146,13 +146,13 @@ def _sequence_inputs(
     schema: FeatureSchema,
     feature_cols: list[str],
 ) -> SequenceInputs | None:
-    """Timestamps + feature groups for a context-requiring model, else None."""
+    """Timestamps + feature availability for a context-requiring model, else None."""
     if not requires_context(model):
         return None
     return SequenceInputs(
         timestamps=clean.loc[train_mask, "timestamp"],
         val_timestamps=clean.loc[val_mask, "timestamp"],
-        feature_groups=feature_groups(schema, feature_cols),
+        feature_availability=feature_availability(schema, feature_cols),
     )
 
 

@@ -1,7 +1,7 @@
 """common/superset.py — paths, manifest, and staleness for the feature superset.
 
 ``make featurise`` materialises ONE feature superset
-covering every enabled feature block, retaining warm-up NaNs. Training and
+covering every enabled feature leaf, retaining warm-up NaNs. Training and
 evaluation read it and apply a per-run ``features.select`` subset; neither
 stage may import the other, so the artifact contract lives here.
 
@@ -20,7 +20,7 @@ actionable error ("run ``make featurise``"), never a silent fallback — a
 half-materialised superset must not train a model on the wrong columns.
 
 ``materialisation_hash`` fingerprints the configuration that defines WHAT the
-superset contains (target, resolution, feature toggles and windows). It
+superset contains (target, resolution and the whole feature tree). It
 deliberately excludes ``features.select``: editing an experiment selection
 must not invalidate the cache. The full ``params.yaml`` hash is recorded as
 provenance (``training.registry`` logs it to MLflow alongside the run).
@@ -46,26 +46,11 @@ from src.common.hashing import (
     compute_sha256_file,
     get_git_commit_hash,
 )
+from src.common.schema import ColumnRole, FeatureSchema
 from src.config.models import FeatureSelection, PipelineConfig
 
 MODULE_LOGGER_NAME = "src.common.superset"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
-
-#: Keys of ``features`` that change the superset content. ``select`` is
-#: excluded on purpose (see module docstring). Note: the whole ``weather``
-#: block is hashed, including the unimplemented ``weather.derivatives``
-#: sub-block, so editing it marks the superset stale even though the content
-#: does not change. Rolling windows live under ``lags.rolling_windows``.
-#: TODO: WS3 - the weather derivatives will change the content once built.
-_MATERIALISATION_KEYS = (
-    "calendar",
-    "weather",
-    "generation_mix",
-    "cross_border_flows",
-    "availability_lags",
-    "lags",
-    "derivatives",
-)
 
 #: Legacy shared (not per-resolution) manifest file name.
 LEGACY_MANIFEST_NAME = "manifest.json"
@@ -110,6 +95,8 @@ class SupersetManifest(BaseModel):
         superset_sha256: Digest of the parquet file.
         raw_csv_sha256: Digest of the raw price CSV, when it exists.
         git_commit: Commit hash at materialisation time, or ``unknown``.
+        families: ``{feature family: number of columns}`` actually present
+            in the superset (from the schema sidecar) — what runs can select.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -124,6 +111,7 @@ class SupersetManifest(BaseModel):
     superset_sha256: str
     raw_csv_sha256: str | None = None
     git_commit: str
+    families: dict[str, int]
 
     @field_validator("resolution", "materialisation_hash", "params_hash")
     @classmethod
@@ -159,16 +147,14 @@ def superset_paths(cfg: PipelineConfig) -> SupersetPaths:
 def _content_view(cfg: PipelineConfig) -> dict[str, Any]:
     """The configuration subset that defines superset content.
 
-    Only ``features`` keys that add columns are included, plus the target and
-    resolution. ``features.select`` is excluded by design.
+    The whole feature tree (every area and leaf) plus the target and
+    resolution. ``features.select`` is excluded by design: it chooses what a
+    run trains on, not what the superset contains.
     """
-    features = cfg.features.model_dump()
     return {
         "target_col": cfg.data.target_col,
         "resolution": cfg.temporal.resolution,
-        "features": {
-            key: features.get(key) for key in _MATERIALISATION_KEYS if key in features
-        },
+        "features": cfg.features.model_dump(exclude={"select"}),
     }
 
 
@@ -176,8 +162,8 @@ def compute_materialisation_hash(cfg: PipelineConfig) -> str:
     """SHA256 over the content-defining configuration (staleness key).
 
     Stable across ``features.select`` edits so experiment iterations reuse the
-    cache; changes whenever a feature block, window, or the target/resolution
-    changes.
+    cache; changes whenever any feature leaf setting, or the
+    target/resolution, changes.
 
     Args:
         cfg: Loaded pipeline configuration.
@@ -219,6 +205,11 @@ def build_manifest(
         raise FileNotFoundError(f"superset schema sidecar not written: {paths.schema}")
 
     frame = pd.read_parquet(paths.parquet)
+    schema = FeatureSchema.from_file(paths.schema)
+    families = {
+        family: len(schema.select(role=ColumnRole.FEATURE, family=family))
+        for family in schema.families()
+    }
     raw_csv_digest: str | None = None
     if raw_csv_path is not None and Path(raw_csv_path).exists():
         raw_csv_digest = compute_sha256_file(raw_csv_path)
@@ -234,6 +225,7 @@ def build_manifest(
         superset_sha256=compute_sha256_file(paths.parquet),
         raw_csv_sha256=raw_csv_digest,
         git_commit=get_git_commit_hash(),
+        families=families,
     )
 
 
@@ -322,10 +314,13 @@ def selection_summary(select: FeatureSelection | None, feature_names: list[str])
 
     Returns:
         A one-line description such as
-        ``groups=[calendar,lags] -> 12 feature columns``.
+        ``families=[calendar.basic,target.lag] -> 12 feature columns``.
     """
     if select is None:
         return f"all superset features ({len(feature_names)} columns)"
-    groups = ",".join(select.groups) if select.groups else "-"
+    families = ",".join(select.families) if select.families else "-"
     columns = ",".join(select.columns) if select.columns else "-"
-    return f"groups=[{groups}] columns=[{columns}] -> {len(feature_names)} columns"
+    return (
+        f"families=[{families}] columns=[{columns}] -> "
+        f"{len(feature_names)} columns"
+    )

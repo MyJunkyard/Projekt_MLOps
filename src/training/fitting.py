@@ -11,7 +11,7 @@ xgboost         native ``xgb.train`` + ``evals``; fitted state re-attached to
 lightgbm        ``fit(eval_set=…, callbacks=[early_stopping, record_evaluation])``
 catboost        ``fit(eval_set=…, early_stopping_rounds=…)``
 sequence model  the wrapper's own val-loss early stopping (``fit`` gets the
-                val split + timestamps + feature groups)
+                val split + timestamps + feature availability)
 anything else   ``ValueError`` when early stopping is configured (fail loudly)
 ==============  ===============================================================
 
@@ -66,7 +66,7 @@ class SequenceInputs:
 
     timestamps: pd.Series
     val_timestamps: pd.Series
-    feature_groups: Mapping[str, str]
+    feature_availability: Mapping[str, str]
 
 
 def model_family(model: object) -> str:
@@ -123,7 +123,7 @@ def fit_model(
     if requires_context(model):
         if sequence_inputs is None:
             raise ValueError(
-                f"{type(model).__name__} needs timestamps and feature groups "
+                f"{type(model).__name__} needs timestamps and feature availability "
                 "(sequence_inputs) to fit"
             )
         if es_rounds is not None:
@@ -137,7 +137,7 @@ def fit_model(
             X_train,
             y_train,
             timestamps=sequence_inputs.timestamps,
-            feature_groups=sequence_inputs.feature_groups,
+            feature_availability=sequence_inputs.feature_availability,
             X_val=X_val,
             y_val=y_val,
             val_timestamps=sequence_inputs.val_timestamps,

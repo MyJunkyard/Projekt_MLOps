@@ -120,8 +120,14 @@ def sample_config() -> PipelineConfig:
                 "val_end": "2024-01-01",
             },
             "features": {
-                "calendar": {"enabled": True},
-                "lags": {"enabled": True, "periods": [1, 2, 24]},
+                "calendar": {
+                    "basic": {"enabled": True},
+                    "holiday_adjacent": {"enabled": True},
+                },
+                "target": {
+                    "lag": {"enabled": True, "periods": [1, 2, 24]},
+                    "rolling": {"enabled": True},
+                },
             },
             "model": {
                 "type": "sklearn.dummy.DummyRegressor",
@@ -145,23 +151,17 @@ def sample_config_stage2() -> PipelineConfig:
             },
             "features": {
                 "calendar": {
-                    "enabled": True,
-                    "include": [
-                        "hour",
-                        "day_of_week",
-                        "month",
-                        "week_of_year",
-                        "is_holiday",
-                        "is_workday",
-                        "days_to_next_holiday",
-                        "days_since_last_holiday",
-                    ],
+                    "basic": {"enabled": True},
+                    "holiday_adjacent": {"enabled": True},
                 },
-                "lags": {"enabled": True, "periods": [1, 2, 24]},
-                "derivatives": {
-                    "enabled": False,
-                    "order": [1, 2],
-                    "smooth_windows": [3],
+                "target": {
+                    "lag": {"enabled": True, "periods": [1, 2, 24]},
+                    "rolling": {"enabled": True},
+                    "derivative": {
+                        "enabled": False,
+                        "order": [1, 2],
+                        "smooth_windows": [3],
+                    },
                 },
             },
             "model": {
@@ -235,6 +235,20 @@ def holiday_dates() -> list:
     ]
 
 
+#: Families of the columns ``sample_df_with_features`` adds.
+SAMPLE_FEATURE_FAMILIES: dict[str, str] = {
+    "hour": "calendar.basic",
+    "day_of_week": "calendar.basic",
+    "month": "calendar.basic",
+    "week_of_year": "calendar.basic",
+    "is_holiday": "calendar.basic",
+    "is_workday": "calendar.basic",
+    "lag_1h": "target.lag",
+    "lag_2h": "target.lag",
+    "lag_24h": "target.lag",
+}
+
+
 @pytest.fixture
 def sample_df_with_features(sample_df: pd.DataFrame) -> pd.DataFrame:
     """sample_df augmented with calendar and lag features."""
@@ -295,11 +309,12 @@ def superset_dir(
     paths = superset_paths(sample_config)
     sample_df_with_features.to_parquet(paths.parquet, index=False)
 
-    # ``schema_from_dataframe`` declares the timestamp identifier, the target
-    # and every remaining column as an ``external`` feature — enough for
-    # selection tests, which care about roles, not the real group names.
+    # Feature columns get their real families, so selection tests resolve
+    # the same families a featurised superset would carry.
     schema = schema_from_dataframe(
-        sample_df_with_features, target_col=sample_config.data.target_col
+        sample_df_with_features,
+        target_col=sample_config.data.target_col,
+        families=SAMPLE_FEATURE_FAMILIES,
     )
     schema.save(paths.schema)
 
@@ -316,12 +331,12 @@ def superset_path(superset_dir: str, sample_config) -> str:
 
 
 # Column groups of the ``sample_superset_frame`` fixture, by schema group.
-_SUPERSET_FIXTURE_GROUPS: dict[str, list[str]] = {
-    "calendar": ["hour", "day_of_week", "month"],
-    "weather": ["warsaw__temperature_2m"],
-    "availability_lag": ["load_mw_lag1h"],
-    "lag": ["lag_1h", "lag_24h"],
-    "rolling": ["rolling_mean_24h"],
+_SUPERSET_FIXTURE_FAMILIES: dict[str, list[str]] = {
+    "calendar.basic": ["hour", "day_of_week", "month"],
+    "weather.level": ["warsaw__temperature_2m"],
+    "external.load": ["load_mw_lag1h"],
+    "target.lag": ["lag_1h", "lag_24h"],
+    "target.rolling": ["rolling_mean_24h"],
 }
 
 
@@ -340,7 +355,7 @@ def sample_superset_frame() -> tuple[pd.DataFrame, FeatureSchema]:
 
     Returns:
         ``(frame, schema)`` — the frame (``timestamp`` column, RangeIndex) and
-        a ``FeatureSchema`` whose groups match ``_SUPERSET_FIXTURE_GROUPS``.
+        a ``FeatureSchema`` whose families match ``_SUPERSET_FIXTURE_FAMILIES``.
     """
     rng = np.random.default_rng(7)
     n_rows = 600
@@ -377,15 +392,17 @@ def sample_superset_frame() -> tuple[pd.DataFrame, FeatureSchema]:
         "timestamp": ColumnSpec(
             name="timestamp", role=ColumnRole.IDENTIFIER, dtype="datetime64[ns, UTC]"
         ),
-        "price_eur_mwh": ColumnSpec(name="price_eur_mwh", role=ColumnRole.TARGET),
+        "price_eur_mwh": ColumnSpec(
+            name="price_eur_mwh", role=ColumnRole.TARGET, family="target"
+        ),
     }
-    for group, names in _SUPERSET_FIXTURE_GROUPS.items():
+    for family, names in _SUPERSET_FIXTURE_FAMILIES.items():
         for name in names:
             columns[name] = ColumnSpec(
                 name=name,
                 role=ColumnRole.FEATURE,
-                group=group,
+                family=family,
                 dtype=str(frame[name].dtype),
-                availability_lag_hours=1 if group == "availability_lag" else 0,
+                availability_lag_hours=1 if family == "external.load" else 0,
             )
     return frame, FeatureSchema(columns=columns)

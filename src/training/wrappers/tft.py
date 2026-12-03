@@ -7,9 +7,10 @@ The wrapper:
 
 - builds a ``TimeSeriesDataSet`` with an integer ``time_idx`` derived from
   the timestamps (gaps allowed — ``allow_missing_timesteps``), one series id,
-  the target as an observed real, **known-future** reals from the calendar /
-  weather schema groups and **observed-only** reals from everything else
-  (``training.sequence.KNOWN_FUTURE_GROUPS``);
+  the target as an observed real, **known-future** reals from the columns whose
+  availability is ``known_future``/``forecastable`` (calendar, weather) and
+  **observed-only** reals from everything else
+  (``common.families.is_known_future``);
 - trains ``TemporalFusionTransformer.from_dataset`` (variable selection,
   LSTM encoder/decoder, interpretable multi-head attention, quantile loss)
   with a CPU ``lightning`` trainer, early stopping on the validation split and
@@ -40,7 +41,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from src.training.sequence import KNOWN_FUTURE_GROUPS
+from src.common.families import is_known_future
 
 MODULE_LOGGER_NAME = "src.training.wrappers.tft"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -175,7 +176,7 @@ class TFTRegressor:
 
         self.training_history_: list[dict[str, float]] = []
         self.feature_names_: list[str] = []
-        self.feature_groups_: dict[str, str] = {}
+        self.feature_availability_: dict[str, str] = {}
         self.feature_importances_: np.ndarray = np.array([])
         self.dataset_parameters_: dict[str, Any] | None = None
         self.target_name_: str | None = None
@@ -221,8 +222,8 @@ class TFTRegressor:
         return frame.drop_duplicates(_TIME_IDX, keep="last").reset_index(drop=True)
 
     def _dataset_kwargs(self, pf: Any) -> dict[str, Any]:
-        known = [c for c in self.feature_names_ if self.feature_groups_.get(c)
-                 in KNOWN_FUTURE_GROUPS]
+        known = [c for c in self.feature_names_
+                 if is_known_future(self.feature_availability_.get(c))]
         observed = [c for c in self.feature_names_ if c not in known]
         normalizer = (
             pf.data.EncoderNormalizer()
@@ -253,7 +254,7 @@ class TFTRegressor:
         y: Any,
         *,
         timestamps: pd.Series,
-        feature_groups: Mapping[str, str],
+        feature_availability: Mapping[str, str],
         X_val: pd.DataFrame | None = None,
         y_val: Any = None,
         val_timestamps: pd.Series | None = None,
@@ -264,8 +265,8 @@ class TFTRegressor:
             X: Training features (time-ordered, gaps allowed).
             y: Training target.
             timestamps: Training timestamps.
-            feature_groups: ``{column: schema group}`` — decides known-future
-                vs observed-only inputs.
+            feature_availability: ``{column: availability}`` — decides
+                known-future vs observed-only inputs.
             X_val: Validation features (continuing after the train rows).
             y_val: Validation target.
             val_timestamps: Validation timestamps.
@@ -280,7 +281,7 @@ class TFTRegressor:
         pl.seed_everything(self.random_state, workers=True, verbose=False)
 
         self.feature_names_ = list(X.columns)
-        self.feature_groups_ = dict(feature_groups)
+        self.feature_availability_ = dict(feature_availability)
         self.target_name_ = getattr(y, "name", None)
         ts = pd.Series(pd.to_datetime(timestamps)).reset_index(drop=True)
         diffs = ts.diff().dropna()

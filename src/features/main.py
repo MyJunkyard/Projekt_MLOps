@@ -1,53 +1,53 @@
 """features/main.py — Featurisation orchestration.
 
-Orchestrates: load raw → calendar/holiday features → availability
-alignment → weather merge → lag/rolling features → derivative features
-→ materialise superset → split → save reference. The only place in the
-features package that knows the run order.
+Orchestrates: load raw → resample → external alignment → calendar →
+weather merge → target lag/rolling/derivative → materialise superset →
+split → save reference. The only place in the features package that knows
+the run order.
 
 Output: featurise writes **one feature superset** into
 ``data.superset_dir`` — ``features_{resolution}.parquet`` plus its
-``FeatureSchema`` sidecar and manifest — covering every enabled
-feature block with warm-up NaNs retained. Training and evaluation read that
-superset and apply their own ``features.select`` subset; neither stage
-imports this package. ``data.reference_path`` keeps the NaN-free train split
-as the reference dataset for drift detection.
+``FeatureSchema`` sidecar and manifest — covering every enabled feature
+leaf with warm-up NaNs retained. Training and evaluation read that superset
+and apply their own ``features.select`` subset; neither stage imports this
+package. ``data.reference_path`` keeps the NaN-free train split as the
+reference dataset for drift detection.
 
 TODO: Stage 5 - drift detection against the reference dataset.
 
-The ``enabled`` flags therefore mean "what the superset contains", not "what
-this run uses": experimenting is a ``features.select`` edit plus
-``make train``, and ``make featurise`` is only re-run when a feature block
-itself changes.
+The feature config mirrors the feature families: each
+``features.<area>.<leaf>`` has its own runner, which declares exactly the
+family ``<area>.<leaf>``. ``enabled`` means "what the superset contains",
+not "what this run uses": experimenting is a ``features.select`` edit plus
+``make train``, and ``make featurise`` is only re-run when a leaf changes.
 
-Two mechanisms beyond the block runners:
+Two mechanisms beyond the runners:
 
-- **Availability alignment** (``features.availability_lags``): every
-  configured raw external column (``load_mw``, ``{source}_mw``) is
-  replaced by ``{col}_lag{L}h`` — the value actually known at
-  prediction time. Actual load and generation are published with a
-  ~1h real-time lag; merging the raw current-hour value would leak
-  information that does not exist at serving time. The raw columns
-  never reach the superset.
-- **Column metadata registry**: each block runner declares the columns
-  it produced as ``ColumnSpec`` records (``src/common/schema.py``);
+- **External alignment** (``features.external.*``): every raw external
+  column of an enabled leaf (``load_mw``, ``{source}_mw``,
+  ``flow_{zone}_mw``) is replaced by ``{col}_lag{L}h`` — the value
+  actually known at prediction time, ``L`` being the leaf's
+  ``availability_lag_hours``. Raw columns of disabled leaves are dropped,
+  so a current-hour value that does not exist at serving time never
+  reaches the superset.
+- **Column metadata registry**: each runner declares the columns it
+  produced as ``ColumnSpec`` records (``src/common/schema.py``);
   ``build_features`` returns ``(df, FeatureSchema)`` and ``main()``
   saves the sidecar next to the superset parquet. Downstream consumers
   query the schema instead of parsing name patterns.
 
 Structure: ``build_features`` keeps the explicit ``if enabled`` dispatch
 in run order (order is load-bearing for the no-leakage guarantee — kept
-visible, no registry) and delegates each group to a ``_run_*`` block
-runner. A runner applies its transformation(s) via ``_apply_step`` and
-then declares every column it added via :func:`_declare_new_columns` —
-specs are derived from the actual column diff, so a block can never
-declare a column it failed to add (and the final drift guard catches
-the inverse).
+visible, no registry). A runner applies its transformation(s) via
+``_apply_step`` and then declares every column it added via
+:func:`_declare_new_columns` — specs are derived from the actual column
+diff, so a runner can never declare a column it failed to add (and the
+final drift guard catches the inverse).
 """
 
 import logging
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -65,6 +65,7 @@ from src.common.superset import (
 from src.config import load_config
 from src.config.models import (
     DataConfig,
+    ExternalConfig,
     FeaturesConfig,
     PipelineConfig,
     TemporalConfig,
@@ -124,7 +125,7 @@ def _apply_step(
 def _declare_new_columns(
     df: pd.DataFrame,
     declared: dict[str, ColumnSpec],
-    group: str,
+    family: str,
     description: str,
     **extra: Any,
 ) -> list[ColumnSpec]:
@@ -143,7 +144,8 @@ def _declare_new_columns(
         df: The frame *after* the block ran.
         declared: The running name→spec registry (mutated: new columns
             are added).
-        group: Feature family label for the new columns.
+        family: Registered feature family of the new columns
+            (``common/families.py``); availability follows from it.
         description: Human-readable description for the new columns.
         **extra: Extra ``ColumnSpec`` fields (e.g.
             ``availability_lag_hours``, ``derived_from``).
@@ -158,7 +160,7 @@ def _declare_new_columns(
         spec = ColumnSpec(
             name=col,
             role=ColumnRole.FEATURE,
-            group=group,
+            family=family,
             dtype=str(df[col].dtype),
             description=description,
             **extra,
@@ -212,7 +214,8 @@ def availability_lag_periods(lag_hours: int, resolution: str) -> int:
     same-period hours leak into a daily feature).
 
     Args:
-        lag_hours: Publication lag in hours (``features.availability_lags``).
+        lag_hours: Publication lag in hours (an external leaf's
+            ``availability_lag_hours``).
         resolution: Temporal resolution of the frame.
 
     Returns:
@@ -360,72 +363,148 @@ def save_reference_data(train: pd.DataFrame, reference_path: str) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _base_specs(df: pd.DataFrame, target_col: str) -> dict[str, ColumnSpec]:
+def _possible_raw_externals(external: ExternalConfig) -> set[str]:
+    """Every raw external column any external leaf could align."""
+    return {
+        col
+        for leaf in external.leaves().values()
+        for col in leaf.possible_raw_columns()
+    }
+
+
+def _base_specs(
+    df: pd.DataFrame, target_col: str, external: ExternalConfig
+) -> dict[str, ColumnSpec]:
     """Declare the non-engineered columns present after ingest.
+
+    Raw external columns (``load_mw``, ``{source}_mw``, ``flow_{zone}_mw``)
+    are left undeclared: the external block aligns them (enabled leaf) or
+    drops them (disabled leaf) before any other block runs.
 
     Args:
         df: The frame *before* any feature block ran (base columns only).
         target_col: Name of the target column.
+        external: The external feature area (defines the raw vocabulary).
 
     Returns:
         The initial name→spec registry: ``timestamp`` (identifier), the
-        target, ``is_imputed`` (meta, when present), and every remaining
-        raw external column (feature, group ``external``).
+        target, and ``is_imputed`` (meta, when present).
+
+    Raises:
+        ValueError: If the frame has a column that is neither a base column
+            nor a known raw external column — an ingest-contract violation
+            that would otherwise reach the superset undeclared.
     """
     declared: dict[str, ColumnSpec] = {}
+    raw_externals = _possible_raw_externals(external)
+    unknown: list[str] = []
     for col in df.columns:
         if col == "timestamp":
             declared[col] = ColumnSpec(
                 name=col,
                 role=ColumnRole.IDENTIFIER,
-                group="base",
+                family="base",
                 dtype="datetime64[ns, UTC]",
             )
         elif col == target_col:
             declared[col] = ColumnSpec(
-                name=col, role=ColumnRole.TARGET, group="base"
+                name=col, role=ColumnRole.TARGET, family="target"
             )
         elif col == "is_imputed":
             declared[col] = ColumnSpec(
-                name=col, role=ColumnRole.META, group="imputation", dtype="bool"
+                name=col, role=ColumnRole.META, family="meta", dtype="bool"
             )
-        else:
-            declared[col] = ColumnSpec(
-                name=col,
-                role=ColumnRole.FEATURE,
-                group="external",
-                description="raw external column from ingest",
-            )
+        elif col not in raw_externals:
+            unknown.append(col)
+    if unknown:
+        raise ValueError(
+            f"Raw data has unknown column(s) {sorted(unknown)} — expected only "
+            f"timestamp, {target_col}, is_imputed and the raw external columns "
+            f"{sorted(raw_externals)}. Fix the ingest output."
+        )
     return declared
 
 
-def _run_resample(
-    df: pd.DataFrame,
-    features: FeaturesConfig,
-    temporal: TemporalConfig,
-    target_col: str,
-    declared: dict[str, ColumnSpec],
-) -> pd.DataFrame:
-    """Resampling block (step 0) — resample to ``temporal.resolution``.
+def _run_resample(df: pd.DataFrame, temporal: TemporalConfig) -> pd.DataFrame:
+    """Resampling (step 0) — aggregate to ``temporal.resolution``.
 
-    Hourly is the identity; daily/weekly aggregate numeric columns by mean
-    and ``is_imputed`` by an any-hour rule. The resampled frame is declared
-    so the schema/drift guard covers resampled columns.
+    Daily/weekly aggregate numeric columns by mean and ``is_imputed`` by an
+    any-hour rule. Resampling adds no columns, so it declares nothing.
     """
-    df = _apply_step(
+    return _apply_step(
         df,
         f"resampling to {temporal.resolution}",
         lambda d: resample_frame(d, temporal.resolution, date_col="timestamp"),
     )
-    _declare_new_columns(
-        df, declared, "resample", "resampled feature column"
-    )
+
+
+# ---------------------------------------------------------------------------
+# Block runners (one per feature leaf, in build_features run order)
+# ---------------------------------------------------------------------------
+
+
+def _run_external(
+    df: pd.DataFrame,
+    external: ExternalConfig,
+    declared: dict[str, ColumnSpec],
+    resolution: str,
+) -> pd.DataFrame:
+    """External leaves (families ``external.load|generation|cross_border``).
+
+    For each enabled leaf, every configured raw column is replaced by
+    ``{col}_lag{L}{suffix}`` — the value known at prediction time — with the
+    leaf's ``availability_lag_hours`` converted to native periods (rounded
+    up). Raw columns of a disabled leaf, or not configured on an enabled
+    one, are dropped: a raw external never reaches the superset unlagged.
+
+    Raises:
+        ValueError: If an enabled leaf's configured raw column is missing
+            from the raw data (the ingest did not acquire it).
+    """
+    hours_per_period = HOURS_PER_PERIOD[resolution]
+    for name, leaf in external.leaves().items():
+        family = f"external.{name}"
+        wanted = set(leaf.raw_columns()) if leaf.enabled else set()
+        missing = sorted(wanted - set(df.columns))
+        if missing:
+            raise ValueError(
+                f"features.{family} is enabled but the raw data has no "
+                f"{missing} — re-run `make ingest` with this leaf enabled."
+            )
+        for raw_col in leaf.possible_raw_columns():
+            if raw_col not in df.columns:
+                continue
+            if raw_col not in wanted:
+                logger.debug("%s: dropping raw %s (not enabled)", family, raw_col)
+                df = df.drop(columns=[raw_col])
+                continue
+            lag_periods = availability_lag_periods(
+                leaf.availability_lag_hours, resolution
+            )
+            effective_hours = lag_periods * hours_per_period
+            lagged_col = make_availability_lag_name(raw_col, lag_periods, resolution)
+            df = _apply_step(
+                df,
+                f"{family}: align {raw_col} (lag {leaf.availability_lag_hours}h "
+                f"-> {lag_periods} {resolution} period(s))",
+                align_availability,
+                raw_col,
+                lag_periods,
+                resolution,
+            )
+            declared[lagged_col] = ColumnSpec(
+                name=lagged_col,
+                role=ColumnRole.FEATURE,
+                family=family,
+                dtype="float64",
+                availability_lag_hours=effective_hours,
+                derived_from=[raw_col],
+                description=(
+                    f"{raw_col} as known {effective_hours}h before the row "
+                    "timestamp (real-time publication lag)"
+                ),
+            )
     return df
-
-
-# ---------------------------------------------------------------------------
-# Block runners (one per feature group, in build_features run order)
-# ---------------------------------------------------------------------------
 
 
 #: Calendar columns that carry no information at a given resolution (daily
@@ -438,119 +517,59 @@ _CALENDAR_DROPPED_AT: dict[str, frozenset[str]] = {
 }
 
 
-def _run_calendar(
+def _run_calendar_basic(
     df: pd.DataFrame,
     declared: dict[str, ColumnSpec],
-    temporal: TemporalConfig | None = None,
-    include: Sequence[str] | None = None,
+    holidays: pd.DatetimeIndex,
+    resolution: str,
 ) -> pd.DataFrame:
-    """Calendar + holiday-proximity block (group ``calendar``).
+    """Calendar leaf ``calendar.basic``.
 
-    Computes every calendar feature, then keeps only those listed in
-    ``include`` (``features.calendar.include``; ``None`` keeps all) that are
-    meaningful at the resolution (see ``_CALENDAR_DROPPED_AT``). Calendar
-    fields are derived from UTC timestamps — a documented limitation, see
-    ``features/calendar.py``.
+    Drops the columns that are constant at the resolution
+    (``_CALENDAR_DROPPED_AT``). Fields come from UTC timestamps — a
+    documented limitation, see ``features/calendar.py``.
     """
-    # Build the holiday calendar once for the data's year range (padded
-    # by one year on each side) and share it across all holiday features
-    holidays = _get_holiday_dates(df)
     df = _apply_step(
         df, "calendar features", lambda d: add_calendar_features(d, holidays)
     )
-    _declare_new_columns(df, declared, "calendar", "calendar/holiday feature")
+    _declare_new_columns(df, declared, "calendar.basic", "calendar/holiday feature")
+    constant = sorted(_CALENDAR_DROPPED_AT[resolution] & set(df.columns))
+    if constant:
+        logger.debug("calendar.basic: dropping %s at %s", constant, resolution)
+        df = df.drop(columns=constant)
+        for name in constant:
+            declared.pop(name, None)
+    return df
+
+
+def _run_calendar_holiday_adjacent(
+    df: pd.DataFrame,
+    declared: dict[str, ColumnSpec],
+    holidays: pd.DatetimeIndex,
+) -> pd.DataFrame:
+    """Calendar leaf ``calendar.holiday_adjacent`` (distance to holidays)."""
     df = _apply_step(
         df,
         "holiday proximity features",
         lambda d: add_holiday_proximity_features(d, holidays),
     )
     _declare_new_columns(
-        df, declared, "calendar", "holiday proximity feature"
+        df, declared, "calendar.holiday_adjacent", "holiday proximity feature"
     )
-
-    resolution = temporal.resolution if temporal is not None else "hourly"
-    produced = [n for n, spec in declared.items() if spec.group == "calendar"]
-    unwanted = [
-        name
-        for name in produced
-        if (include is not None and name not in include)
-        or name in _CALENDAR_DROPPED_AT[resolution]
-    ]
-    if unwanted:
-        logger.debug("calendar: dropping %s (include/resolution)", unwanted)
-        df = df.drop(columns=unwanted)
-        for name in unwanted:
-            declared.pop(name, None)
     return df
 
 
-def _run_availability(
-    df: pd.DataFrame,
-    features: FeaturesConfig,
-    declared: dict[str, ColumnSpec],
-    temporal: TemporalConfig | None = None,
-) -> pd.DataFrame:
-    """Availability-alignment block (group ``availability_lag``).
-
-    Replaces each configured raw external column with
-    ``{col}_lag{L}{suffix}`` BEFORE the lag block, so target lags/rollings
-    are computed on the aligned frame. The configured lag is in hours and is
-    converted to native periods (rounded up) at daily/weekly resolution.
-    Columns configured but absent from the frame (e.g. ``load_mw`` with
-    ``include_load: false``, generation sources not downloaded) are skipped
-    with a DEBUG log.
-    """
-    resolution = temporal.resolution if temporal is not None else "hourly"
-    for raw_col in sorted(features.availability_lags):
-        lag_hours = features.availability_lags[raw_col]
-        lag_periods = availability_lag_periods(lag_hours, resolution)
-        effective_hours = lag_periods * HOURS_PER_PERIOD[resolution]
-        if raw_col not in df.columns:
-            logger.debug(
-                "availability_lags: %s not present in frame — skipping",
-                raw_col,
-            )
-            continue
-        lagged_col = make_availability_lag_name(raw_col, lag_periods, resolution)
-        df = _apply_step(
-            df,
-            f"availability alignment for {raw_col} (lag {lag_hours}h -> "
-            f"{lag_periods} {resolution} period(s))",
-            align_availability,
-            raw_col,
-            lag_periods,
-            resolution,
-        )
-        # The raw column no longer exists — its base declaration must go,
-        # or the final drift guard would flag a declared-but-absent column.
-        declared.pop(raw_col, None)
-        declared[lagged_col] = ColumnSpec(
-            name=lagged_col,
-            role=ColumnRole.FEATURE,
-            group="availability_lag",
-            dtype="float64",
-            availability_lag_hours=effective_hours,
-            derived_from=[raw_col],
-            description=(
-                f"{raw_col} as known {effective_hours}h before the row "
-                "timestamp (real-time publication lag)"
-            ),
-        )
-    return df
-
-
-def _run_weather(
+def _run_weather_level(
     df: pd.DataFrame,
     features: FeaturesConfig,
     weather: dict[str, pd.DataFrame],
     declared: dict[str, ColumnSpec],
-    temporal: TemporalConfig | None = None,
+    resolution: str,
 ) -> pd.DataFrame:
-    """Weather-merge block (group ``weather``), one step per location.
+    """Weather leaf ``weather.level`` — one merge step per location.
 
-    When ``temporal`` is set and resolution is not ``hourly``, each
-    per-location weather frame is resampled to the target resolution before
-    merge — weather is never merged at hourly then downsampled.
+    At daily/weekly resolution each per-location frame is resampled before
+    the merge — weather is never merged at hourly then downsampled.
     """
     for location in features.weather.locations:
         if location not in weather:
@@ -560,9 +579,9 @@ def _run_weather(
                 "cache load in features.main()."
             )
         location_frame = weather[location]
-        if temporal is not None and temporal.resolution != "hourly":
+        if resolution != "hourly":
             location_frame = resample_frame(
-                location_frame, temporal.resolution, date_col="timestamp"
+                location_frame, resolution, date_col="timestamp"
             )
         df = _apply_step(
             df,
@@ -572,54 +591,63 @@ def _run_weather(
             location,
         )
         _declare_new_columns(
-            df, declared, "weather", f"weather variable for {location}"
+            df, declared, "weather.level", f"weather variable for {location}"
         )
     return df
 
 
-def _run_lags(
+def _run_target_lag(
     df: pd.DataFrame,
     features: FeaturesConfig,
     target_col: str,
     declared: dict[str, ColumnSpec],
-    resolution: str = "hourly",
+    resolution: str,
 ) -> pd.DataFrame:
-    """Target lag + rolling block (groups ``lag`` / ``rolling``).
-
-    Periods/windows are native steps; names carry the resolution suffix.
-    """
-    periods = features.lags.periods
-    windows = features.lags.rolling_windows
+    """Target leaf ``target.lag`` — periods in native steps, names carry the
+    resolution suffix."""
+    periods = features.target.lag.periods
     df = _apply_step(
         df,
         f"lag features for periods: {periods}",
         lambda d: add_lag_features(d, target_col, periods, resolution),
     )
-    _declare_new_columns(df, declared, "lag", "target lag feature")
+    _declare_new_columns(df, declared, "target.lag", "target lag feature")
+    return df
+
+
+def _run_target_rolling(
+    df: pd.DataFrame,
+    features: FeaturesConfig,
+    target_col: str,
+    declared: dict[str, ColumnSpec],
+    resolution: str,
+) -> pd.DataFrame:
+    """Target leaf ``target.rolling`` — trailing rolling mean/std."""
+    windows = features.target.rolling.windows
     df = _apply_step(
         df,
         f"rolling features for windows: {windows}",
         lambda d: add_rolling_features(d, target_col, windows, resolution),
     )
     _declare_new_columns(
-        df, declared, "rolling", "trailing rolling statistic of the target"
+        df, declared, "target.rolling", "trailing rolling statistic of the target"
     )
     return df
 
 
-def _run_derivatives(
+def _run_target_derivative(
     df: pd.DataFrame,
     features: FeaturesConfig,
     target_col: str,
     declared: dict[str, ColumnSpec],
 ) -> pd.DataFrame:
-    """Derivative block (group ``derivative``).
+    """Target leaf ``target.derivative``.
 
     One column per ``(order, window)`` pair, named ``{target}_diff_{n}_w{w}``;
     the run book picks the variant via ``features.select`` (EXP-008/009).
     """
-    order = features.derivatives.order
-    smooth_windows = features.derivatives.smooth_windows
+    order = features.target.derivative.order
+    smooth_windows = features.target.derivative.smooth_windows
     df = _apply_step(
         df,
         f"derivative features (order={order}, smooth_windows={smooth_windows})",
@@ -627,7 +655,9 @@ def _run_derivatives(
             d, target_col, order=order, smooth_windows=smooth_windows
         ),
     )
-    _declare_new_columns(df, declared, "derivative", "smoothed target derivative")
+    _declare_new_columns(
+        df, declared, "target.derivative", "smoothed target derivative"
+    )
     return df
 
 
@@ -639,7 +669,7 @@ def _drop_nan_rows(
     Raises:
         ValueError: If every row is dropped (e.g. the longest configured
             lag period exceeds the available history) — with an
-            actionable hint when lags are enabled.
+            actionable hint when target lags are enabled.
     """
     before = len(df)
     df = df.dropna().reset_index(drop=True)
@@ -649,12 +679,13 @@ def _drop_nan_rows(
             "Dropped %d rows with NaN from lag/derivative creation", dropped
         )
     if df.empty:
-        longest_lag = max(features.lags.periods) if features.lags.enabled else None
+        lag = features.target.lag
+        longest_lag = max(lag.periods) if lag.enabled else None
         hint = (
             f" The longest configured lag period is {longest_lag} "
             f"{resolution} period(s), which "
             "exceeds the available history — shorten "
-            "features.lags.periods or provide more raw data."
+            "features.target.lag.periods or provide more raw data."
             if longest_lag is not None
             else ""
         )
@@ -679,29 +710,28 @@ def build_features(
     weather: dict[str, pd.DataFrame] | None = None,
     drop_na: bool = True,
 ) -> tuple[pd.DataFrame, FeatureSchema]:
-    """Apply all enabled feature groups to the full frame (pre-split).
+    """Apply every enabled feature leaf to the full frame (pre-split).
 
     Pure transformation (no I/O): sorts by ``timestamp`` and applies each
-    enabled feature group in run order. The caller splits the returned frame
-    into train/val/test.
+    enabled leaf in run order. The caller splits the returned frame into
+    train/val/test.
 
     Run order (load-bearing for the no-leakage guarantee — kept visible,
     no registry):
 
     1. **resampling** (step 0): resample to ``temporal.resolution``
-    2. calendar/holiday features (with resolution guard)
-    3. **availability alignment**: raw externals → ``{col}_lag{L}h``
+    2. **external leaves**: raw externals → ``{col}_lag{L}h`` (or dropped)
+    3. calendar leaves (with resolution guard)
     4. weather merge (fed resampled per-location frames)
-    5. target lag + rolling features
-    6. derivative features
+    5. target lag, rolling and derivative leaves
 
     Lag/rolling/availability features are computed here on the **full
-    frame before splitting** — see ``features.lags`` and
+    frame before splitting** — see ``features.lags`` (module) and
     ``TestNoLeakageAcrossSplits``.
 
-    Each block runner declares the columns it produced; the returned
-    :class:`FeatureSchema` is the metadata counterpart of the frame
-    (pinned equal to ``df.columns`` before return — drift fails fast).
+    Each runner declares the columns it produced under its leaf's family;
+    the returned :class:`FeatureSchema` is the metadata counterpart of the
+    frame (pinned equal to ``df.columns`` before return — drift fails fast).
 
     NaN policy is the caller's choice (``drop_na``). The default
     ``drop_na=True`` returns a NaN-free frame. The superset path passes
@@ -711,7 +741,7 @@ def build_features(
 
     Args:
         df: Raw DataFrame with ``timestamp`` and ``target_col`` columns.
-        features: ``FeaturesConfig`` with the per-group toggles/settings.
+        features: ``FeaturesConfig``, the feature tree of leaves.
         target_col: Name of the target column to derive lags, rolling
             statistics, and derivatives from.
         temporal: Optional ``TemporalConfig`` (resolution/horizon/strategy).
@@ -720,7 +750,7 @@ def build_features(
             behaviour when ``None``.
         weather: Optional per-location weather frames (``timestamp`` +
             float variable columns), keyed by location name. Required
-            when ``features.weather.enabled`` is true; the caller loads
+            when ``features.weather.level`` is enabled; the caller loads
             them from the cache (never the network).
         drop_na: Drop rows left NaN by lag/derivative creation at the
             series start. ``True`` (default) returns a NaN-free frame;
@@ -732,44 +762,50 @@ def build_features(
         columns.
 
     Raises:
-        ValueError: If ``features.weather.enabled`` is true but no
-            weather data was supplied, if a configured location is
-            missing from ``weather``, if the schema and the frame
-            disagree on columns, or — only when ``drop_na`` is true — if
-            every row is dropped as NaN (e.g. the longest configured lag
-            period exceeds the available history).
+        ValueError: If the raw data has unknown columns or lacks a column an
+            enabled external leaf needs, if weather is enabled but no
+            weather data was supplied or a location is missing, if the
+            schema and the frame disagree on columns, or — only when
+            ``drop_na`` is true — if every row is dropped as NaN.
     """
     # Sort by timestamp to ensure correct lag computation
     df = df.sort_values("timestamp").reset_index(drop=True)
-    declared = _base_specs(df, target_col)
-
-    # Step 0: resampling — before calendar so downstream blocks see
-    # the target-resolution frame. Hourly is the identity.
-    if temporal is not None and temporal.resolution != "hourly":
-        df = _run_resample(df, features, temporal, target_col, declared)
-
+    declared = _base_specs(df, target_col, features.external)
     resolution = temporal.resolution if temporal is not None else "hourly"
 
-    if features.calendar.enabled:
-        df = _run_calendar(df, declared, temporal, features.calendar.include)
+    # Step 0: resampling — downstream blocks see the target-resolution frame.
+    if temporal is not None and resolution != "hourly":
+        df = _run_resample(df, temporal)
 
-    if features.availability_lags:
-        df = _run_availability(df, features, declared, temporal)
+    # Raw externals first: aligned or dropped before any block declares
+    # "every new column" — so they can never be declared unlagged.
+    df = _run_external(df, features.external, declared, resolution)
 
-    if features.weather.enabled:
+    calendar = features.calendar
+    if calendar.basic.enabled or calendar.holiday_adjacent.enabled:
+        # One holiday calendar (data years padded ±1) shared by both leaves.
+        holidays = _get_holiday_dates(df)
+        if calendar.basic.enabled:
+            df = _run_calendar_basic(df, declared, holidays, resolution)
+        if calendar.holiday_adjacent.enabled:
+            df = _run_calendar_holiday_adjacent(df, declared, holidays)
+
+    if features.weather.level.enabled:
         if not weather:
             raise ValueError(
-                "features.weather.enabled is true but no weather data was "
+                "features.weather.level is enabled but no weather data was "
                 "supplied — load the weather cache in features.main() and "
                 "pass it as `weather`."
             )
-        df = _run_weather(df, features, weather, declared, temporal)
+        df = _run_weather_level(df, features, weather, declared, resolution)
 
-    if features.lags.enabled:
-        df = _run_lags(df, features, target_col, declared, resolution)
-
-    if features.derivatives.enabled:
-        df = _run_derivatives(df, features, target_col, declared)
+    target = features.target
+    if target.lag.enabled:
+        df = _run_target_lag(df, features, target_col, declared, resolution)
+    if target.rolling.enabled:
+        df = _run_target_rolling(df, features, target_col, declared, resolution)
+    if target.derivative.enabled:
+        df = _run_target_derivative(df, features, target_col, declared)
 
     # NaN policy is the caller's decision. The superset path keeps warm-up
     # NaNs (drop_na=False) so the usable row set can be decided later, per
@@ -815,7 +851,7 @@ def main() -> None:
     # per-location cache; featurise only reads
     # it — never the network.
     weather: dict[str, pd.DataFrame] | None = None
-    if cfg.features.weather.enabled:
+    if cfg.features.weather.acquired:
         logger.info(
             "Loading weather cache for locations: %s",
             cfg.features.weather.locations,
@@ -834,7 +870,7 @@ def main() -> None:
     else:
         logger.debug("Weather features disabled — no weather merge")
 
-    logger.info("Engineering features (superset: all enabled blocks, NaNs kept)")
+    logger.info("Engineering features (superset: all enabled leaves, NaNs kept)")
     df, schema = build_features(
         df,
         cfg.features,

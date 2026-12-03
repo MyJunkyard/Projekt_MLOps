@@ -1,7 +1,7 @@
 """Unit tests — training selection against a materialised superset.
 
-Covers groups, explicit columns, the ``lags`` group alias, canonical
-(schema) ordering, actionable errors for missing groups / missing superset,
+Covers exact leaf families, explicit columns, canonical
+(schema) ordering, actionable errors for missing families / missing superset,
 per-subset NaN drop, and stale-hash WARNING.
 """
 
@@ -40,6 +40,11 @@ def _base_data(tmp_path):
     }
 
 
+_CALENDAR_ON = {
+    "calendar": {"basic": {"enabled": True}, "holiday_adjacent": {"enabled": True}}
+}
+
+
 def _make_cfg(tmp_path, features):
     """Build a minimal PipelineConfig with the given feature toggles."""
     return PipelineConfig.model_validate(
@@ -70,8 +75,14 @@ def superset_config(tmp_path, sample_df):
     cfg = _make_cfg(
         tmp_path,
         {
-            "calendar": {"enabled": True},
-            "lags": {"enabled": True, "periods": [1, 2, 24]},
+            "calendar": {
+                "basic": {"enabled": True},
+                "holiday_adjacent": {"enabled": True},
+            },
+            "target": {
+                "lag": {"enabled": True, "periods": [1, 2, 24]},
+                "rolling": {"enabled": True},
+            },
         },
     )
     _materialise_into(cfg, sample_df, tmp_path / "superset")
@@ -89,11 +100,14 @@ class TestResolveSelection:
         assert "timestamp" not in names
         assert "price_eur_mwh" not in names
 
-    def test_groups(self, superset_config):
+    def test_families(self, superset_config):
         cfg = superset_config
         _, schema = open_superset(cfg)
         names = resolve_selection(
-            schema, FeatureSelection(groups=["calendar", "lags"])
+            schema,
+            FeatureSelection(
+                families=["calendar.basic", "target.lag", "target.rolling"]
+            ),
         )
         assert set(names) == {
             "hour",
@@ -102,8 +116,6 @@ class TestResolveSelection:
             "week_of_year",
             "is_holiday",
             "is_workday",
-            "days_to_next_holiday",
-            "days_since_last_holiday",
             "lag_1h",
             "lag_2h",
             "lag_24h",
@@ -112,6 +124,17 @@ class TestResolveSelection:
             "rolling_mean_168h",
             "rolling_std_168h",
         }
+
+    def test_calendar_families_are_separate(self, superset_config):
+        """Positive: holiday proximity is not part of calendar.basic."""
+        cfg = superset_config
+        _, schema = open_superset(cfg)
+        basic = resolve_selection(schema, FeatureSelection(families=["calendar.basic"]))
+        adjacent = resolve_selection(
+            schema, FeatureSelection(families=["calendar.holiday_adjacent"])
+        )
+        assert adjacent == ["days_to_next_holiday", "days_since_last_holiday"]
+        assert not set(basic) & set(adjacent)
 
     def test_columns(self, superset_config):
         cfg = superset_config
@@ -121,11 +144,12 @@ class TestResolveSelection:
         )
         assert names == ["hour", "lag_24h"]
 
-    def test_groups_and_columns(self, superset_config):
+    def test_families_and_columns(self, superset_config):
         cfg = superset_config
         _, schema = open_superset(cfg)
         names = resolve_selection(
-            schema, FeatureSelection(groups=["calendar"], columns=["lag_24h"])
+            schema,
+            FeatureSelection(families=["calendar.basic"], columns=["lag_24h"]),
         )
         assert set(names) == {
             "hour",
@@ -134,40 +158,19 @@ class TestResolveSelection:
             "week_of_year",
             "is_holiday",
             "is_workday",
-            "days_to_next_holiday",
-            "days_since_last_holiday",
             "lag_24h",
         }
 
-    def test_lags_alias_expands_to_lag_and_rolling(self, superset_config):
+    def test_families_are_in_canonical_schema_order(self, superset_config):
         cfg = superset_config
         _, schema = open_superset(cfg)
         names = resolve_selection(
-            schema, FeatureSelection(groups=["lags"])
-        )
-        assert set(names) == {
-            "lag_1h",
-            "lag_2h",
-            "lag_24h",
-            "rolling_mean_24h",
-            "rolling_std_24h",
-            "rolling_mean_168h",
-            "rolling_std_168h",
-        }
-
-    def test_groups_are_in_canonical_schema_order(self, superset_config):
-        cfg = superset_config
-        _, schema = open_superset(cfg)
-        names = resolve_selection(
-            schema, FeatureSelection(groups=["lags", "calendar"])
+            schema,
+            FeatureSelection(
+                families=["target.rolling", "target.lag", "calendar.holiday_adjacent"]
+            ),
         )
         assert names == [
-            "hour",
-            "day_of_week",
-            "month",
-            "week_of_year",
-            "is_holiday",
-            "is_workday",
             "days_to_next_holiday",
             "days_since_last_holiday",
             "lag_1h",
@@ -181,24 +184,47 @@ class TestResolveSelection:
 
 
 class TestResolveSelectionErrors:
-    def test_unknown_group_raises(self, superset_config):
+    @pytest.mark.parametrize("name", ["calendar", "lags", "target", "lag"])
+    def test_parent_and_legacy_names_rejected(self, superset_config, name):
+        """Negative: only exact leaf families match — no prefixes or aliases."""
         cfg = superset_config
         _, schema = open_superset(cfg)
-        with pytest.raises(ValueError, match="weather"):
-            resolve_selection(schema, FeatureSelection(groups=["weather"]))
+        with pytest.raises(ValueError, match="Available families"):
+            resolve_selection(schema, FeatureSelection(families=[name]))
 
-    def test_group_absent_from_superset_raises_actionable(self, tmp_path, sample_df):
+    def test_family_absent_from_superset_raises_actionable(self, tmp_path, sample_df):
         cfg = _make_cfg(
             tmp_path,
             {
-                "calendar": {"enabled": True},
-                "lags": {"enabled": True, "periods": [1, 2, 24]},
+                "calendar": {
+                    "basic": {"enabled": True},
+                    "holiday_adjacent": {"enabled": True},
+                },
+                "target": {
+                    "lag": {"enabled": True, "periods": [1, 2, 24]},
+                    "rolling": {"enabled": True},
+                },
             },
         )
         _materialise_into(cfg, sample_df, tmp_path / "superset")
         _, schema = open_superset(cfg)
-        with pytest.raises(ValueError, match="weather"):
-            resolve_selection(schema, FeatureSelection(groups=["weather"]))
+        with pytest.raises(ValueError, match="weather.level"):
+            resolve_selection(schema, FeatureSelection(families=["weather.level"]))
+
+    def test_legacy_sidecar_raises_actionable(self, superset_config):
+        """Negative: a sidecar with the old ``group`` field names make featurise."""
+        import json
+
+        from src.common.superset import superset_paths
+
+        path = superset_paths(superset_config).schema
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        for spec in raw["columns"].values():
+            spec["group"] = spec.pop("family")
+            spec.pop("availability")
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        with pytest.raises(ValueError, match="make featurise"):
+            open_superset(superset_config)
 
 
 class TestPerSubsetNaN:
@@ -206,13 +232,19 @@ class TestPerSubsetNaN:
         cfg_calendar = _make_cfg(
             tmp_path,
             {
-                "calendar": {"enabled": True},
+                "calendar": {
+                    "basic": {"enabled": True},
+                    "holiday_adjacent": {"enabled": True},
+                },
             },
         )
         cfg_lags = _make_cfg(
             tmp_path,
             {
-                "lags": {"enabled": True, "periods": [1, 2, 24]},
+                "target": {
+                    "lag": {"enabled": True, "periods": [1, 2, 24]},
+                    "rolling": {"enabled": True},
+                },
             },
         )
         cal_dir = tmp_path / "calendar"
@@ -237,13 +269,13 @@ class TestPerSubsetNaN:
 
 class TestMissingArtifacts:
     def test_missing_superset_raises_actionable(self, tmp_path):
-        cfg = _make_cfg(tmp_path, {"calendar": {"enabled": True}})
+        cfg = _make_cfg(tmp_path, _CALENDAR_ON)
         cfg.data.superset_dir = str(tmp_path / "absent") + "/"
         with pytest.raises(FileNotFoundError, match="featurise"):
             load_superset_features(cfg)
 
     def test_missing_schema_raises_actionable(self, tmp_path, sample_df):
-        cfg = _make_cfg(tmp_path, {"calendar": {"enabled": True}})
+        cfg = _make_cfg(tmp_path, _CALENDAR_ON)
         directory = tmp_path / "superset"
         _materialise_into(cfg, sample_df, directory)
         (directory / "features_hourly_schema.json").unlink()
@@ -251,7 +283,7 @@ class TestMissingArtifacts:
             load_superset_features(cfg)
 
     def test_missing_manifest_raises_actionable(self, tmp_path, sample_df):
-        cfg = _make_cfg(tmp_path, {"calendar": {"enabled": True}})
+        cfg = _make_cfg(tmp_path, _CALENDAR_ON)
         directory = tmp_path / "superset"
         _materialise_into(cfg, sample_df, directory)
         (directory / "features_hourly_manifest.json").unlink()
@@ -261,7 +293,7 @@ class TestMissingArtifacts:
 
 class TestStaleHash:
     def test_stale_hash_warns(self, tmp_path, caplog, sample_df):
-        cfg = _make_cfg(tmp_path, {"calendar": {"enabled": True}})
+        cfg = _make_cfg(tmp_path, _CALENDAR_ON)
         directory = tmp_path / "superset"
         _materialise_into(cfg, sample_df, directory)
 

@@ -16,8 +16,12 @@ from src.serving.validation import (
 def schema() -> FeatureSchema:
     return FeatureSchema(
         columns={
-            "hour": ColumnSpec(name="hour", role=ColumnRole.FEATURE),
-            "is_holiday": ColumnSpec(name="is_holiday", role=ColumnRole.FEATURE),
+            "hour": ColumnSpec(
+                name="hour", role=ColumnRole.FEATURE, family="calendar.basic"
+            ),
+            "is_holiday": ColumnSpec(
+                name="is_holiday", role=ColumnRole.FEATURE, family="calendar.basic"
+            ),
         }
     )
 

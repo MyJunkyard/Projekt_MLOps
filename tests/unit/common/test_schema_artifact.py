@@ -23,7 +23,11 @@ from src.common.schema_artifact import (
 @pytest.fixture
 def schema() -> FeatureSchema:
     return FeatureSchema(
-        columns={"hour": ColumnSpec(name="hour", role=ColumnRole.FEATURE)}
+        columns={
+            "hour": ColumnSpec(
+                name="hour", role=ColumnRole.FEATURE, family="calendar.basic"
+            )
+        }
     )
 
 

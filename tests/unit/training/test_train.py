@@ -296,7 +296,7 @@ class TestLogToMlflow:
             registered_model_name="xgboost",
         )
 
-        mock_mlflow.log_param.assert_any_call("strategy", "mean")
+        mock_mlflow.log_param.assert_any_call("model.params.strategy", "mean")
         mock_mlflow.log_metric.assert_any_call("rmse", 1.0)
         mock_mlflow.log_metric.assert_any_call("mae", 0.5)
         mock_mlflow.set_tag.assert_any_call("stage", "4")

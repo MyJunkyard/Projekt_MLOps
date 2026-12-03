@@ -128,11 +128,14 @@ class TestStackShared:
         from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 
         schema = FeatureSchema(
-            columns={"f": ColumnSpec(name="f", role=ColumnRole.FEATURE)}
+            columns={
+                "f": ColumnSpec(name="f", role=ColumnRole.FEATURE, family="target.lag")
+            }
         )
         extended = with_horizon_step(schema)
         assert extended.feature_names() == ["f", HORIZON_STEP_COL]
-        assert extended.columns[HORIZON_STEP_COL].group == "horizon"
+        assert extended.columns[HORIZON_STEP_COL].family == "horizon"
+        assert extended.columns[HORIZON_STEP_COL].availability == "known_future"
         assert schema.feature_names() == ["f"]  # input untouched
 
 

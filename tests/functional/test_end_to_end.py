@@ -42,7 +42,15 @@ def _materialise(cfg, tmp_path, loaded):
 
     paths = superset_paths(cfg)
     loaded.to_parquet(paths.parquet, index=False)
-    schema_from_dataframe(loaded, target_col=cfg.data.target_col).save(paths.schema)
+    families = {
+        col: "target.lag" if col.startswith("lag_") else "calendar.basic"
+        for col in loaded.columns
+        if col not in {"timestamp", cfg.data.target_col, "is_imputed", "load_mw"}
+    }
+    families["load_mw"] = "external.load"
+    schema_from_dataframe(
+        loaded, target_col=cfg.data.target_col, families=families
+    ).save(paths.schema)
     write_manifest(paths, build_manifest(paths, cfg))
     return directory
 

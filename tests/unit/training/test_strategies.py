@@ -1,7 +1,7 @@
 """Strategy runners in ``training.main``.
 
 Uses the realistic ``sample_superset_frame`` (hourly, one gap, real schema
-groups) and patches MLflow logging. Covers the ``native`` runner with a fake
+families) and patches MLflow logging. Covers the ``native`` runner with a fake
 natively multi-horizon sequence model, the strategy/model mismatch guards,
 and the multi-step baselines.
 """
@@ -98,9 +98,10 @@ class TestMainNative:
         assert set(preds["horizon_step"]) == set(range(1, 7))
         assert len(preds) == 6 * len(bundle.X[1])
         assert kwargs["training_history"][0]["val_loss"] == 1.1
-        # known-future vs observed groups reach the model
-        groups = model.fit_kwargs["feature_groups"]
-        assert groups["hour"] == "calendar" and groups["lag_1h"] == "lag"
+        # known-future vs observed availability reaches the model
+        availability = model.fit_kwargs["feature_availability"]
+        assert availability["hour"] == "known_future"
+        assert availability["lag_1h"] == "observed"
 
     @mock.patch("src.training.main.load_model")
     def test_native_refuses_tabular_model(

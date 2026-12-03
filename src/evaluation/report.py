@@ -34,20 +34,25 @@ from src.training import comparison
 MODULE_LOGGER_NAME = "src.evaluation.report"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
-#: Experiment params shown as columns, in order. These are
-#: the flat scalars ``training.registry`` logs with every run — the settings
-#: that define an experiment, readable back in one table.
+#: Experiment params shown as columns, in order: config echoes (dotted config
+#: paths, see ``training.registry.config_echo``) followed by derived run facts
+#: — the settings that define an experiment, readable back in one table.
 REPORT_PARAM_COLUMNS: tuple[str, ...] = (
-    "temporal_strategy",
-    "derivative_order",
-    "derivative_smooth_windows",
-    "weather_derivative_order",
-    "weather_derivative_smooth_windows",
-    "select_groups",
-    "select_columns_n",
-    "superset_groups",
-    "feature_groups",
+    "model.type",
+    "temporal.resolution",
+    "temporal.horizon",
+    "temporal.strategy",
+    "features.target.derivative.order",
+    "features.target.derivative.smooth_windows",
+    "features.weather.derivative.order",
+    "features.weather.derivative.smooth_windows",
+    "features.select.families",
+    "features.select.columns",
+    "superset_families",
+    "feature_families",
     "n_features",
+    "n_features_known",
+    "n_features_observed",
     "n_rows_train",
     "n_rows_val",
     "n_rows_test",

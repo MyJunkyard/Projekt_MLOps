@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 
 import pandas as pd
+import pytest
 
 from src.common.superset import (
     build_manifest,
@@ -83,7 +84,9 @@ class TestManifest:
         frame.to_parquet(paths.parquet, index=False)
         from src.common.schema import schema_from_dataframe
 
-        schema_from_dataframe(frame, target_col="price_eur_mwh").save(paths.schema)
+        schema_from_dataframe(
+            frame, target_col="price_eur_mwh", families={}
+        ).save(paths.schema)
         manifest = build_manifest(paths, cfg, raw_csv_path=None)
         write_manifest(paths, manifest)
 
@@ -119,7 +122,7 @@ class TestMaterialisationHash:
         cfg2 = PipelineConfig.model_validate(
             {
                 **_base_data(tmp_path),
-                "features": {"select": {"groups": ["calendar"]}},
+                "features": {"select": {"families": ["calendar.basic"]}},
             }
         )
         assert compute_materialisation_hash(cfg) == compute_materialisation_hash(cfg2)
@@ -137,7 +140,9 @@ def _write_frame_and_schema(paths):
         }
     )
     frame.to_parquet(paths.parquet, index=False)
-    schema_from_dataframe(frame, target_col="price_eur_mwh").save(paths.schema)
+    schema_from_dataframe(
+        frame, target_col="price_eur_mwh", families={}
+    ).save(paths.schema)
 
 
 class TestLegacyManifestFallback:
@@ -182,23 +187,54 @@ class TestLegacyManifestFallback:
         assert existing_manifest_path(paths) == paths.manifest
 
 
-class TestSupersetHashKeys:
-    """The hashed keys must all be real ``FeaturesConfig`` fields."""
+class TestSupersetHashCoversFeatureTree:
+    """The hash covers every feature leaf setting — and never the selection."""
 
-    def test_keys_are_features_config_fields(self):
-        """Positive: no phantom key (e.g. the removed 'rolling')."""
-        from src.common.superset import _MATERIALISATION_KEYS
-        from src.config.models import FeaturesConfig
-
-        assert set(_MATERIALISATION_KEYS) <= set(FeaturesConfig.model_fields)
-        assert "select" not in _MATERIALISATION_KEYS
-
-    def test_rolling_window_change_changes_hash(self, tmp_path):
-        """Negative: rolling windows (under lags) still invalidate the cache."""
-        a = PipelineConfig.model_validate(
-            {**_base_data(tmp_path), "features": {"lags": {"rolling_windows": [24]}}}
+    @pytest.mark.parametrize(
+        "features",
+        [
+            {"target": {"rolling": {"windows": [48]}}},
+            {"target": {"lag": {"periods": [1]}}},
+            {"calendar": {"holiday_adjacent": {"enabled": True}}},
+            {"weather": {"locations": ["krakow"]}},
+            {"external": {"generation": {"availability_lag_hours": 2}}},
+        ],
+    )
+    def test_any_leaf_change_changes_hash(self, tmp_path, features):
+        """Negative: any leaf setting change invalidates the cache."""
+        base = PipelineConfig.model_validate(_base_data(tmp_path))
+        changed = PipelineConfig.model_validate(
+            {**_base_data(tmp_path), "features": features}
         )
-        b = PipelineConfig.model_validate(
-            {**_base_data(tmp_path), "features": {"lags": {"rolling_windows": [48]}}}
+        assert compute_materialisation_hash(base) != compute_materialisation_hash(
+            changed
         )
-        assert compute_materialisation_hash(a) != compute_materialisation_hash(b)
+
+    def test_manifest_records_superset_families(self, tmp_path):
+        """Positive: the manifest counts the feature columns per family."""
+        from src.common.schema import schema_from_dataframe
+
+        cfg = PipelineConfig.model_validate(_base_data(tmp_path))
+        paths = superset_paths(cfg)
+        paths.ensure_dir()
+        frame = pd.DataFrame(
+            {
+                "timestamp": pd.date_range("2024-01-01", periods=3, freq="h", tz="UTC"),
+                "price_eur_mwh": [1.0, 2.0, 3.0],
+                "hour": [0, 1, 2],
+                "month": [1, 1, 1],
+                "lag_1h": [None, 1.0, 2.0],
+            }
+        )
+        frame.to_parquet(paths.parquet, index=False)
+        schema_from_dataframe(
+            frame,
+            target_col="price_eur_mwh",
+            families={
+                "hour": "calendar.basic",
+                "month": "calendar.basic",
+                "lag_1h": "target.lag",
+            },
+        ).save(paths.schema)
+        manifest = build_manifest(paths, cfg, raw_csv_path=None)
+        assert manifest.families == {"calendar.basic": 2, "target.lag": 1}

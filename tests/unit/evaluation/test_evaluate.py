@@ -86,6 +86,7 @@ class TestLoadTestFeatures:
         meta_schema = schema_from_dataframe(
             df_meta,
             target_col=sample_config.data.target_col,
+            families={c: schema.columns[c].family for c in feature_cols},
             meta_cols=("is_imputed",),
         )
         sidecar_dir = tmp_path / "with_sidecar"

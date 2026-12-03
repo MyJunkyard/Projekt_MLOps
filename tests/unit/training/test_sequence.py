@@ -5,9 +5,9 @@ from unittest import mock
 import numpy as np
 import pandas as pd
 
+from src.common.families import is_known_future
 from src.training.sequence import (
-    KNOWN_FUTURE_GROUPS,
-    feature_groups,
+    feature_availability,
     history_before,
     is_native_horizon,
     predict_sequence,
@@ -66,13 +66,18 @@ class TestHistory:
         assert kwargs["mode"] == "step1"
 
 
-class TestFeatureGroups:
-    def test_groups_and_known_future(self, sample_superset_frame):
-        """Positive: groups come from the schema; calendar/weather known."""
+class TestFeatureAvailability:
+    def test_availability_and_known_future(self, sample_superset_frame):
+        """Positive: availability comes from the schema; calendar/weather known."""
         _, schema = sample_superset_frame
-        groups = feature_groups(schema, ["hour", "lag_1h", "warsaw__temperature_2m"])
-        assert groups == {
-            "hour": "calendar", "lag_1h": "lag", "warsaw__temperature_2m": "weather"
+        availability = feature_availability(
+            schema, ["hour", "lag_1h", "warsaw__temperature_2m"]
+        )
+        assert availability == {
+            "hour": "known_future",
+            "lag_1h": "observed",
+            "warsaw__temperature_2m": "forecastable",
         }
-        assert {"calendar", "weather"} <= KNOWN_FUTURE_GROUPS
-        assert "lag" not in KNOWN_FUTURE_GROUPS
+        assert is_known_future(availability["hour"])
+        assert is_known_future(availability["warsaw__temperature_2m"])
+        assert not is_known_future(availability["lag_1h"])

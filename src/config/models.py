@@ -21,7 +21,7 @@ Design notes:
   at load time; ``pd.Timestamp(d, tz="UTC")`` and entsoe-py both accept
   ``date`` objects directly.
 - **Vocabulary Literals live here** (``SupportedMetric``,
-  ``CalendarFeature``, ...). They are the contract the validators and the
+  ``WeatherVariable``, ...). They are the contract the validators and the
   pipeline code share; a parametrized test pins
   ``SupportedMetric`` to what ``common.metrics.compute_metrics``
   actually implements.
@@ -56,19 +56,6 @@ SupportedMetric = Literal["mae", "rmse", "smape", "rmae", "mase", "r2"]
 
 SUPPORTED_METRICS: frozenset[str] = frozenset(get_args(SupportedMetric))
 
-#: Calendar feature names produced by ``features.calendar``.
-CalendarFeature = Literal[
-    "hour",
-    "day_of_week",
-    "month",
-    "week_of_year",
-    "is_holiday",
-    "is_workday",
-    "days_to_next_holiday",
-    "days_since_last_holiday",
-    "is_long_weekend",
-]
-
 #: Open-Meteo hourly weather variables.
 WeatherVariable = Literal[
     "temperature_2m",
@@ -81,23 +68,10 @@ WeatherVariable = Literal[
 #: ENTSO-E generation sources mapped to ``*_mw`` columns.
 GenerationSource = Literal["wind", "solar", "coal", "gas", "nuclear", "hydro"]
 
-#: ENTSO-E neighbour areas for cross-border day-ahead flows (EXP-006).
+#: ENTSO-E neighbour areas for cross-border physical flows (EXP-006).
 #: Each zone ``Z`` yields a raw ``flow_{z.lower()}_mw`` column at
-#: ingest and ``flow_{z.lower()}_lag{L}h`` after availability alignment.
+#: ingest and ``flow_{z.lower()}_mw_lag{L}h`` after availability alignment.
 CrossBorderZone = Literal["DE_LU", "CZ", "SK", "LT", "SE_4"]
-
-#: Raw external columns that may carry a real-time publication lag:
-#: the actual load plus one ``{source}_mw`` column per
-#: generation source plus one ``flow_{zone}_mw`` column per cross-border
-#: neighbour. ``features.availability_lags`` keys must come from this set
-#: so a typo fails at config load, not mid-run.
-RAW_EXTERNAL_COLUMNS: frozenset[str] = frozenset(
-    [
-        "load_mw",
-        *[f"{source}_mw" for source in get_args(GenerationSource)],
-        *[f"flow_{zone.lower()}_mw" for zone in get_args(CrossBorderZone)],
-    ]
-)
 
 TemporalResolution = Literal["hourly", "daily", "weekly"]
 
@@ -114,11 +88,6 @@ ForecastStrategy = Literal["single_step", "direct", "shared", "native"]
 #: TODO: Stage 5 - serve them with history context (docs/bugfix_tft_plan.md,
 #: "What TFT needs").
 SEQUENCE_MODEL_TYPES: frozenset[str] = frozenset({"lstm", "tft"})
-
-#: Calendar features declared in the vocabulary but not implemented.
-#: Listing one in ``features.calendar.include`` fails at load.
-#: TODO: WS3 - implement ``is_long_weekend`` (EXP-007).
-UNIMPLEMENTED_CALENDAR_FEATURES: frozenset[str] = frozenset({"is_long_weekend"})
 
 FillMethod = Literal["ffill", "interpolate"]
 
@@ -147,8 +116,18 @@ class EntsoeConfig(_Strict):
 
     bidding_zone: str = "PL"
     start_date: date = date(2018, 1, 1)
-    include_load: bool = True
     allow_synthetic: bool = False
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_include_load(cls, data: Any) -> Any:
+        """Point the unsupported ``include_load`` key to its feature leaf."""
+        if isinstance(data, dict) and "include_load" in data:
+            raise ValueError(
+                "data.entsoe.include_load is not supported — load is acquired "
+                "when features.external.load.enabled is true"
+            )
+        return data
 
     @field_validator("bidding_zone", mode="before")
     @classmethod
@@ -231,77 +210,90 @@ class TemporalConfig(_Strict):
         return {"hourly": "h", "daily": "D", "weekly": "W"}[self.resolution]
 
 
-class CalendarConfig(_Strict):
-    """``features.calendar`` — calendar and holiday features.
+class FeatureLeaf(_Strict):
+    """Base of every feature config leaf ``features.<area>.<leaf>``.
 
-    ``include`` filters the calendar columns the featuriser emits. Features
-    computed from UTC timestamps (documented limitation, see
-    ``features/calendar.py``).
+    Each leaf produces exactly one feature family ``<area>.<leaf>``
+    (``src/common/families.py``; the one-to-one mapping is pinned by a
+    test). ``enabled`` means "the superset contains this family" — never
+    "this run uses it" (that is ``features.select``).
     """
 
     enabled: bool = False
-    include: list[CalendarFeature] = [
-        "hour",
-        "day_of_week",
-        "month",
-        "week_of_year",
-        "is_holiday",
-        "is_workday",
-        "days_to_next_holiday",
-        "days_since_last_holiday",
-    ]
-
-    @field_validator("include")
-    @classmethod
-    def _only_implemented(cls, v: list[str]) -> list[str]:
-        """Reject vocabulary entries whose feature code does not exist yet."""
-        pending = sorted(set(v) & UNIMPLEMENTED_CALENDAR_FEATURES)
-        if pending:
-            raise ValueError(
-                f"features.calendar.include lists {pending}, which is not "
-                "implemented (planned in WS3, EXP-007) — remove it from the list"
-            )
-        return v
 
 
-class WeatherDerivativesConfig(_Strict):
-    """``features.weather.derivatives`` — smoothed weather derivatives.
+def _unique_sorted(v: list[Any]) -> list[Any]:
+    """Dedupe and sort a list-valued setting (order carries no meaning)."""
+    return sorted(set(v))
 
-    One derivative per configured ``variables`` entry, per ``order``,
-    after smoothing with a ``smooth_window`` rolling mean (the same
-    smooth-then-differencing recipe as ``features.derivatives`` for the
-    target). ``variables`` must be a subset of ``features.weather.variables``
-    — validated on ``WeatherConfig`` when the block is enabled, because a
-    derivative cannot exist without its base column.
 
-    The block is validated and logged as run params, but featurise does not
-    build these columns.
+# -- calendar ---------------------------------------------------------------
+
+
+class CalendarBasicConfig(FeatureLeaf):
+    """``features.calendar.basic`` — hour, day of week, month, week of year,
+    holiday and workday flags (family ``calendar.basic``).
+
+    Computed from UTC timestamps (documented limitation, see
+    ``features/calendar.py``). Columns that carry no information at the
+    resolution are dropped (``hour`` at daily, also the weekday columns at
+    weekly).
+    """
+
+
+class CalendarHolidayAdjacentConfig(FeatureLeaf):
+    """``features.calendar.holiday_adjacent`` — distance to the nearest
+    holidays (family ``calendar.holiday_adjacent``)."""
+
+
+class CalendarConfig(_Strict):
+    """``features.calendar`` — calendar area."""
+
+    basic: CalendarBasicConfig = CalendarBasicConfig()
+    holiday_adjacent: CalendarHolidayAdjacentConfig = CalendarHolidayAdjacentConfig()
+
+
+# -- weather ----------------------------------------------------------------
+
+
+class WeatherLevelConfig(FeatureLeaf):
+    """``features.weather.level`` — weather variables per location (family
+    ``weather.level``), from the area's ``variables`` × ``locations``."""
+
+
+class WeatherDerivativeConfig(FeatureLeaf):
+    """``features.weather.derivative`` — smoothed weather derivatives
+    (family ``weather.derivative``).
+
+    One derivative per configured ``variables`` entry, location, ``order``
+    and smoothing window (the same smooth-then-difference recipe as
+    ``features.target.derivative``). Validated on :class:`WeatherConfig`:
+    requires ``weather.level`` and ``variables`` ⊆ the area's variables.
 
     TODO: WS3 - build the weather derivative columns (EXP-011).
     """
 
-    enabled: bool = False
     variables: list[WeatherVariable] = ["wind_speed_100m"]
     order: list[PositiveInt] = [1]
     smooth_windows: list[PositiveInt] = [3]
 
-    @field_validator("smooth_windows")
+    @field_validator("order", "smooth_windows")
     @classmethod
-    def _unique_sorted(cls, v: list[int]) -> list[int]:
-        """Dedupe and sort: windows are a set, order carries no meaning."""
-        return sorted(set(v))
+    def _dedupe_sort(cls, v: list[Any]) -> list[Any]:
+        """Dedupe and sort: the values are a set, order carries no meaning."""
+        return _unique_sorted(v)
 
 
 class WeatherConfig(_Strict):
-    """``features.weather`` — Open-Meteo weather features.
+    """``features.weather`` — Open-Meteo weather area.
 
-    ``allow_synthetic`` gates the synthetic weather fallback explicitly:
-    synthetic weather is never generated
-    silently — with the default ``false``, a failed download raises, and
-    the featurise stage refuses a synthetic-marked cache.
+    ``variables``, ``locations`` and ``allow_synthetic`` are area-level
+    *acquisition* settings shared by both leaves (ingest downloads them once
+    whenever ``level`` is enabled). ``allow_synthetic`` gates the synthetic
+    weather fallback explicitly: with the default ``false`` a failed download
+    raises and featurise refuses a synthetic-marked cache.
     """
 
-    enabled: bool = False
     variables: list[WeatherVariable] = [
         "temperature_2m",
         "wind_speed_100m",
@@ -311,7 +303,13 @@ class WeatherConfig(_Strict):
     ]
     locations: list[str] = ["warsaw"]
     allow_synthetic: bool = False
-    derivatives: WeatherDerivativesConfig = WeatherDerivativesConfig()
+    level: WeatherLevelConfig = WeatherLevelConfig()
+    derivative: WeatherDerivativeConfig = WeatherDerivativeConfig()
+
+    @property
+    def acquired(self) -> bool:
+        """Whether ingest/featurise need the weather data at all."""
+        return self.level.enabled
 
     @field_validator("locations")
     @classmethod
@@ -330,106 +328,189 @@ class WeatherConfig(_Strict):
         return v
 
     @model_validator(mode="after")
-    def _derivatives_subset_of_variables(self) -> "WeatherConfig":
-        """Derivative variables must exist among the weather variables.
+    def _derivative_needs_level(self) -> "WeatherConfig":
+        """A derivative needs its level columns and a configured variable.
 
-        Checked only while the block is enabled: with ``derivatives.enabled:
-        false`` the list is inert, so a narrowed ``weather.variables`` must
-        not fail at load for an unused block.
+        Checked only while the derivative leaf is enabled, so a narrowed
+        ``variables`` list does not fail for an unused leaf.
         """
-        if self.derivatives.enabled:
-            unknown = sorted(set(self.derivatives.variables) - set(self.variables))
+        if self.derivative.enabled:
+            if not self.level.enabled:
+                raise ValueError(
+                    "features.weather.derivative requires "
+                    "features.weather.level.enabled: true — derivatives are "
+                    "computed from the level columns"
+                )
+            unknown = sorted(set(self.derivative.variables) - set(self.variables))
             if unknown:
                 raise ValueError(
-                    f"features.weather.derivatives.variables {unknown} not in "
-                    f"features.weather.variables {sorted(self.variables)} — "
-                    "a derivative cannot exist without its base column"
+                    f"features.weather.derivative.variables {unknown} not in "
+                    f"features.weather.variables {sorted(self.variables)}"
                 )
         return self
 
 
-class LagsConfig(_Strict):
-    """``features.lags`` — lag and rolling-window features.
+# -- target history ---------------------------------------------------------
+
+
+class TargetLagConfig(FeatureLeaf):
+    """``features.target.lag`` — lagged target values (family ``target.lag``).
 
     ``periods`` are past offsets in native time steps (hours at hourly
-    resolution); ``rolling_windows`` are trailing window sizes over which
-    mean/std of the target are computed. Both lists are normalized to
-    unique sorted values at load time so the generated column order is
-    deterministic regardless of YAML order.
+    resolution).
     """
 
-    enabled: bool = False
     periods: list[PositiveInt] = [1, 2, 3, 24, 48, 168]
-    rolling_windows: list[PositiveInt] = [24, 168]
 
-    @field_validator("periods", "rolling_windows")
+    @field_validator("periods")
     @classmethod
-    def _unique_sorted(cls, v: list[int]) -> list[int]:
-        """Dedupe and sort: duplicate periods would rebuild the same column."""
-        return sorted(set(v))
+    def _dedupe_sort(cls, v: list[Any]) -> list[Any]:
+        """Dedupe and sort: the values are a set, order carries no meaning."""
+        return _unique_sorted(v)
 
 
-class DerivativesConfig(_Strict):
-    """``features.derivatives`` — smoothed target derivatives."""
+class TargetRollingConfig(FeatureLeaf):
+    """``features.target.rolling`` — trailing rolling mean/std of the target
+    (family ``target.rolling``); ``windows`` in native time steps."""
 
-    enabled: bool = False
+    windows: list[PositiveInt] = [24, 168]
+
+    @field_validator("windows")
+    @classmethod
+    def _dedupe_sort(cls, v: list[Any]) -> list[Any]:
+        """Dedupe and sort: the values are a set, order carries no meaning."""
+        return _unique_sorted(v)
+
+
+class TargetDerivativeConfig(FeatureLeaf):
+    """``features.target.derivative`` — smoothed target derivatives (family
+    ``target.derivative``): one column per ``order`` × ``smooth_windows``."""
+
     order: list[PositiveInt] = [1, 2]
     smooth_windows: list[PositiveInt] = [3, 6, 12]
 
-    @field_validator("smooth_windows")
+    @field_validator("order", "smooth_windows")
     @classmethod
-    def _unique_sorted(cls, v: list[int]) -> list[int]:
-        """Dedupe and sort: windows are a set, order carries no meaning."""
-        return sorted(set(v))
+    def _dedupe_sort(cls, v: list[Any]) -> list[Any]:
+        """Dedupe and sort: the values are a set, order carries no meaning."""
+        return _unique_sorted(v)
 
 
-class GenerationMixConfig(_Strict):
-    """``features.generation_mix`` — ENTSO-E generation by source.
+class TargetConfig(_Strict):
+    """``features.target`` — target-history area."""
 
-    The raw ``{source}_mw`` columns are acquired by ingest; the
-    availability alignment (``features.availability_lags``) turns them
-    into deployment-consistent ``{source}_mw_lag{L}h`` features — the
-    raw columns never reach ``features.parquet`` (see
-    ``features.main.build_features``).
+    lag: TargetLagConfig = TargetLagConfig()
+    rolling: TargetRollingConfig = TargetRollingConfig()
+    derivative: TargetDerivativeConfig = TargetDerivativeConfig()
+
+
+# -- external actuals -------------------------------------------------------
+
+
+class _ExternalLeaf(FeatureLeaf):
+    """An external actual, aligned to its real-time publication lag.
+
+    The raw ``*_mw`` columns are replaced by ``{col}_lag{L}{suffix}`` — the
+    value actually known at prediction time — so training matches the
+    deployed information set. Raw columns of a disabled leaf are dropped
+    from the superset; they never become features unlagged.
     """
 
-    enabled: bool = False
-    sources: list[GenerationSource] = [
-        "wind",
-        "solar",
-        "coal",
-        "gas",
-        "nuclear",
-        "hydro",
-    ]
+    availability_lag_hours: PositiveInt = 1
+
+    def raw_columns(self) -> list[str]:
+        """Raw ingest columns this leaf aligns (configured members only)."""
+        raise NotImplementedError
+
+    @classmethod
+    def possible_raw_columns(cls) -> list[str]:
+        """Every raw column this leaf could ever produce (vocabulary)."""
+        raise NotImplementedError
+
+
+class ExternalLoadConfig(_ExternalLeaf):
+    """``features.external.load`` — actual load (family ``external.load``).
+
+    Also the acquisition switch: ingest downloads load only when enabled.
+    """
+
+    def raw_columns(self) -> list[str]:
+        """``["load_mw"]``."""
+        return ["load_mw"]
+
+    @classmethod
+    def possible_raw_columns(cls) -> list[str]:
+        """``["load_mw"]``."""
+        return ["load_mw"]
+
+
+class ExternalGenerationConfig(_ExternalLeaf):
+    """``features.external.generation`` — actual generation per source
+    (family ``external.generation``); the acquisition switch for the
+    generation download."""
+
+    # No "nuclear" by default: Poland has no operating nuclear plant, so the
+    # column would be all-NaN and drop_long_gaps would delete every row.
+    sources: list[GenerationSource] = ["coal", "gas", "hydro", "solar", "wind"]
 
     @field_validator("sources")
     @classmethod
-    def _unique_sorted(cls, v: list[str]) -> list[str]:
-        """Dedupe and sort: duplicate sources would rebuild the same column."""
-        return sorted(set(v))
+    def _dedupe_sort(cls, v: list[Any]) -> list[Any]:
+        """Dedupe and sort: the values are a set, order carries no meaning."""
+        return _unique_sorted(v)
+
+    def raw_columns(self) -> list[str]:
+        """``{source}_mw`` per configured source."""
+        return [f"{source}_mw" for source in self.sources]
+
+    @classmethod
+    def possible_raw_columns(cls) -> list[str]:
+        """``{source}_mw`` for every known source."""
+        return [f"{source}_mw" for source in get_args(GenerationSource)]
 
 
-class CrossBorderFlowsConfig(_Strict):
-    """``features.cross_border_flows`` — ENTSO-E cross-border flows (EXP-006).
-
-    ``neighbours`` are ENTSO-E Area codes: each ``Z`` names a raw
-    ``flow_{z.lower()}_mw`` column and, once listed in
-    ``features.availability_lags``, a deployment-consistent
-    ``flow_{z.lower()}_lag{L}h`` feature. The block is validated, but
-    ingest does not download the flows.
+class ExternalCrossBorderConfig(_ExternalLeaf):
+    """``features.external.cross_border`` — net cross-border physical flows
+    (family ``external.cross_border``), one ``flow_{zone}_mw`` per neighbour.
 
     TODO: WS2 - download the cross-border flows at ingest.
     """
 
-    enabled: bool = False
-    neighbours: list[CrossBorderZone] = ["DE_LU", "CZ", "SK", "LT", "SE_4"]
+    neighbours: list[CrossBorderZone] = ["CZ", "DE_LU", "LT", "SE_4", "SK"]
 
     @field_validator("neighbours")
     @classmethod
-    def _unique_sorted(cls, v: list[str]) -> list[str]:
-        """Dedupe and sort: duplicate zones would rebuild the same column."""
-        return sorted(set(v))
+    def _dedupe_sort(cls, v: list[Any]) -> list[Any]:
+        """Dedupe and sort: the values are a set, order carries no meaning."""
+        return _unique_sorted(v)
+
+    def raw_columns(self) -> list[str]:
+        """``flow_{zone}_mw`` per configured neighbour."""
+        return [f"flow_{zone.lower()}_mw" for zone in self.neighbours]
+
+    @classmethod
+    def possible_raw_columns(cls) -> list[str]:
+        """``flow_{zone}_mw`` for every known neighbour."""
+        return [f"flow_{zone.lower()}_mw" for zone in get_args(CrossBorderZone)]
+
+
+class ExternalConfig(_Strict):
+    """``features.external`` — external-actuals area."""
+
+    load: ExternalLoadConfig = ExternalLoadConfig()
+    generation: ExternalGenerationConfig = ExternalGenerationConfig()
+    cross_border: ExternalCrossBorderConfig = ExternalCrossBorderConfig()
+
+    def leaves(self) -> dict[str, _ExternalLeaf]:
+        """``{leaf name: leaf config}`` in a stable order."""
+        return {
+            "load": self.load,
+            "generation": self.generation,
+            "cross_border": self.cross_border,
+        }
+
+
+# -- selection --------------------------------------------------------------
 
 
 class FeatureSelection(_Strict):
@@ -437,104 +518,92 @@ class FeatureSelection(_Strict):
 
     Read by training/evaluation only; it never triggers ingest or
     featurise. The default ``features.select: null`` means "all feature
-    columns in the materialised superset". Schema
-    existence of a group/column is checked at train time against the
-    superset sidecar (``training/loader.py``), not here — the superset
-    may not exist at config-load time.
+    columns in the materialised superset".
+
+    ``families`` are leaf feature families (``src/common/families.py``,
+    e.g. ``calendar.basic``, ``target.lag``), matched exactly — no prefixes
+    or aliases, so a feature family added later never joins an existing
+    selection. ``columns`` adds individual columns (sub-family picks).
+    Existence is checked at train time against the superset sidecar
+    (``common/selection.resolve_selection``), not here — the superset may
+    not exist at config-load time.
     """
 
-    groups: list[str] = []
+    families: list[str] = []
     columns: list[str] = []
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_groups(cls, data: Any) -> Any:
+        """Reject the unsupported ``groups`` key with a hint to ``families``."""
+        if isinstance(data, dict) and "groups" in data:
+            raise ValueError(
+                "features.select.groups is not supported — use "
+                "features.select.families "
+                "(leaf families such as calendar.basic, target.lag, "
+                "weather.level — see src/common/families.py)"
+            )
+        return data
 
     @model_validator(mode="after")
     def _at_least_one_non_empty(self) -> "FeatureSelection":
         """An explicit selection must pick something, with no blank names."""
-        blank = [name for name in (*self.groups, *self.columns) if not name.strip()]
+        blank = [
+            name for name in (*self.families, *self.columns) if not name.strip()
+        ]
         if blank:
             raise ValueError(
                 f"features.select entries must be non-empty strings, got {blank!r}"
             )
-        if not self.groups and not self.columns:
+        if not self.families and not self.columns:
             raise ValueError(
-                "features.select must list at least one group or column "
+                "features.select must list at least one family or column "
                 "(omit features.select — null — to train on all columns)"
             )
         return self
 
 
+#: Feature config keys that no longer exist, with where their content lives.
+_LEGACY_FEATURE_KEYS: dict[str, str] = {
+    "lags": "features.target.lag (periods) and features.target.rolling (windows)",
+    "derivatives": "features.target.derivative",
+    "generation_mix": "features.external.generation",
+    "cross_border_flows": "features.external.cross_border",
+    "availability_lags": (
+        "availability_lag_hours on features.external.load / generation / "
+        "cross_border"
+    ),
+}
+
+
 class FeaturesConfig(_Strict):
-    """``features`` — feature-group toggles and their settings.
+    """``features`` — the feature tree: areas, and leaves that mirror families.
 
-    Every group defaults to *disabled*, so a minimal config yields no
-    engineered features; ``params.yaml`` turns groups on explicitly.
-
-    ``availability_lags`` maps each raw external column
-    to its real-time publication lag in hours. The alignment block in
-    ``build_features`` replaces every configured raw column with
-    ``{col}_lag{L}h`` — the value actually known at prediction time —
-    so training matches the deployed information set (no leakage).
+    Every ``features.<area>.<leaf>`` produces exactly one feature family
+    ``<area>.<leaf>`` and defaults to *disabled*, so a minimal config yields
+    no engineered features. The leaves define what the superset contains;
+    ``select`` chooses what a run trains on.
     """
 
     calendar: CalendarConfig = CalendarConfig()
     weather: WeatherConfig = WeatherConfig()
-    lags: LagsConfig = LagsConfig()
-    derivatives: DerivativesConfig = DerivativesConfig()
-    generation_mix: GenerationMixConfig = GenerationMixConfig()
-    cross_border_flows: CrossBorderFlowsConfig = CrossBorderFlowsConfig()
-    availability_lags: dict[str, PositiveInt] = {}
+    target: TargetConfig = TargetConfig()
+    external: ExternalConfig = ExternalConfig()
     select: FeatureSelection | None = None
 
-    @field_validator("availability_lags")
+    @model_validator(mode="before")
     @classmethod
-    def _keys_are_known_raw_columns(
-        cls, v: dict[str, int]
-    ) -> dict[str, int]:
-        """Lag keys must be known raw external columns (typo guard)."""
-        unknown = sorted(set(v) - RAW_EXTERNAL_COLUMNS)
-        if unknown:
-            raise ValueError(
-                f"features.availability_lags has unknown column(s) "
-                f"{unknown} — keys must be raw external columns "
-                f"(known: {sorted(RAW_EXTERNAL_COLUMNS)})"
-            )
-        return v
-
-    @model_validator(mode="after")
-    def _generation_sources_covered(self) -> "FeaturesConfig":
-        """Enabled externals must have an ``availability_lags`` entry.
-
-        A ``{source}_mw`` or ``flow_{zone}_mw`` column without a lag entry
-        would flow into the feature matrix as a current-hour value —
-        exactly the deployment leakage this mechanism prevents — so the
-        omission fails at load time.
-        """
-        if self.generation_mix.enabled:
-            missing = sorted(
-                f"{source}_mw"
-                for source in self.generation_mix.sources
-                if f"{source}_mw" not in self.availability_lags
-            )
-            if missing:
+    def _reject_legacy_keys(cls, data: Any) -> Any:
+        """Point removed block keys to their place in the feature tree."""
+        if isinstance(data, dict):
+            legacy = sorted(set(data) & set(_LEGACY_FEATURE_KEYS))
+            if legacy:
+                hints = "; ".join(f"{k} -> {_LEGACY_FEATURE_KEYS[k]}" for k in legacy)
                 raise ValueError(
-                    f"features.generation_mix is enabled but "
-                    f"features.availability_lags has no entry for "
-                    f"{missing} — every generation source must declare "
-                    "its real-time publication lag (>= 1 hour)."
+                    f"features.{legacy[0]} is not supported — the feature "
+                    f"config mirrors the feature families: {hints}"
                 )
-        if self.cross_border_flows.enabled:
-            missing_flows = sorted(
-                f"flow_{zone.lower()}_mw"
-                for zone in self.cross_border_flows.neighbours
-                if f"flow_{zone.lower()}_mw" not in self.availability_lags
-            )
-            if missing_flows:
-                raise ValueError(
-                    f"features.cross_border_flows is enabled but "
-                    f"features.availability_lags has no entry for "
-                    f"{missing_flows} — every cross-border flow must declare "
-                    "its real-time publication lag (>= 1 hour)."
-                )
-        return self
+        return data
 
 
 class ModelConfig(_Strict):

@@ -100,18 +100,18 @@ class TestSequenceDispatch:
             self.training_history_ = [{"iteration": 1, "loss": 0.1}]
 
     def test_sequence_model_gets_val_and_context(self, caplog):
-        """Positive: timestamps / groups / val passed; ES rounds ignored."""
+        """Positive: timestamps / availability / val passed; ES rounds ignored."""
         import pandas as pd
 
         X_tr, y_tr, X_va, y_va = _data()
         ts = pd.Series(pd.date_range("2024", periods=80, freq="h", tz="UTC"))
-        inputs = SequenceInputs(ts, ts[:40], {"a": "lag"})
+        inputs = SequenceInputs(ts, ts[:40], {"a": "observed"})
         model = self._Seq()
         result = fit_model(
             model, X_tr, y_tr, X_va, y_va,
             FitOptions(early_stopping_rounds=5), sequence_inputs=inputs,
         )
-        assert model.kwargs["feature_groups"] == {"a": "lag"}
+        assert model.kwargs["feature_availability"] == {"a": "observed"}
         assert model.kwargs["X_val"] is X_va
         assert result.training_history == [{"iteration": 1, "loss": 0.1}]
         assert "ignored" in caplog.text

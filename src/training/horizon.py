@@ -161,7 +161,7 @@ def with_horizon_step(schema: FeatureSchema) -> FeatureSchema:
     columns[HORIZON_STEP_COL] = ColumnSpec(
         name=HORIZON_STEP_COL,
         role=ColumnRole.FEATURE,
-        group="horizon",
+        family="horizon",
         dtype="int64",
         description="forecast step 1..H of the shared multi-step model",
     )

@@ -41,8 +41,8 @@ class TestStrategyFromRunParams:
     def test_run_params_win(self, client):
         """Positive: the run's strategy/horizon override the config."""
         client.return_value.get_run.return_value.data.params = {
-            "temporal_strategy": "direct",
-            "horizon": "6",
+            "temporal.strategy": "direct",
+            "temporal.horizon": "6",
         }
         assert get_run_temporal(_cfg(), "run-1") == ("direct", 6)
 
@@ -152,7 +152,11 @@ class TestSharedRunColumns:
 
         _, schema = sample_superset_frame
         mock_read.return_value = FeatureSchema(
-            columns={"gone": ColumnSpec(name="gone", role=ColumnRole.FEATURE)}
+            columns={
+                "gone": ColumnSpec(
+                    name="gone", role=ColumnRole.FEATURE, family="target.lag"
+                )
+            }
         )
         with pytest.raises(ValueError, match="gone"):
             resolve_evaluate_columns(_cfg(), schema, run_id="run-1")

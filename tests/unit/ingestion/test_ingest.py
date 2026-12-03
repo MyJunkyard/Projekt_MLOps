@@ -58,7 +58,7 @@ class TestGenerateSyntheticData:
 
         load_mw is included by default so the synthetic fallback is
         schema-compatible with real ENTSO-E downloads made with
-        data.entsoe.include_load: true.
+        features.external.load.enabled: true.
         """
         df = generate_synthetic_data(n_hours=100)
         assert list(df.columns) == ["timestamp", "price_eur_mwh", "load_mw"]
@@ -240,7 +240,8 @@ class TestDownloadEntsoeData:
         )
 
         df = download_entsoe_data(sample_config_stage2.data.entsoe)
-        # include_load defaults to true, so load_mw is merged in
+        # include_load defaults to true, so load_mw is merged in (ingest
+        # passes features.external.load.enabled)
         assert list(df.columns) == ["timestamp", "price_eur_mwh", "load_mw"]
         assert len(df) == 24
         mock_client.query_load.assert_called_once()
@@ -260,13 +261,9 @@ class TestDownloadEntsoeData:
         mock_client.query_day_ahead_prices.return_value = prices
 
         entsoe = EntsoeConfig.model_validate(
-            {
-                "bidding_zone": "PL",
-                "start_date": "2024-01-01",
-                "include_load": False,
-            }
+            {"bidding_zone": "PL", "start_date": "2024-01-01"}
         )
-        df = download_entsoe_data(entsoe)
+        df = download_entsoe_data(entsoe, include_load=False)
         mock_client.query_load.assert_not_called()
         assert list(df.columns) == ["timestamp", "price_eur_mwh"]
         assert len(df) == 24
@@ -413,7 +410,7 @@ class TestDownloadEntsoeData:
             "Invalid country code."
         )
         entsoe = EntsoeConfig.model_validate(
-            {"bidding_zone": "PL", "start_date": "2024-01-01", "include_load": False}
+            {"bidding_zone": "PL", "start_date": "2024-01-01"}
         )
         with mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}):
             with caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe"):
@@ -467,7 +464,7 @@ class TestDownloadEntsoeData:
             "Invalid country code."
         )
         entsoe = EntsoeConfig.model_validate(
-            {"bidding_zone": "PL", "start_date": "2024-01-01", "include_load": False}
+            {"bidding_zone": "PL", "start_date": "2024-01-01"}
         )
         with (
             caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe"),

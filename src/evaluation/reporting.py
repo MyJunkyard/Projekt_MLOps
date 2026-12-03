@@ -88,8 +88,8 @@ def get_run_temporal(cfg: PipelineConfig, run_id: str | None) -> tuple[str, int]
             strategy,
         )
         return strategy, horizon
-    run_strategy = params.get("temporal_strategy", strategy)
-    run_horizon = int(params.get("horizon", horizon))
+    run_strategy = params.get("temporal.strategy", strategy)
+    run_horizon = int(params.get("temporal.horizon", horizon))
     if (run_strategy, run_horizon) != (strategy, horizon):
         logger.info(
             "Run %s was trained with strategy=%s horizon=%d (config says %s/%d); "

@@ -5,7 +5,8 @@ must accommodate:
 
 1. They need **time structure** (timestamps, to build a time index across
    the gaps left by NaN-row drops) and **feature roles** (known-future vs
-   observed-only inputs, from the schema groups).
+   observed-only inputs, from each column's registered availability —
+   ``common/families.py``).
 2. They need **history at predict time**: the rows before the evaluation
    window feed the encoder. A bare ``predict(X)`` (pyfunc, serving) has none,
    so it fails loudly instead of returning a silent garbage forecast.
@@ -28,14 +29,12 @@ import pandas as pd
 
 from src.common.schema import FeatureSchema
 
-#: Schema groups whose values are known for the future at forecast time:
-#: calendar fields are deterministic, weather is assumed available as a
-#: forecast (in training the archive actuals stand in for it), ``horizon``
-#: is the step id.
+#: Known-future inputs are the columns whose availability is ``known_future``
+#: (calendar, horizon step) or ``forecastable`` (weather: in training the
+#: archive actuals stand in for the forecast). Everything ``observed`` (target
+#: history, lagged load/generation/flows) feeds the encoder only
+#: (``common.families.is_known_future``).
 #: TODO: Stage 5 - feed forecast weather at serving (docs/bugfix_tft_plan.md).
-#: Every other group (target lags/rolling, availability-lagged externals,
-#: derivatives, raw externals, resample/imputation flags) is observed-only.
-KNOWN_FUTURE_GROUPS: frozenset[str] = frozenset({"calendar", "weather", "horizon"})
 
 PredictMode = Literal["step1", "all"]
 
@@ -58,7 +57,7 @@ class SequenceForecaster(Protocol):
         y: pd.Series | np.ndarray,
         *,
         timestamps: pd.Series,
-        feature_groups: Mapping[str, str],
+        feature_availability: Mapping[str, str],
         X_val: pd.DataFrame | None = None,
         y_val: pd.Series | np.ndarray | None = None,
         val_timestamps: pd.Series | None = None,
@@ -98,11 +97,13 @@ def is_native_horizon(model: object) -> bool:
     return getattr(type(model), "native_horizon", False) is True
 
 
-def feature_groups(
+def feature_availability(
     schema: FeatureSchema, feature_cols: Sequence[str]
 ) -> dict[str, str]:
-    """``{column: schema group}`` for the model's input columns."""
-    return {name: schema.columns[name].group for name in feature_cols}
+    """``{column: availability}`` for the model's input columns."""
+    return {
+        name: str(schema.columns[name].availability) for name in feature_cols
+    }
 
 
 def history_before(

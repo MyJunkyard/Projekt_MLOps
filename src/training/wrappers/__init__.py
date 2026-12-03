@@ -1,7 +1,7 @@
 """training/wrappers/ — sequence-model wrappers (LSTM, TFT).
 
 Both implement the ``training.sequence.SequenceForecaster`` contract
-(``fit`` with timestamps / feature groups / val split, ``predict`` with
+(``fit`` with timestamps / feature availability / val split, ``predict`` with
 history) and expose ``training_history_`` for the loss-curve artifact.
 
 Imports are **lazy** (PEP 562 ``__getattr__``): importing this package — or
