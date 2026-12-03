@@ -12,6 +12,7 @@ import logging
 import pandas as pd
 import pytest
 
+from src.common import superset as superset_module
 from src.common.superset import (
     build_manifest,
     compute_materialisation_hash,
@@ -155,6 +156,17 @@ class TestMaterialisationHash:
         assert compute_materialisation_hash(mean) == compute_materialisation_hash(
             weighted
         )
+
+    def test_feature_semantics_version_changes_hash(self, tmp_path, monkeypatch):
+        """Negative: same config, new feature semantics = a stale superset."""
+        cfg = PipelineConfig.model_validate({**_base_data(tmp_path), "features": {}})
+        before = compute_materialisation_hash(cfg)
+        monkeypatch.setattr(
+            superset_module,
+            "FEATURE_SEMANTICS_VERSION",
+            superset_module.FEATURE_SEMANTICS_VERSION + 1,
+        )
+        assert compute_materialisation_hash(cfg) != before
 
 
 def _write_frame_and_schema(paths):

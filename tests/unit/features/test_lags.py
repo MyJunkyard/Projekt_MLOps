@@ -104,9 +104,11 @@ class TestAddRollingFeatures:
             }
         )
         result = add_rolling_features(df, "price_eur_mwh", windows=[3])
-        # Rolling mean with min_periods=1: [1, 1.5, 2, 3, 4]
-        expected = [1.0, 1.5, 2.0, 3.0, 4.0]
-        assert result["rolling_mean_3h"].tolist() == pytest.approx(expected)
+        # Window over the known history (rows t-3 … t-1), min_periods=1:
+        # [NaN, 1, 1.5, 2, 3]
+        assert isnan(result["rolling_mean_3h"].iloc[0])
+        expected = [1.0, 1.5, 2.0, 3.0]
+        assert result["rolling_mean_3h"].iloc[1:].tolist() == pytest.approx(expected)
 
     def test_rolling_std_correct(self):
         """Positive: rolling std matches hand-computed values."""
@@ -117,14 +119,14 @@ class TestAddRollingFeatures:
             }
         )
         result = add_rolling_features(df, "price_eur_mwh", windows=[3])
-        # Rolling std with min_periods=1: [NaN, 0.707, 1.0, 1.0, 1.0]
-        assert (
-            isnan(result["rolling_std_3h"].iloc[0])
-        )  # NaN
-        assert result["rolling_std_3h"].iloc[2] == pytest.approx(1.0)
+        # Std over rows t-3 … t-1: [NaN, NaN, 0.707, 1.0, 1.0]
+        assert isnan(result["rolling_std_3h"].iloc[0])
+        assert isnan(result["rolling_std_3h"].iloc[1])
+        assert result["rolling_std_3h"].iloc[2] == pytest.approx(0.5**0.5)
+        assert result["rolling_std_3h"].iloc[3] == pytest.approx(1.0)
 
     def test_no_future_leakage(self):
-        """Positive: rolling window does not include future rows."""
+        """Negative: the window includes neither future rows nor row t."""
         df = pd.DataFrame(
             {
                 "timestamp": pd.date_range("2024-01-01", periods=5, freq="h", tz="UTC"),
@@ -132,8 +134,20 @@ class TestAddRollingFeatures:
             }
         )
         result = add_rolling_features(df, "price_eur_mwh", windows=[3])
-        # Row 2 (index 2) should only use rows 0-2, not row 3
-        assert result["rolling_mean_3h"].iloc[2] == pytest.approx(2.0)
+        # Row 2 uses rows 0-1 only — not its own target (row 2) nor row 3
+        assert result["rolling_mean_3h"].iloc[2] == pytest.approx(1.5)
+
+    def test_window_matches_lags(self):
+        """Positive: rolling_mean_w of row t = mean of lags 1..w."""
+        y = pd.Series(np.random.default_rng(2).normal(50.0, 10.0, 30))
+        df = pd.DataFrame({"price_eur_mwh": y})
+        result = add_rolling_features(df, "price_eur_mwh", windows=[4])
+        lags = pd.concat([y.shift(p) for p in range(1, 5)], axis=1)
+        pd.testing.assert_series_equal(
+            result["rolling_mean_4h"].iloc[4:],
+            lags.mean(axis=1).iloc[4:],
+            check_names=False,
+        )
 
     def test_default_windows_match_constant(self):
         """Positive: ``windows=None`` falls back to DEFAULT_ROLLING_WINDOWS."""
@@ -331,7 +345,7 @@ class TestNoLeakageAcrossSplits:
             )
 
     def test_split_boundary_rolling_spans_preceding_actuals(self):
-        """Positive: first val row's rolling mean covers pre-split rows."""
+        """Positive: first val row's rolling mean covers the 24 pre-split rows."""
         cfg = _lags_only_config(periods=[1], windows=[24])
         featured, _ = build_features(
             _hourly_frame(), cfg.features, cfg.data.target_col
@@ -340,7 +354,9 @@ class TestNoLeakageAcrossSplits:
         by_ts = featured.set_index("timestamp")["price_eur_mwh"]
 
         first_ts = val["timestamp"].iloc[0]
-        expected = by_ts[first_ts - pd.Timedelta(hours=23) : first_ts].mean()
+        expected = by_ts[
+            first_ts - pd.Timedelta(hours=24) : first_ts - pd.Timedelta(hours=1)
+        ].mean()
         assert val["rolling_mean_24h"].iloc[0] == pytest.approx(expected)
 
     def test_no_nan_lag_values_after_split(self):

@@ -57,6 +57,17 @@ These apply across the notebook — read them before quoting any number.
   forecast-vs-actual caveat applies. EXP-011's derivatives
   (`{location}__{variable}_diff_{n}_w{w}`, family `weather.derivative`) use
   the current hour's actual, so at serving time they also need a forecast.
+- **Time anchor** — a row with timestamp `t` predicts `y_t` and its target
+  features know the target only up to `t − 1`: `lag_{p}` (p ≥ 1), rolling
+  statistics over `t − w … t − 1`, target derivatives on the target shifted
+  by one step. Every superset materialised before this rule
+  (`FEATURE_SEMANTICS_VERSION` < 2) leaked `y_t` through `target.rolling`
+  and `target.derivative`; no number from such a run is quotable.
+- **Series B** — target derivatives are exact linear combinations of lags
+  1 … w + n (e.g. `price_eur_mwh_diff_1_w3` = `(lag_1 − lag_4) / 3`). They
+  add no information beyond the recent lags, only a representation that
+  tree models cannot easily build from separate lag columns; read the
+  result in that light.
 - **Metrics are the Stage-4 set** (`mae`, `rmse`, `smape`, `rmae`, `r2`);
   `mape` is removed. Once WS7's early stopping is active, **validation**
   metrics stop being an unbiased accuracy estimate — only **test** (via
@@ -382,9 +393,9 @@ These apply across the notebook — read them before quoting any number.
 target derivative and improves test RMSE, up to a point where over-smoothing
 removes signal.
 
-**Config diff:** `features.derivatives.smooth_windows: [3, 6, 12]` (superset
-materialises all three); arms selected via `features.select.columns`
-(`price_diff_1_w3` / `_w6` / `_w12`). One frozen superset, three arms.
+**Config diff:** `features.target.derivative.smooth_windows: [3, 6, 12]`
+(superset materialises all three); arms selected via `features.select.columns`
+(`price_eur_mwh_diff_1_w3` / `_w6` / `_w12`). One frozen superset, three arms.
 
 **Result:** *(illustrative — not measured)*
 `price_diff_1_w3`: test RMSE 0.000 · `_w6`: 0.000 · `_w12`: 0.000.

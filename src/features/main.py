@@ -718,7 +718,8 @@ def _run_target_rolling(
     declared: dict[str, ColumnSpec],
     resolution: str,
 ) -> pd.DataFrame:
-    """Target leaf ``target.rolling`` — trailing rolling mean/std."""
+    """Target leaf ``target.rolling`` — trailing rolling mean/std over the
+    known history (rows ``t-w … t-1``, never the row's own target)."""
     windows = features.target.rolling.windows
     df = _apply_step(
         df,
@@ -741,6 +742,8 @@ def _run_target_derivative(
 
     One column per ``(order, window)`` pair, named ``{target}_diff_{n}_w{w}``;
     the run book picks the variant via ``features.select`` (EXP-008/009).
+    Computed on the target shifted by ``TARGET_ORIGIN_OFFSET``, so a row
+    never sees its own target.
     """
     order = features.target.derivative.order
     smooth_windows = features.target.derivative.smooth_windows

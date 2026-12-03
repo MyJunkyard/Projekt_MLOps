@@ -18,6 +18,7 @@ from src.features.derivatives import (
     add_derivative_features,
     add_derivative_features_for_columns,
 )
+from src.features.lags import TARGET_ORIGIN_OFFSET
 from src.features.main import (
     _run_weather_derivative,
     build_features,
@@ -363,7 +364,7 @@ class TestAddLongWeekendFeature:
 
 class TestAddDerivativeFeatures:
     def test_first_derivative_correct(self):
-        """Positive: first derivative matches diff(1) of smoothed series."""
+        """Positive: first derivative = diff(1) of the known (shifted) target."""
         df = pd.DataFrame(
             {
                 "timestamp": pd.date_range("2024-01-01", periods=5, freq="h", tz="UTC"),
@@ -373,13 +374,15 @@ class TestAddDerivativeFeatures:
         result = add_derivative_features(
             df, "price_eur_mwh", order=[1], smooth_windows=[1]
         )
-        # With smooth_windows=[1], no smoothing: diff(1) = [NaN, 1, 1, 1, 1]
+        # Known target (shift 1) = [NaN, 1, 2, 3, 4]; no smoothing;
+        # diff(1) = [NaN, NaN, 1, 1, 1]
         col = "price_eur_mwh_diff_1_w1"
-        assert result[col].iloc[1] == pytest.approx(1.0)
+        assert result[col].iloc[:2].isna().all()
+        assert result[col].iloc[2] == pytest.approx(1.0)
         assert result[col].iloc[4] == pytest.approx(1.0)
 
     def test_second_derivative_correct(self):
-        """Positive: second derivative matches diff(2) of smoothed series."""
+        """Positive: second derivative = diff(2) of the known (shifted) target."""
         df = pd.DataFrame(
             {
                 "timestamp": pd.date_range("2024-01-01", periods=5, freq="h", tz="UTC"),
@@ -389,10 +392,11 @@ class TestAddDerivativeFeatures:
         result = add_derivative_features(
             df, "price_eur_mwh", order=[2], smooth_windows=[1]
         )
-        # diff(2) of [1, 2, 4, 8, 16] = [NaN, NaN, 3, 6, 12]
+        # Known target = [NaN, 1, 2, 4, 8]; diff(2) = [NaN, NaN, NaN, 3, 6]
         col = "price_eur_mwh_diff_2_w1"
-        assert result[col].iloc[2] == pytest.approx(3.0)
-        assert result[col].iloc[4] == pytest.approx(12.0)
+        assert result[col].iloc[:3].isna().all()
+        assert result[col].iloc[3] == pytest.approx(3.0)
+        assert result[col].iloc[4] == pytest.approx(6.0)
 
     def test_smoothing_applied(self):
         """Positive: smoothing window is applied before differencing."""
@@ -405,11 +409,39 @@ class TestAddDerivativeFeatures:
         result = add_derivative_features(
             df, "price_eur_mwh", order=[1], smooth_windows=[3]
         )
-        # With smooth_windows=[3], smoothed = [1, 1.5, 2, 3, 4]
-        # diff(1) = [NaN, 0.5, 0.5, 1, 1]
+        # Known target = [NaN, 1, 2, 3, 4]; smoothed (w=3) = [NaN, 1, 1.5, 2, 3]
+        # diff(1) = [NaN, NaN, 0.5, 0.5, 1]
         col = "price_eur_mwh_diff_1_w3"
-        assert result[col].iloc[1] == pytest.approx(0.5)
-        assert result[col].iloc[3] == pytest.approx(1.0)
+        assert result[col].iloc[2] == pytest.approx(0.5)
+        assert result[col].iloc[4] == pytest.approx(1.0)
+
+    def test_row_never_sees_its_own_target(self):
+        """Negative: changing y_t leaves every derivative at row t unchanged."""
+        values = [1.0, 2.0, 4.0, 3.0, 5.0, 8.0]
+        frames = []
+        for last in (8.0, 1000.0):
+            df = pd.DataFrame({"price_eur_mwh": [*values[:-1], last]})
+            frames.append(
+                add_derivative_features(
+                    df, "price_eur_mwh", order=[1, 2], smooth_windows=[1, 3]
+                )
+            )
+        derived = [c for c in frames[0].columns if c != "price_eur_mwh"]
+        pd.testing.assert_frame_equal(frames[0][derived], frames[1][derived])
+
+    def test_equals_linear_combination_of_lags(self):
+        """Positive: diff_1_w3 of row t = (y_{t-1} - y_{t-4}) / 3."""
+        y = pd.Series(np.random.default_rng(1).normal(50.0, 10.0, 20))
+        out = add_derivative_features(
+            pd.DataFrame({"price_eur_mwh": y}), "price_eur_mwh",
+            order=[1], smooth_windows=[3],
+        )
+        expected = (y.shift(1) - y.shift(4)) / 3
+        pd.testing.assert_series_equal(
+            out["price_eur_mwh_diff_1_w3"].iloc[4:],
+            expected.iloc[4:],
+            check_names=False,
+        )
 
     def test_one_column_per_order_window_pair(self):
         """Positive: each (order, window) pair yields exactly one column."""
@@ -495,14 +527,15 @@ class TestAddDerivativeFeaturesForColumns:
         assert out["b_diff_2_w1"].tolist()[2:] == [3.0, 6.0, 12.0]
 
     def test_target_wrapper_output_unchanged(self):
-        """Regression: the target wrapper matches the smooth-then-diff recipe."""
+        """Regression: the target wrapper = shift-smooth-diff of the target."""
         rng = np.random.default_rng(0)
         df = pd.DataFrame({"price_eur_mwh": rng.normal(50.0, 10.0, 48)})
         out = add_derivative_features(
             df.copy(), "price_eur_mwh", order=[1, 2], smooth_windows=[3, 6]
         )
         for window in (3, 6):
-            smoothed = df["price_eur_mwh"].rolling(window, min_periods=1).mean()
+            known = df["price_eur_mwh"].shift(TARGET_ORIGIN_OFFSET)
+            smoothed = known.rolling(window, min_periods=1).mean()
             for n in (1, 2):
                 pd.testing.assert_series_equal(
                     out[f"price_eur_mwh_diff_{n}_w{window}"],
@@ -515,6 +548,15 @@ class TestAddDerivativeFeaturesForColumns:
             "price_eur_mwh_diff_1_w6",
             "price_eur_mwh_diff_2_w6",
         ]
+
+    def test_shift_moves_the_source_back(self):
+        """Positive: ``shift`` differentiates the column shifted back."""
+        df = pd.DataFrame({"a": [1.0, 2.0, 4.0, 8.0, 16.0]})
+        out = add_derivative_features_for_columns(
+            df, ["a"], order=[1], smooth_windows=[1], shift=2
+        )
+        assert out["a_diff_1_w1"].iloc[:3].isna().all()
+        assert out["a_diff_1_w1"].iloc[3:].tolist() == [1.0, 2.0]
 
     def test_missing_column_raises(self):
         """Negative: a missing source column fails instead of skipping."""

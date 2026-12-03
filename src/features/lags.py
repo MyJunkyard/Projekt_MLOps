@@ -1,10 +1,15 @@
 """features/lags.py — Lag and rolling features of the target variable.
 
-No-leakage contract (pinned by ``tests/unit/features/test_lags.py``):
+No-leakage contract (pinned by ``tests/unit/features/test_lags.py`` and
+``tests/unit/features/test_no_target_leakage.py``):
 
-- Lags are past-only ``shift(p)`` offsets: ``lag_{p}h`` of row N always
-  equals the target of row N−p. Rolling statistics use trailing windows
-  (``min_periods=1``), so they never see future rows.
+- A row with timestamp ``t`` is a forecast origin whose target is ``y_t``
+  (``training.horizon``); its features know the target only up to
+  ``t - TARGET_ORIGIN_OFFSET``. Every target-history feature is anchored
+  there — lags, rolling statistics and target derivatives alike.
+- Lags are past-only ``shift(p)`` offsets with ``p >= 1``: ``lag_{p}h`` of
+  row N always equals the target of row N−p. Rolling statistics aggregate
+  rows N−w … N−1 (the window of lags 1..w), never row N itself.
 - Both helpers run on the **full frame before** ``train_val_test_split``.
   Computing them per-split would leave NaN/wrong values at split starts
   and silently change the training data — the ordering is a regression
@@ -18,6 +23,12 @@ weekly) — built by ``features.naming``.
 import pandas as pd
 
 from src.features.naming import make_lag_name, make_rolling_name
+
+#: Steps between a row's timestamp and the latest target value its features
+#: may use: the row's own target ``y_t`` is what the model predicts, so the
+#: newest known value is ``y_{t-1}`` — the same anchor as ``lag_1``. Rolling
+#: statistics and target derivatives shift by this before aggregating.
+TARGET_ORIGIN_OFFSET: int = 1
 
 #: Fallback windows for direct library callers. The pipeline path always
 #: passes ``features.target.rolling.windows`` explicitly (see
@@ -58,8 +69,9 @@ def add_rolling_features(
 ) -> pd.DataFrame:
     """Add rolling statistics of the target variable.
 
-    Uses trailing windows (no future data): row N aggregates rows
-    N−w+1 … N (fewer at the series start via ``min_periods=1``).
+    Uses trailing windows over the known history: row N aggregates rows
+    N−w … N−1 — the values of lags 1..w — and never its own target (fewer
+    rows at the series start via ``min_periods=1``; the first row is NaN).
 
     Args:
         df: DataFrame containing ``target_col``, sorted by ``timestamp``
@@ -78,12 +90,10 @@ def add_rolling_features(
     """
     if windows is None:
         windows = list(DEFAULT_ROLLING_WINDOWS)
+    known = df[target_col].shift(TARGET_ORIGIN_OFFSET)
     for window in sorted(set(windows)):
-        df[make_rolling_name("mean", window, resolution)] = (
-            df[target_col].rolling(window=window, min_periods=1).mean()
-        )
-        df[make_rolling_name("std", window, resolution)] = (
-            df[target_col].rolling(window=window, min_periods=1).std()
-        )
+        rolling = known.rolling(window=window, min_periods=1)
+        df[make_rolling_name("mean", window, resolution)] = rolling.mean()
+        df[make_rolling_name("std", window, resolution)] = rolling.std()
 
     return df

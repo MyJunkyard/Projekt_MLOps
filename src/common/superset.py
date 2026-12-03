@@ -20,7 +20,8 @@ actionable error ("run ``make featurise``"), never a silent fallback — a
 half-materialised superset must not train a model on the wrong columns.
 
 ``materialisation_hash`` fingerprints the configuration that defines WHAT the
-superset contains (target, resolution and the whole feature tree). It
+superset contains (target, resolution, the whole feature tree and
+``FEATURE_SEMANTICS_VERSION``). It
 deliberately excludes ``features.select``: editing an experiment selection
 must not invalidate the cache. The full ``params.yaml`` hash is recorded as
 provenance (``training.registry`` logs it to MLflow alongside the run).
@@ -51,6 +52,12 @@ from src.config.models import FeatureSelection, PipelineConfig
 
 MODULE_LOGGER_NAME = "src.common.superset"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
+
+#: Version of what the feature columns mean, part of the materialisation
+#: hash. Bump it whenever a code change alters the values of an existing
+#: column for the same config (e.g. a changed time anchor), so supersets
+#: built by the old code are reported stale.
+FEATURE_SEMANTICS_VERSION: int = 2
 
 #: Legacy shared (not per-resolution) manifest file name.
 LEGACY_MANIFEST_NAME = "manifest.json"
@@ -148,12 +155,14 @@ def _content_view(cfg: PipelineConfig) -> dict[str, Any]:
     """The configuration subset that defines superset content.
 
     The whole feature tree (every area and leaf) plus the target, the
-    resolution and how the target is aggregated to it (only where that has
-    an effect, so hourly supersets ignore the setting).
+    resolution, how the target is aggregated to it (only where that has
+    an effect, so hourly supersets ignore the setting) and the
+    ``FEATURE_SEMANTICS_VERSION`` of the feature code.
     ``features.select`` is excluded by design: it chooses what a run trains
     on, not what the superset contains.
     """
     return {
+        "feature_semantics_version": FEATURE_SEMANTICS_VERSION,
         "target_col": cfg.data.target_col,
         "resolution": cfg.temporal.resolution,
         "target_aggregation": cfg.temporal.effective_target_aggregation,
@@ -165,8 +174,9 @@ def compute_materialisation_hash(cfg: PipelineConfig) -> str:
     """SHA256 over the content-defining configuration (staleness key).
 
     Stable across ``features.select`` edits so experiment iterations reuse the
-    cache; changes whenever any feature leaf setting, or the
-    target/resolution/target aggregation, changes.
+    cache; changes whenever any feature leaf setting, the
+    target/resolution/target aggregation, or ``FEATURE_SEMANTICS_VERSION``
+    changes.
 
     Args:
         cfg: Loaded pipeline configuration.
