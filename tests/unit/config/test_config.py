@@ -407,6 +407,55 @@ class TestTemporalStrategy:
             TemporalConfig(strategy="one_step")
 
 
+class TestTargetAggregation:
+    """``temporal.target_aggregation`` — mean or load-weighted daily/weekly target."""
+
+    def _raw(self, aggregation, load_enabled, resolution="daily"):
+        raw = _minimal_raw()
+        raw["temporal"] = {
+            "resolution": resolution,
+            "target_aggregation": aggregation,
+        }
+        raw["features"] = {"external": {"load": {"enabled": load_enabled}}}
+        return raw
+
+    def test_default_is_load_weighted(self):
+        assert TemporalConfig().target_aggregation == "load_weighted"
+
+    def test_load_weighted_requires_load(self):
+        """Negative: there is nothing to weight with when load is not acquired."""
+        with pytest.raises(ValidationError, match="external.load.enabled"):
+            PipelineConfig.model_validate(self._raw("load_weighted", False))
+
+    def test_daily_default_without_load_names_both_fixes(self):
+        """Negative: the default needs load at daily; the error offers mean."""
+        raw = _minimal_raw()
+        raw["temporal"] = {"resolution": "daily"}
+        with pytest.raises(ValidationError, match="target_aggregation: mean"):
+            PipelineConfig.model_validate(raw)
+
+    def test_mean_without_load_accepted(self):
+        cfg = PipelineConfig.model_validate(self._raw("mean", False))
+        assert cfg.temporal.effective_target_aggregation == "mean"
+
+    def test_hourly_default_needs_no_load(self):
+        """Positive: at hourly the setting has no effect, so load is optional."""
+        assert PipelineConfig.model_validate(_minimal_raw()).temporal.resolution == (
+            "hourly"
+        )
+
+    def test_load_weighted_with_load_accepted(self):
+        cfg = PipelineConfig.model_validate(self._raw("load_weighted", True))
+        assert cfg.temporal.effective_target_aggregation == "load_weighted"
+
+    def test_no_effect_at_hourly(self):
+        """Positive: hourly has nothing to aggregate, so the plain mean applies."""
+        cfg = PipelineConfig.model_validate(
+            self._raw("load_weighted", True, resolution="hourly")
+        )
+        assert cfg.temporal.effective_target_aggregation == "mean"
+
+
 class TestExternalCrossBorderConfig:
     """``features.external.cross_border`` (EXP-006)."""
 

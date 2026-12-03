@@ -41,7 +41,7 @@ def _minimal_cfg(tmp_path, resolution="hourly"):
     return PipelineConfig.model_validate(
         {
             **_base_data(tmp_path),
-            "temporal": {"resolution": resolution},
+            "temporal": {"resolution": resolution, "target_aggregation": "mean"},
         }
     )
 
@@ -126,6 +126,35 @@ class TestMaterialisationHash:
             }
         )
         assert compute_materialisation_hash(cfg) == compute_materialisation_hash(cfg2)
+
+    @staticmethod
+    def _aggregation_cfg(tmp_path, resolution, aggregation):
+        return PipelineConfig.model_validate(
+            {
+                **_base_data(tmp_path),
+                "temporal": {
+                    "resolution": resolution,
+                    "target_aggregation": aggregation,
+                },
+                "features": {"external": {"load": {"enabled": True}}},
+            }
+        )
+
+    def test_target_aggregation_changes_daily_hash(self, tmp_path):
+        """Negative: a load-weighted daily target is different content."""
+        mean = self._aggregation_cfg(tmp_path, "daily", "mean")
+        weighted = self._aggregation_cfg(tmp_path, "daily", "load_weighted")
+        assert compute_materialisation_hash(mean) != compute_materialisation_hash(
+            weighted
+        )
+
+    def test_target_aggregation_ignored_at_hourly(self, tmp_path):
+        """Positive: the setting has no effect at hourly, so neither on the hash."""
+        mean = self._aggregation_cfg(tmp_path, "hourly", "mean")
+        weighted = self._aggregation_cfg(tmp_path, "hourly", "load_weighted")
+        assert compute_materialisation_hash(mean) == compute_materialisation_hash(
+            weighted
+        )
 
 
 def _write_frame_and_schema(paths):

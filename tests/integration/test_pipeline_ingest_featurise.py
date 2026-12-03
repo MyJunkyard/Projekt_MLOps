@@ -204,7 +204,7 @@ class TestDailyFromHourly:
                     "val_end": "2024-01-08",
                     "entsoe": {"start_date": "2024-01-01"},
                 },
-                "temporal": {"resolution": "daily"},
+                "temporal": {"resolution": "daily", "target_aggregation": "mean"},
                 "features": {"target": {"lag": {"enabled": True, "periods": [1]}}},
                 "model": {"type": "sklearn.dummy.DummyRegressor"},
             }

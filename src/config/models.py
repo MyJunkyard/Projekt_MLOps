@@ -82,6 +82,7 @@ TemporalResolution = Literal["hourly", "daily", "weekly"]
 #: ``native`` is for models that decode all H steps themselves (the TFT,
 #: EXP-021) — the pipeline scores every step.
 ForecastStrategy = Literal["single_step", "direct", "shared", "native"]
+TargetAggregation = Literal["mean", "load_weighted"]
 
 #: Model types that need preceding history (an encoder window) at predict
 #: time. They train and evaluate but cannot be served by ``/predict``.
@@ -216,11 +217,25 @@ class TemporalConfig(_Strict):
     ``strategy`` selects how the horizon is trained. No
     cross-field validator is needed: ``strategy != "single_step"``
     requires ``horizon >= 1``, which ``PositiveInt`` already guarantees.
+
+    ``target_aggregation`` sets how the hourly target becomes a daily or
+    weekly value: ``load_weighted`` (the default) weights each hour's price
+    by its actual load, the closest available stand-in for a volume-weighted
+    price (ENTSO-E publishes no PL day-ahead volume); ``mean`` is the plain
+    time-weighted average. It has no effect at hourly resolution; at daily
+    and weekly, ``load_weighted`` requires ``features.external.load.enabled``
+    (checked on :class:`PipelineConfig`).
     """
 
     resolution: TemporalResolution = "hourly"
     horizon: PositiveInt = 24
     strategy: ForecastStrategy = "single_step"
+    target_aggregation: TargetAggregation = "load_weighted"
+
+    @property
+    def effective_target_aggregation(self) -> TargetAggregation:
+        """The aggregation actually applied (always ``mean`` at hourly)."""
+        return "mean" if self.resolution == "hourly" else self.target_aggregation
 
     @property
     def pandas_freq(self) -> str:
@@ -446,6 +461,10 @@ class _ExternalLeaf(FeatureLeaf):
         raise NotImplementedError
 
 
+#: Raw actual-load column written by ingest (``features.external.load``).
+LOAD_COLUMN = "load_mw"
+
+
 class ExternalLoadConfig(_ExternalLeaf):
     """``features.external.load`` — actual load (family ``external.load``).
 
@@ -454,12 +473,12 @@ class ExternalLoadConfig(_ExternalLeaf):
 
     def raw_columns(self) -> list[str]:
         """``["load_mw"]``."""
-        return ["load_mw"]
+        return [LOAD_COLUMN]
 
     @classmethod
     def possible_raw_columns(cls) -> list[str]:
         """``["load_mw"]``."""
-        return ["load_mw"]
+        return [LOAD_COLUMN]
 
 
 class ExternalGenerationConfig(_ExternalLeaf):
@@ -822,6 +841,26 @@ class PipelineConfig(_Strict):
     mlflow: MlflowConfig = MlflowConfig()
     serving: ServingConfig = ServingConfig()
     logging: LoggingConfig = LoggingConfig()
+
+    @model_validator(mode="after")
+    def _load_weighted_needs_load(self) -> "PipelineConfig":
+        """A load-weighted daily/weekly target needs the load to weight with.
+
+        Checked on the effective aggregation, so hourly configs (where the
+        setting has no effect) do not need load.
+        """
+        if (
+            self.temporal.effective_target_aggregation == "load_weighted"
+            and not self.features.external.load.enabled
+        ):
+            raise ValueError(
+                f"temporal.target_aggregation: load_weighted (the default) at "
+                f"{self.temporal.resolution} resolution requires "
+                "features.external.load.enabled: true — the hourly load is the "
+                "weight. Enable load, or set temporal.target_aggregation: mean "
+                "for the plain time-weighted average."
+            )
+        return self
 
     @model_validator(mode="after")
     def _no_sequence_models_in_serving(self) -> "PipelineConfig":

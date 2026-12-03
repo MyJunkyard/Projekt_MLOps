@@ -147,13 +147,16 @@ def superset_paths(cfg: PipelineConfig) -> SupersetPaths:
 def _content_view(cfg: PipelineConfig) -> dict[str, Any]:
     """The configuration subset that defines superset content.
 
-    The whole feature tree (every area and leaf) plus the target and
-    resolution. ``features.select`` is excluded by design: it chooses what a
-    run trains on, not what the superset contains.
+    The whole feature tree (every area and leaf) plus the target, the
+    resolution and how the target is aggregated to it (only where that has
+    an effect, so hourly supersets ignore the setting).
+    ``features.select`` is excluded by design: it chooses what a run trains
+    on, not what the superset contains.
     """
     return {
         "target_col": cfg.data.target_col,
         "resolution": cfg.temporal.resolution,
+        "target_aggregation": cfg.temporal.effective_target_aggregation,
         "features": cfg.features.model_dump(exclude={"select"}),
     }
 
@@ -163,7 +166,7 @@ def compute_materialisation_hash(cfg: PipelineConfig) -> str:
 
     Stable across ``features.select`` edits so experiment iterations reuse the
     cache; changes whenever any feature leaf setting, or the
-    target/resolution, changes.
+    target/resolution/target aggregation, changes.
 
     Args:
         cfg: Loaded pipeline configuration.

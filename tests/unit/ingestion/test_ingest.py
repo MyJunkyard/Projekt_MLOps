@@ -958,7 +958,7 @@ class TestMainResolutionGrid:
                     "drop_long_gaps": True,
                     "entsoe": {"bidding_zone": "PL", "start_date": "2024-01-01"},
                 },
-                "temporal": {"resolution": resolution},
+                "temporal": {"resolution": resolution, "target_aggregation": "mean"},
                 "model": {"type": "sklearn.dummy.DummyRegressor"},
             }
         )

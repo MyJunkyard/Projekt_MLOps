@@ -32,7 +32,7 @@ from entsoe import EntsoePandasClient as EntsoeClient
 from entsoe.exceptions import NoMatchingDataError
 from requests import RequestException
 
-from src.config.models import EntsoeConfig, ExternalGenerationConfig
+from src.config.models import LOAD_COLUMN, EntsoeConfig, ExternalGenerationConfig
 from src.ingestion.cache import CsvCache
 from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC
 from src.ingestion.window import IngestWindow, ingest_window
@@ -67,7 +67,6 @@ _GENERATION_KEY = "generation"
 _PRICES_CACHE_DIR_NAME = "entsoe/prices"
 _PRICES_KEY = "prices"
 PRICE_COLUMN = "price_eur_mwh"
-LOAD_COLUMN = "load_mw"
 
 
 class InvalidBiddingZoneError(ValueError):

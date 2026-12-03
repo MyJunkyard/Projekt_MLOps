@@ -167,3 +167,62 @@ class TestCalendarLeaves:
         df, _ = _build(cfg)
         assert "day_of_week" in df.columns and "hour" not in df.columns
         assert df["day_of_week"].nunique() == 7
+
+
+class TestLoadWeightedTargetFeaturise:
+    @staticmethod
+    def _cfg(aggregation):
+        return PipelineConfig.model_validate(
+            {
+                "data": {
+                    "target_col": "price_eur_mwh",
+                    "train_end": "2024-01-02",
+                    "val_end": "2024-01-03",
+                },
+                "temporal": {
+                    "resolution": "daily",
+                    "target_aggregation": aggregation,
+                },
+                "features": {
+                    "external": {"load": {"enabled": True}},
+                },
+                "model": {"type": "sklearn.dummy.DummyRegressor"},
+            }
+        )
+
+    def test_daily_target_is_load_weighted(self):
+        """Positive: the daily target weights each hour by its load."""
+        raw = _hourly(n_days=3)
+        raw["load_mw"] = np.tile(np.r_[np.ones(12), np.full(12, 3.0)], 3)
+        cfg = self._cfg("load_weighted")
+        out, _ = build_features(
+            raw, cfg.features, "price_eur_mwh", temporal=cfg.temporal, drop_na=False
+        )
+        hours = np.arange(24, dtype=float)
+        weights = np.r_[np.ones(12), np.full(12, 3.0)]
+        assert out["price_eur_mwh"].iloc[0] == pytest.approx(
+            (hours * weights).sum() / weights.sum()
+        )
+        # The load feature stays a plain daily mean, lagged one day.
+        assert out["load_mw_lag1d"].iloc[1] == pytest.approx(2.0)
+
+    def test_mean_target_unchanged(self):
+        """Regression: the default aggregation is the plain daily mean."""
+        cfg = self._cfg("mean")
+        out, _ = build_features(
+            _hourly(n_days=3),
+            cfg.features,
+            "price_eur_mwh",
+            temporal=cfg.temporal,
+            drop_na=False,
+        )
+        assert list(out["price_eur_mwh"]) == [11.5, 35.5, 59.5]
+
+    def test_missing_load_column_raises(self):
+        """Negative: a raw file without load_mw cannot be load-weighted."""
+        cfg = self._cfg("load_weighted")
+        raw = _hourly(n_days=3).drop(columns="load_mw")
+        with pytest.raises(ValueError, match="make ingest"):
+            build_features(
+                raw, cfg.features, "price_eur_mwh", temporal=cfg.temporal
+            )

@@ -42,6 +42,7 @@ REPORT_PARAM_COLUMNS: tuple[str, ...] = (
     "temporal.resolution",
     "temporal.horizon",
     "temporal.strategy",
+    "temporal.target_aggregation",
     "features.target.derivative.order",
     "features.target.derivative.smooth_windows",
     "features.weather.derivative.order",

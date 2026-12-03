@@ -65,6 +65,7 @@ from src.common.superset import (
 )
 from src.config import load_config
 from src.config.models import (
+    LOAD_COLUMN,
     DataConfig,
     ExternalConfig,
     FeaturesConfig,
@@ -434,16 +435,39 @@ def _base_specs(
     return declared
 
 
-def _run_resample(df: pd.DataFrame, temporal: TemporalConfig) -> pd.DataFrame:
+def _run_resample(
+    df: pd.DataFrame, temporal: TemporalConfig, target_col: str
+) -> pd.DataFrame:
     """Resampling (step 0) — aggregate to ``temporal.resolution``.
 
     Daily/weekly aggregate numeric columns by mean and ``is_imputed`` by an
-    any-hour rule. Resampling adds no columns, so it declares nothing.
+    any-hour rule; with ``temporal.target_aggregation: load_weighted`` the
+    target is weighted by the raw ``load_mw`` (still unlagged here — the
+    external step runs next). Resampling adds no columns, so it declares
+    nothing.
+
+    Raises:
+        ValueError: If the target is load-weighted but ``load_mw`` is absent.
     """
+    aggregation = temporal.effective_target_aggregation
+    weighted_target = None
+    if aggregation == "load_weighted":
+        if LOAD_COLUMN not in df.columns:
+            raise ValueError(
+                "temporal.target_aggregation is load_weighted but the raw data "
+                f"has no {LOAD_COLUMN!r} column — re-run `make ingest` with "
+                "features.external.load.enabled: true."
+            )
+        weighted_target = (target_col, LOAD_COLUMN)
     return _apply_step(
         df,
-        f"resampling to {temporal.resolution}",
-        lambda d: resample_frame(d, temporal.resolution, date_col="timestamp"),
+        f"resampling to {temporal.resolution} (target: {aggregation})",
+        lambda d: resample_frame(
+            d,
+            temporal.resolution,
+            date_col="timestamp",
+            weighted_target=weighted_target,
+        ),
     )
 
 
@@ -848,7 +872,7 @@ def build_features(
 
     # Step 0: resampling — downstream blocks see the target-resolution frame.
     if temporal is not None and resolution != "hourly":
-        df = _run_resample(df, temporal)
+        df = _run_resample(df, temporal, target_col)
 
     # Raw externals first: aligned or dropped before any block declares
     # "every new column" — so they can never be declared unlagged.

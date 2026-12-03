@@ -3,6 +3,10 @@
 Resamples the raw (always hourly) feature frame to the configured temporal
 resolution (hourly / daily / weekly). Hourly is the identity; daily/weekly
 aggregate numeric columns by mean and ``is_imputed`` by an any-hour rule.
+The target can instead be load-weighted (``temporal.target_aggregation``):
+each hour's price weighted by its actual load, the closest available
+stand-in for a volume-weighted price — ENTSO-E publishes no PL day-ahead
+volume.
 
 Bins are UTC periods (project convention: UTC end-to-end). Daily bins are
 UTC days labelled at 00:00. Weekly bins are ISO weeks — Monday 00:00 to
@@ -30,6 +34,8 @@ def resample_frame(
     df: pd.DataFrame,
     resolution: str,
     date_col: str = "timestamp",
+    *,
+    weighted_target: tuple[str, str] | None = None,
 ) -> pd.DataFrame:
     """Resample ``df`` to the given temporal resolution.
 
@@ -43,6 +49,11 @@ def resample_frame(
             feature columns, at hourly resolution.
         resolution: One of ``"hourly"``, ``"daily"``, ``"weekly"``.
         date_col: Name of the timestamp column (default ``"timestamp"``).
+        weighted_target: Optional ``(target_col, weight_col)``. The target is
+            then aggregated as ``sum(target * weight) / sum(weight)`` over the
+            hours where both are present; a period with no such hour (or zero
+            total weight) gets NaN. Every other column is still the mean,
+            the weight column included.
 
     Returns:
         A DataFrame with a sorted, tz-aware UTC ``date_col`` column at the
@@ -80,6 +91,12 @@ def resample_frame(
     # Numeric columns (including the target): mean over the period.
     resampled = indexed[numeric_cols].resample(freq, **bin_options).mean()
 
+    if weighted_target is not None:
+        target_col, weight_col = weighted_target
+        resampled[target_col] = _weighted_mean(
+            indexed[target_col], indexed[weight_col], freq, bin_options
+        )
+
     if is_imputed_resampled is not None:
         resampled["is_imputed"] = is_imputed_resampled
 
@@ -91,23 +108,16 @@ def resample_frame(
     return resampled.reset_index()
 
 
-def vwap(df: pd.DataFrame, price_col: str, volume_col: str) -> pd.Series:
-    """Volume-weighted average price helper.
-
-    Not wired into the pipeline: ``mean`` is the daily target aggregator.
-
-    TODO: wire VWAP in as an opt-in alternative daily target aggregator.
-
-    Args:
-        df: DataFrame with price and volume columns.
-        price_col: Name of the price column.
-        volume_col: Name of the volume column.
-
-    Returns:
-        Per-row VWAP contribution series (price * volume / total_volume).
-    """
-    volume = df[volume_col]
-    total = volume.sum()
-    if total == 0:
-        return pd.Series(index=df.index, dtype="float64")
-    return df[price_col] * volume / total
+def _weighted_mean(
+    values: pd.Series,
+    weights: pd.Series,
+    freq: str,
+    bin_options: dict[str, str],
+) -> pd.Series:
+    """Per-period ``sum(values * weights) / sum(weights)`` over hours where
+    both are present; NaN for a period without such hours or weight."""
+    valid = values.notna() & weights.notna()
+    weight = weights.where(valid)
+    numerator = (values * weight).resample(freq, **bin_options).sum(min_count=1)
+    denominator = weight.resample(freq, **bin_options).sum(min_count=1)
+    return numerator / denominator.where(denominator > 0)

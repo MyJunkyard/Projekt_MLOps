@@ -1,9 +1,10 @@
 """Unit tests for features/resample.py."""
 
+import numpy as np
 import pandas as pd
 import pytest
 
-from src.features.resample import resample_frame, vwap
+from src.features.resample import resample_frame
 
 
 class TestResampleFrame:
@@ -129,25 +130,52 @@ class TestWeeklyMondayLabel:
         assert (result["timestamp"].dt.hour == 0).all()
 
 
-class TestVwap:
-    def test_vwap_basic(self):
-        df = pd.DataFrame(
-            {
-                "price": [10.0, 20.0, 30.0],
-                "volume": [1.0, 2.0, 3.0],
-            }
-        )
-        result = vwap(df, "price", "volume")
-        # VWAP = (10*1 + 20*2 + 30*3) / (1+2+3) = 140/6 = 23.333...
-        total = (df["price"] * df["volume"]).sum() / df["volume"].sum()
-        assert result.sum() == pytest.approx(total)
+def _two_days(load):
+    """Two UTC days of hourly prices 0..47 with the given per-hour load."""
+    return pd.DataFrame(
+        {
+            "timestamp": pd.date_range("2024-01-01", periods=48, freq="h", tz="UTC"),
+            "price_eur_mwh": np.arange(48, dtype=float),
+            "load_mw": load,
+        }
+    )
 
-    def test_vwap_zero_volume(self):
-        df = pd.DataFrame(
-            {
-                "price": [10.0, 20.0],
-                "volume": [0.0, 0.0],
-            }
-        )
-        result = vwap(df, "price", "volume")
-        assert result.isna().all()
+
+class TestLoadWeightedTarget:
+    WEIGHTED = ("price_eur_mwh", "load_mw")
+
+    def test_weighted_mean_on_known_sequence(self):
+        """Positive: sum(price * load) / sum(load) per day."""
+        load = np.r_[np.ones(12), np.full(12, 3.0), np.ones(24)]
+        out = resample_frame(_two_days(load), "daily", weighted_target=self.WEIGHTED)
+        prices = np.arange(24, dtype=float)
+        expected_day1 = (prices * load[:24]).sum() / load[:24].sum()
+        assert out["price_eur_mwh"].iloc[0] == pytest.approx(expected_day1)
+        assert out["price_eur_mwh"].iloc[0] > prices.mean()  # evening weighs more
+        assert out["price_eur_mwh"].iloc[1] == pytest.approx(np.arange(24, 48).mean())
+
+    def test_other_columns_stay_means(self):
+        """Positive: the weight itself (and every other column) is averaged."""
+        load = np.r_[np.ones(12), np.full(12, 3.0), np.ones(24)]
+        out = resample_frame(_two_days(load), "daily", weighted_target=self.WEIGHTED)
+        assert list(out["load_mw"]) == [2.0, 1.0]
+
+    def test_hours_without_load_are_left_out(self):
+        """Positive: a missing load hour drops out of numerator and denominator."""
+        load = np.ones(48)
+        load[23] = np.nan
+        out = resample_frame(_two_days(load), "daily", weighted_target=self.WEIGHTED)
+        assert out["price_eur_mwh"].iloc[0] == pytest.approx(np.arange(23).mean())
+
+    def test_period_without_weight_is_nan(self):
+        """Negative: no usable weight in a period gives NaN, never a guess."""
+        load = np.r_[np.zeros(24), np.ones(24)]
+        out = resample_frame(_two_days(load), "daily", weighted_target=self.WEIGHTED)
+        assert np.isnan(out["price_eur_mwh"].iloc[0])
+        assert out["price_eur_mwh"].iloc[1] == pytest.approx(np.arange(24, 48).mean())
+
+    def test_without_weighting_target_is_plain_mean(self):
+        """Regression: the default path is unchanged."""
+        load = np.r_[np.ones(12), np.full(12, 3.0), np.ones(24)]
+        out = resample_frame(_two_days(load), "daily")
+        assert list(out["price_eur_mwh"]) == [11.5, 35.5]
