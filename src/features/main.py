@@ -1,7 +1,8 @@
 """features/main.py — Featurisation orchestration.
 
 Orchestrates: load raw → resample → external alignment → calendar →
-weather merge → target lag/rolling/derivative → materialise superset →
+weather merge → weather derivative → target lag/rolling/derivative →
+materialise superset →
 split → save reference. The only place in the features package that knows
 the run order.
 
@@ -76,11 +77,18 @@ from src.features.calendar import (
     add_holiday_proximity_features,
     add_long_weekend_feature,
 )
-from src.features.derivatives import add_derivative_features
+from src.features.derivatives import (
+    add_derivative_features,
+    add_derivative_features_for_columns,
+)
 from src.features.lags import add_lag_features, add_rolling_features
 from src.features.naming import make_availability_lag_name
 from src.features.resample import HOURS_PER_PERIOD, resample_frame
-from src.ingestion.weather import load_weather_cache, merge_weather
+from src.ingestion.weather import (
+    load_weather_cache,
+    merge_weather,
+    weather_feature_name,
+)
 
 # Stable module name (not `__name__` — under `python -m` it becomes
 # `"__main__"` and would bypass the configured src logger).
@@ -617,6 +625,49 @@ def _run_weather_level(
     return df
 
 
+def _run_weather_derivative(
+    df: pd.DataFrame,
+    features: FeaturesConfig,
+    declared: dict[str, ColumnSpec],
+) -> pd.DataFrame:
+    """Weather leaf ``weather.derivative`` — smoothed derivatives of the
+    level columns.
+
+    One column per configured variable × location × order × window, named
+    ``{location}__{variable}_diff_{n}_w{w}``. Runs after ``weather.level``
+    (whose columns it differentiates), at the frame's resolution.
+
+    Raises:
+        ValueError: If a configured level column is missing from the frame.
+    """
+    weather = features.weather
+    leaf = weather.derivative
+    columns = [
+        weather_feature_name(variable, location)
+        for location in weather.locations
+        for variable in leaf.variables
+    ]
+    missing = [c for c in columns if c not in df.columns]
+    if missing:
+        raise ValueError(
+            f"features.weather.derivative needs weather columns {missing}, "
+            "which the weather.level merge did not produce — check that the "
+            "weather cache holds these variables (re-run `make ingest`)."
+        )
+    df = _apply_step(
+        df,
+        f"weather derivative features (variables={leaf.variables}, "
+        f"order={leaf.order}, smooth_windows={leaf.smooth_windows})",
+        lambda d: add_derivative_features_for_columns(
+            d, columns, order=leaf.order, smooth_windows=leaf.smooth_windows
+        ),
+    )
+    _declare_new_columns(
+        df, declared, "weather.derivative", "smoothed weather derivative"
+    )
+    return df
+
+
 def _run_target_lag(
     df: pd.DataFrame,
     features: FeaturesConfig,
@@ -744,7 +795,8 @@ def build_features(
     2. **external leaves**: raw externals → ``{col}_lag{L}h`` (or dropped)
     3. calendar leaves (with resolution guard)
     4. weather merge (fed resampled per-location frames)
-    5. target lag, rolling and derivative leaves
+    5. weather derivative (from the merged level columns)
+    6. target lag, rolling and derivative leaves
 
     Lag/rolling/availability features are computed here on the **full
     frame before splitting** — see ``features.lags`` (module) and
@@ -819,6 +871,8 @@ def build_features(
                 "pass it as `weather`."
             )
         df = _run_weather_level(df, features, weather, declared, resolution)
+        if features.weather.derivative.enabled:
+            df = _run_weather_derivative(df, features, declared)
 
     target = features.target
     if target.lag.enabled:

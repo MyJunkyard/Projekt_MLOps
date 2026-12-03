@@ -270,8 +270,7 @@ class WeatherDerivativeConfig(FeatureLeaf):
     and smoothing window (the same smooth-then-difference recipe as
     ``features.target.derivative``). Validated on :class:`WeatherConfig`:
     requires ``weather.level`` and ``variables`` ⊆ the area's variables.
-
-    TODO: WS3 - build the weather derivative columns (EXP-011).
+    Columns are named ``{location}__{variable}_diff_{n}_w{w}``.
     """
 
     variables: list[WeatherVariable] = ["wind_speed_100m"]

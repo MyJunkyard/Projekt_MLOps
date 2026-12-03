@@ -160,6 +160,19 @@ def _weather_flags() -> dict[str, Any]:
     }
 
 
+def _weather_derivative_flags() -> dict[str, Any]:
+    return {
+        "weather": {
+            "derivative": {
+                "enabled": True,
+                "variables": ["wind_speed_100m"],
+                "order": [1],
+                "smooth_windows": [3],
+            }
+        }
+    }
+
+
 def _cross_border_flags() -> dict[str, Any]:
     return {
         "external": {"cross_border": {"enabled": True, "neighbours": NEIGHBOURS}}
@@ -611,6 +624,22 @@ class TestFeaturiseOutputContract:
         }
         assert set(schema.select(family="weather.level")) == weather_cols
 
+    def test_weather_derivative_columns_in_their_own_family(self):
+        """Positive: derivatives join weather.derivative, never weather.level."""
+        raw = _raw_df()
+        cfg = _make_config(_weather_flags(), _weather_derivative_flags())
+        out, schema = build_features(
+            raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw)
+        )
+        assert schema.select(family="weather.derivative") == [
+            "warsaw__wind_speed_100m_diff_1_w3"
+        ]
+        assert set(schema.select(family="weather.level")) == {
+            "warsaw__temperature_2m",
+            "warsaw__wind_speed_100m",
+        }
+        assert out["warsaw__wind_speed_100m_diff_1_w3"].dtype == np.float64
+
     def test_no_weather_columns_when_disabled(self):
         """Negative: weather flag off → no {location}__{variable} columns."""
         raw = _raw_df()
@@ -716,6 +745,7 @@ class TestFeaturiseOutputContract:
             _lags_flags(),
             _generation_flags(),
             _weather_flags(),
+            _weather_derivative_flags(),
             _derivative_flags(),
         )
         out, schema = build_features(
@@ -726,6 +756,7 @@ class TestFeaturiseOutputContract:
             | set(CALENDAR_COLUMNS)
             | {"load_mw_lag1h", "wind_mw_lag1h", "solar_mw_lag1h"}
             | {"warsaw__temperature_2m", "warsaw__wind_speed_100m"}
+            | {"warsaw__wind_speed_100m_diff_1_w3"}
             | {"lag_1h", "lag_24h", "rolling_mean_24h", "rolling_std_24h"}
             | {"price_eur_mwh_diff_1_w3", "price_eur_mwh_diff_2_w3"}
         )
@@ -738,6 +769,7 @@ class TestFeaturiseOutputContract:
         assert out["is_imputed"].dtype == bool
         assert str(out["days_to_next_holiday"].dtype) == "Int64"
         assert out["is_long_weekend"].dtype == bool
+        assert out["warsaw__wind_speed_100m_diff_1_w3"].dtype == np.float64
         schema.assert_matches_dataframe(out)
 
 

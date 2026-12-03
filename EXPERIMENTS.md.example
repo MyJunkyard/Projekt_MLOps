@@ -53,7 +53,9 @@ These apply across the notebook — read them before quoting any number.
   model would use the day-ahead *scheduled* exchanges instead; record the
   gap between the two when reading the result.
 - **EXP-002 / EXP-011** — weather features are historical *actuals*; the same
-  forecast-vs-actual caveat applies.
+  forecast-vs-actual caveat applies. EXP-011's derivatives
+  (`{location}__{variable}_diff_{n}_w{w}`, family `weather.derivative`) use
+  the current hour's actual, so at serving time they also need a forecast.
 - **Metrics are the Stage-4 set** (`mae`, `rmse`, `smape`, `rmae`, `r2`);
   `mape` is removed. Once WS7's early stopping is active, **validation**
   metrics stop being an unbiased accuracy estimate — only **test** (via
@@ -205,7 +207,7 @@ These apply across the notebook — read them before quoting any number.
 
 **Hypothesis:**
 
-**Config diff:**
+**Config diff:** <!-- base selection + `weather.derivative` -->
 
 **Result:**
 

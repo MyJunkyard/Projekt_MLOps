@@ -6,6 +6,7 @@ import pytest
 
 from src.common.schema import FeatureSchema
 from src.common.superset import read_manifest, superset_paths
+from src.config.models import FeaturesConfig
 from src.features.calendar import (
     _get_holiday_dates,
     add_calendar_features,
@@ -13,14 +14,19 @@ from src.features.calendar import (
     add_holiday_proximity_features,
     add_long_weekend_feature,
 )
-from src.features.derivatives import add_derivative_features
+from src.features.derivatives import (
+    add_derivative_features,
+    add_derivative_features_for_columns,
+)
 from src.features.main import (
+    _run_weather_derivative,
     build_features,
     load_raw_data,
     materialize_superset,
     save_reference_data,
     train_val_test_split,
 )
+from src.ingestion.weather import select_weather_columns
 
 
 class TestLoadRawData:
@@ -440,6 +446,149 @@ class TestAddDerivativeFeatures:
             df, "price_eur_mwh", order=[1], smooth_windows=[1]
         )
         assert "price_eur_mwh_diff_1" not in result.columns
+
+
+
+def _weather_features(**derivative) -> FeaturesConfig:
+    """Weather area with level on and the given derivative leaf settings."""
+    return FeaturesConfig.model_validate(
+        {
+            "weather": {
+                "variables": ["temperature_2m", "wind_speed_100m"],
+                "locations": ["warsaw", "gdansk"],
+                "level": {"enabled": True},
+                "derivative": {"enabled": True, **derivative},
+            }
+        }
+    )
+
+
+def _weather_inputs(n: int = 12) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """A raw price frame and per-location weather frames over the same hours."""
+    timestamps = pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC")
+    raw = pd.DataFrame(
+        {"timestamp": timestamps, "price_eur_mwh": np.linspace(40.0, 60.0, n)}
+    )
+    weather = {
+        location: pd.DataFrame(
+            {
+                "timestamp": timestamps,
+                "temperature_2m": np.arange(n, dtype=float) * scale,
+                "wind_speed_100m": np.arange(n, dtype=float) ** 2,
+            }
+        )
+        for location, scale in (("warsaw", 1.0), ("gdansk", 2.0))
+    }
+    return raw, weather
+
+
+class TestAddDerivativeFeaturesForColumns:
+    def test_known_sequence_per_column(self):
+        """Positive: each column gets its own smoothed difference."""
+        df = pd.DataFrame(
+            {"a": [1.0, 2.0, 3.0, 4.0, 5.0], "b": [1.0, 2.0, 4.0, 8.0, 16.0]}
+        )
+        out = add_derivative_features_for_columns(
+            df, ["a", "b"], order=[1, 2], smooth_windows=[1]
+        )
+        assert out["a_diff_1_w1"].tolist()[1:] == [1.0, 1.0, 1.0, 1.0]
+        assert out["b_diff_2_w1"].tolist()[2:] == [3.0, 6.0, 12.0]
+
+    def test_target_wrapper_output_unchanged(self):
+        """Regression: the target wrapper matches the smooth-then-diff recipe."""
+        rng = np.random.default_rng(0)
+        df = pd.DataFrame({"price_eur_mwh": rng.normal(50.0, 10.0, 48)})
+        out = add_derivative_features(
+            df.copy(), "price_eur_mwh", order=[1, 2], smooth_windows=[3, 6]
+        )
+        for window in (3, 6):
+            smoothed = df["price_eur_mwh"].rolling(window, min_periods=1).mean()
+            for n in (1, 2):
+                pd.testing.assert_series_equal(
+                    out[f"price_eur_mwh_diff_{n}_w{window}"],
+                    smoothed.diff(n),
+                    check_names=False,
+                )
+        assert list(out.columns)[1:] == [
+            "price_eur_mwh_diff_1_w3",
+            "price_eur_mwh_diff_2_w3",
+            "price_eur_mwh_diff_1_w6",
+            "price_eur_mwh_diff_2_w6",
+        ]
+
+    def test_missing_column_raises(self):
+        """Negative: a missing source column fails instead of skipping."""
+        with pytest.raises(ValueError, match="nope"):
+            add_derivative_features_for_columns(
+                pd.DataFrame({"a": [1.0]}), ["nope"], order=[1], smooth_windows=[1]
+            )
+
+
+class TestWeatherDerivatives:
+    def test_every_location_and_variable_gets_columns(self):
+        """Positive: variables × locations × orders × windows, own family."""
+        raw, weather = _weather_inputs()
+        features = _weather_features(
+            variables=["wind_speed_100m", "temperature_2m"],
+            order=[1, 2],
+            smooth_windows=[3],
+        )
+        out, schema = build_features(
+            raw, features, "price_eur_mwh", weather=weather, drop_na=False
+        )
+        expected = {
+            f"{loc}__{var}_diff_{n}_w3"
+            for loc in ("warsaw", "gdansk")
+            for var in ("wind_speed_100m", "temperature_2m")
+            for n in (1, 2)
+        }
+        assert set(schema.select(family="weather.derivative")) == expected
+        assert expected <= set(out.columns)
+        assert all(
+            schema.columns[c].availability == "forecastable" for c in expected
+        )
+
+    def test_values_follow_the_level_column(self):
+        """Positive: derivative of a linear level series is its slope."""
+        raw, weather = _weather_inputs()
+        features = _weather_features(
+            variables=["temperature_2m"], order=[1], smooth_windows=[1]
+        )
+        out, _ = build_features(
+            raw, features, "price_eur_mwh", weather=weather, drop_na=False
+        )
+        assert out["warsaw__temperature_2m_diff_1_w1"].iloc[1:].eq(1.0).all()
+        assert out["gdansk__temperature_2m_diff_1_w1"].iloc[1:].eq(2.0).all()
+
+    def test_level_family_excludes_derivatives(self):
+        """No-leakage: a weather.level selection never picks up derivatives."""
+        raw, weather = _weather_inputs()
+        features = _weather_features(variables=["wind_speed_100m"])
+        out, schema = build_features(
+            raw, features, "price_eur_mwh", weather=weather, drop_na=False
+        )
+        level = schema.select(family="weather.level")
+        assert level and not any("_diff_" in c for c in level)
+        assert select_weather_columns(out, variable="wind_speed_100m") == [
+            "warsaw__wind_speed_100m",
+            "gdansk__wind_speed_100m",
+        ]
+
+    def test_disabled_leaf_adds_nothing(self):
+        """Negative: derivative off → no weather.derivative columns."""
+        raw, weather = _weather_inputs()
+        features = _weather_features(enabled=False)
+        _, schema = build_features(
+            raw, features, "price_eur_mwh", weather=weather, drop_na=False
+        )
+        assert schema.select(family="weather.derivative") == []
+
+    def test_missing_level_column_raises_actionable_error(self):
+        """Negative: a configured variable absent from the frame fails fast."""
+        features = _weather_features(variables=["wind_speed_100m"])
+        df = pd.DataFrame({"warsaw__wind_speed_100m": [1.0, 2.0]})
+        with pytest.raises(ValueError, match="gdansk__wind_speed_100m.*make ingest"):
+            _run_weather_derivative(df, features, {})
 
 
 class TestTrainValTestSplit:
