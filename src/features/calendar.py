@@ -1,20 +1,31 @@
 """features/calendar.py — Calendar and holiday features.
 
-Known limitation (deliberate): every field is
-derived from the **UTC** timestamp, not Europe/Warsaw local time. Local
-time is UTC+1 (winter) / UTC+2 (summer), so ``hour`` is offset by 1-2 hours
-and shifts with DST, and holiday/day boundaries are off by 1-2 hours (e.g.
-22:00-23:59 UTC on 30 April is already 1 May locally). No leakage results;
-it only blurs the calendar signal. Switching to local time would change
-every hourly feature and invalidate comparability with existing runs.
+Every field is derived from a **wall-clock local time** column: the featurise
+pipeline passes the local delivery date plus slot of each target period
+(``features.main``), so ``hour`` is the local delivery hour and holidays fall
+on local calendar days. A tz-aware column is read as its wall-clock time in
+its own zone (the tz is dropped, not converted).
 """
 
 import numpy as np
 import pandas as pd
 
+#: Default name of the time column the calendar functions read.
+DEFAULT_TIME_COL = "timestamp"
+
+
+def _wall_clock(df: pd.DataFrame, time_col: str) -> pd.Series:
+    """Return ``df[time_col]`` as naive wall-clock datetimes."""
+    times = pd.to_datetime(df[time_col])
+    if times.dt.tz is not None:
+        return times.dt.tz_localize(None)
+    return times
+
 
 def add_calendar_features(
-    df: pd.DataFrame, holidays: pd.DatetimeIndex
+    df: pd.DataFrame,
+    holidays: pd.DatetimeIndex,
+    time_col: str = DEFAULT_TIME_COL,
 ) -> pd.DataFrame:
     """Add calendar-based features from timestamp column.
 
@@ -27,24 +38,23 @@ def add_calendar_features(
     - is_workday: not weekend AND not holiday
 
     Args:
-        df: DataFrame with a ``timestamp`` datetime column (the
-            featurisation input contract: ``timestamp``, target column
-            from ingest).
-        holidays: Sorted holiday midnights (UTC) from ``_get_holiday_dates``.
+        df: DataFrame with a wall-clock time column ``time_col``.
+        holidays: Sorted naive holiday midnights from ``_get_holiday_dates``.
+        time_col: Name of the time column.
 
     Returns:
         The same DataFrame (mutated in place and returned) with the
         calendar feature columns ``hour``, ``day_of_week``, ``month``,
         ``week_of_year``, ``is_holiday``, ``is_workday`` added.
     """
-    timestamp = df["timestamp"]
-    df["hour"] = timestamp.dt.hour
-    df["day_of_week"] = timestamp.dt.dayofweek
-    df["month"] = timestamp.dt.month
-    df["week_of_year"] = timestamp.dt.isocalendar().week.astype(int)
+    timestamp = _wall_clock(df, time_col)
+    df["hour"] = timestamp.dt.hour.to_numpy()
+    df["day_of_week"] = timestamp.dt.dayofweek.to_numpy()
+    df["month"] = timestamp.dt.month.to_numpy()
+    df["week_of_year"] = timestamp.dt.isocalendar().week.astype(int).to_numpy()
 
     # Polish public holidays
-    df = add_holiday_features(df, holidays)
+    df = add_holiday_features(df, holidays, time_col)
 
     # Workday = weekday (Mon-Fri) and not a holiday
     df["is_workday"] = (df["day_of_week"] < 5) & (~df["is_holiday"])
@@ -52,8 +62,10 @@ def add_calendar_features(
     return df
 
 
-def _get_holiday_dates(df: pd.DataFrame, country: str = "Poland") -> pd.DatetimeIndex:
-    """Build a sorted DatetimeIndex of public holiday midnights (UTC).
+def _get_holiday_dates(
+    df: pd.DataFrame, country: str = "Poland", time_col: str = DEFAULT_TIME_COL
+) -> pd.DatetimeIndex:
+    """Build a sorted DatetimeIndex of public holiday midnights (naive, local).
 
     The calendar covers the data's year range padded by one year on each
     side, so proximity features are correct for timestamps at the very
@@ -63,12 +75,13 @@ def _get_holiday_dates(df: pd.DataFrame, country: str = "Poland") -> pd.Datetime
     holiday feature functions receive it precomputed.
 
     Args:
-        df: DataFrame with a ``timestamp`` datetime column (its year
-            range, padded ±1 year, defines the calendar span).
+        df: DataFrame with a time column (its year range, padded ±1 year,
+            defines the calendar span).
         country: Country name for the holiday calendar (default: "Poland").
+        time_col: Name of the time column.
 
     Returns:
-        Sorted, deduplicated ``DatetimeIndex`` of holiday midnights (UTC).
+        Sorted, deduplicated naive ``DatetimeIndex`` of holiday midnights.
 
     Raises:
         ValueError: If the country has no supported holiday calendar.
@@ -80,16 +93,20 @@ def _get_holiday_dates(df: pd.DataFrame, country: str = "Poland") -> pd.Datetime
         raise ValueError(f"Unsupported holiday calendar country: {country!r}")
     cal = calendars[country]()
 
-    years = df["timestamp"].dt.year
+    years = _wall_clock(df, time_col).dt.year
     holiday_dates: set = set()
     for year in range(years.min() - 1, years.max() + 2):
         for date, _ in cal.holidays(year):
             holiday_dates.add(date)
 
-    return pd.DatetimeIndex([pd.Timestamp(d, tz="UTC") for d in sorted(holiday_dates)])
+    return pd.DatetimeIndex([pd.Timestamp(d) for d in sorted(holiday_dates)])
 
 
-def add_holiday_features(df: pd.DataFrame, holidays: pd.DatetimeIndex) -> pd.DataFrame:
+def add_holiday_features(
+    df: pd.DataFrame,
+    holidays: pd.DatetimeIndex,
+    time_col: str = DEFAULT_TIME_COL,
+) -> pd.DataFrame:
     """Add a public holiday flag using a precomputed holiday calendar.
 
     Holidays include: New Year, Easter Monday, Labour Day, Constitution Day,
@@ -97,20 +114,24 @@ def add_holiday_features(df: pd.DataFrame, holidays: pd.DatetimeIndex) -> pd.Dat
     and Second Day of Christmas.
 
     Args:
-        df: DataFrame with a ``timestamp`` datetime column.
-        holidays: Sorted holiday midnights (UTC) from ``_get_holiday_dates``.
+        df: DataFrame with a wall-clock time column ``time_col``.
+        holidays: Sorted naive holiday midnights from ``_get_holiday_dates``.
+        time_col: Name of the time column.
 
     Returns:
         The same DataFrame (mutated in place and returned) with the
         boolean ``is_holiday`` column added.
     """
-    df["is_holiday"] = df["timestamp"].dt.normalize().isin(holidays)
+    days = _wall_clock(df, time_col).dt.normalize()
+    df["is_holiday"] = days.isin(holidays).to_numpy()
 
     return df
 
 
 def add_holiday_proximity_features(
-    df: pd.DataFrame, holidays: pd.DatetimeIndex
+    df: pd.DataFrame,
+    holidays: pd.DatetimeIndex,
+    time_col: str = DEFAULT_TIME_COL,
 ) -> pd.DataFrame:
     """Add holiday proximity features using a precomputed holiday calendar.
 
@@ -127,8 +148,9 @@ def add_holiday_proximity_features(
     weekend.
 
     Args:
-        df: DataFrame with a ``timestamp`` datetime column.
-        holidays: Sorted holiday midnights (UTC) from ``_get_holiday_dates``.
+        df: DataFrame with a wall-clock time column ``time_col``.
+        holidays: Sorted naive holiday midnights from ``_get_holiday_dates``.
+        time_col: Name of the time column.
 
     Returns:
         The same DataFrame (mutated in place and returned) with nullable
@@ -139,7 +161,7 @@ def add_holiday_proximity_features(
     # Whole calendar days as proleptic Gregorian ordinals — immune to the
     # Timedelta.days truncation that affects sub-day remainders.
     ts_days = np.array(
-        [d.toordinal() for d in df["timestamp"].dt.date], dtype=np.int64
+        [d.toordinal() for d in _wall_clock(df, time_col).dt.date], dtype=np.int64
     )
     holiday_days = np.array([d.toordinal() for d in holidays.date], dtype=np.int64)
 
@@ -174,7 +196,9 @@ LONG_WEEKEND_MIN_DAYS = 3
 
 
 def add_long_weekend_feature(
-    df: pd.DataFrame, holidays: pd.DatetimeIndex
+    df: pd.DataFrame,
+    holidays: pd.DatetimeIndex,
+    time_col: str = DEFAULT_TIME_COL,
 ) -> pd.DataFrame:
     """Add ``is_long_weekend``: the day sits in a run of >= 3 days off.
 
@@ -192,14 +216,15 @@ def add_long_weekend_feature(
     completely.
 
     Args:
-        df: DataFrame with a ``timestamp`` datetime column.
-        holidays: Sorted holiday midnights (UTC) from ``_get_holiday_dates``.
+        df: DataFrame with a wall-clock time column ``time_col``.
+        holidays: Sorted naive holiday midnights from ``_get_holiday_dates``.
+        time_col: Name of the time column.
 
     Returns:
         The same DataFrame (mutated in place and returned) with the boolean
         ``is_long_weekend`` column added.
     """
-    days = df["timestamp"].dt.normalize()
+    days = _wall_clock(df, time_col).dt.normalize()
     pad = pd.Timedelta(days=7)
     calendar = pd.date_range(days.min() - pad, days.max() + pad, freq="D")
     off = pd.Series(

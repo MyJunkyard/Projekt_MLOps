@@ -134,7 +134,9 @@ class TestStackShared:
 
         schema = FeatureSchema(
             columns={
-                "f": ColumnSpec(name="f", role=ColumnRole.FEATURE, family="target.lag")
+                "f": ColumnSpec(
+                    name="f", role=ColumnRole.FEATURE, family="target.recent"
+                )
             }
         )
         extended = with_horizon_step(schema)

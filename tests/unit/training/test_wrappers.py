@@ -207,11 +207,11 @@ class TestTFTRegressor:
         assert np.isnan(out[-1, 1:]).all()
 
     def test_known_future_vs_observed_inputs(self, fitted):
-        """Positive: calendar/weather are known reals; lags are observed."""
+        """Positive: calendar is a known real; weather and lags are observed."""
         model, _ = fitted
         params = model.dataset_parameters_
         assert "hour" in params["time_varying_known_reals"]
-        assert "warsaw__temperature_2m" in params["time_varying_known_reals"]
+        assert "warsaw__temperature_2m" in params["time_varying_unknown_reals"]
         assert "lag_1h" in params["time_varying_unknown_reals"]
         assert "lag_1h" not in params["time_varying_known_reals"]
 

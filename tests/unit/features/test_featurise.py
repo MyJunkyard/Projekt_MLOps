@@ -14,20 +14,14 @@ from src.features.calendar import (
     add_holiday_proximity_features,
     add_long_weekend_feature,
 )
-from src.features.derivatives import (
-    add_derivative_features,
-    add_derivative_features_for_columns,
-)
-from src.features.lags import TARGET_ORIGIN_OFFSET
+from src.features.derivatives import make_derivative_name, smoothed_derivative
 from src.features.main import (
-    _run_weather_derivative,
     build_features,
     load_raw_data,
     materialize_superset,
     save_reference_data,
     train_val_test_split,
 )
-from src.ingestion.weather import select_weather_columns
 
 
 class TestLoadRawData:
@@ -109,13 +103,20 @@ class TestGetHolidayDates:
         assert set(holidays.year.unique()) == {2023, 2024, 2025}
 
     def test_contains_known_2024_holidays(self, holiday_dates):
-        """Positive: all known 2024 Polish holidays are in the calendar."""
+        """Positive: all known 2024 Polish holidays are in the (naive) calendar."""
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-06-01", periods=1, freq="h", tz="UTC")}
         )
         holidays = _get_holiday_dates(df)
         for date_str in holiday_dates:
-            assert pd.Timestamp(date_str, tz="UTC") in holidays
+            assert pd.Timestamp(date_str) in holidays
+
+    def test_wall_clock_of_a_local_column(self):
+        """Positive: a naive local column is read as is (local 1 May 00:30)."""
+        df = pd.DataFrame({"local": pd.to_datetime(["2024-05-01 00:30"])})
+        holidays = _get_holiday_dates(df, time_col="local")
+        out = add_holiday_features(df, holidays, time_col="local")
+        assert bool(out["is_holiday"].iloc[0])
 
     def test_unsupported_country_raises(self, sample_df):
         """Negative: unknown country raises a clear ValueError."""
@@ -362,123 +363,35 @@ class TestAddLongWeekendFeature:
         assert out["is_workday"].all() and out["is_long_weekend"].all()
 
 
-class TestAddDerivativeFeatures:
-    def test_first_derivative_correct(self):
-        """Positive: first derivative = diff(1) of the known (shifted) target."""
-        df = pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=5, freq="h", tz="UTC"),
-                "price_eur_mwh": [1.0, 2.0, 3.0, 4.0, 5.0],
-            }
-        )
-        result = add_derivative_features(
-            df, "price_eur_mwh", order=[1], smooth_windows=[1]
-        )
-        # Known target (shift 1) = [NaN, 1, 2, 3, 4]; no smoothing;
-        # diff(1) = [NaN, NaN, 1, 1, 1]
-        col = "price_eur_mwh_diff_1_w1"
-        assert result[col].iloc[:2].isna().all()
-        assert result[col].iloc[2] == pytest.approx(1.0)
-        assert result[col].iloc[4] == pytest.approx(1.0)
+class TestSmoothedDerivative:
+    def test_first_derivative(self):
+        """Positive: no smoothing, diff(1) of a linear series is its slope."""
+        out = smoothed_derivative(pd.Series([1.0, 2.0, 3.0, 4.0, 5.0]), 1, 1)
+        assert np.isnan(out.iloc[0])
+        assert out.iloc[1:].tolist() == [1.0, 1.0, 1.0, 1.0]
 
-    def test_second_derivative_correct(self):
-        """Positive: second derivative = diff(2) of the known (shifted) target."""
-        df = pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=5, freq="h", tz="UTC"),
-                "price_eur_mwh": [1.0, 2.0, 4.0, 8.0, 16.0],
-            }
-        )
-        result = add_derivative_features(
-            df, "price_eur_mwh", order=[2], smooth_windows=[1]
-        )
-        # Known target = [NaN, 1, 2, 4, 8]; diff(2) = [NaN, NaN, NaN, 3, 6]
-        col = "price_eur_mwh_diff_2_w1"
-        assert result[col].iloc[:3].isna().all()
-        assert result[col].iloc[3] == pytest.approx(3.0)
-        assert result[col].iloc[4] == pytest.approx(6.0)
+    def test_second_derivative(self):
+        """Positive: diff(2) looks two steps back."""
+        out = smoothed_derivative(pd.Series([1.0, 2.0, 4.0, 8.0, 16.0]), 2, 1)
+        assert out.iloc[2:].tolist() == [3.0, 6.0, 12.0]
 
-    def test_smoothing_applied(self):
-        """Positive: smoothing window is applied before differencing."""
-        df = pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=5, freq="h", tz="UTC"),
-                "price_eur_mwh": [1.0, 2.0, 3.0, 4.0, 5.0],
-            }
-        )
-        result = add_derivative_features(
-            df, "price_eur_mwh", order=[1], smooth_windows=[3]
-        )
-        # Known target = [NaN, 1, 2, 3, 4]; smoothed (w=3) = [NaN, 1, 1.5, 2, 3]
-        # diff(1) = [NaN, NaN, 0.5, 0.5, 1]
-        col = "price_eur_mwh_diff_1_w3"
-        assert result[col].iloc[2] == pytest.approx(0.5)
-        assert result[col].iloc[4] == pytest.approx(1.0)
+    def test_smoothing_applied_before_differencing(self):
+        """Positive: smoothed (w=3) = [1, 1.5, 2, 3, 4]; diff(1) at the end = 1."""
+        out = smoothed_derivative(pd.Series([1.0, 2.0, 3.0, 4.0, 5.0]), 1, 3)
+        assert out.iloc[2] == pytest.approx(0.5)
+        assert out.iloc[4] == pytest.approx(1.0)
 
-    def test_row_never_sees_its_own_target(self):
-        """Negative: changing y_t leaves every derivative at row t unchanged."""
-        values = [1.0, 2.0, 4.0, 3.0, 5.0, 8.0]
-        frames = []
-        for last in (8.0, 1000.0):
-            df = pd.DataFrame({"price_eur_mwh": [*values[:-1], last]})
-            frames.append(
-                add_derivative_features(
-                    df, "price_eur_mwh", order=[1, 2], smooth_windows=[1, 3]
-                )
-            )
-        derived = [c for c in frames[0].columns if c != "price_eur_mwh"]
-        pd.testing.assert_frame_equal(frames[0][derived], frames[1][derived])
+    def test_value_uses_the_past_only(self):
+        """Negative: changing a later value leaves earlier derivatives unchanged."""
+        base = pd.Series([1.0, 2.0, 4.0, 3.0, 5.0, 8.0])
+        changed = base.copy()
+        changed.iloc[-1] = 1000.0
+        a = smoothed_derivative(base, 1, 3).iloc[:-1]
+        b = smoothed_derivative(changed, 1, 3).iloc[:-1]
+        pd.testing.assert_series_equal(a, b)
 
-    def test_equals_linear_combination_of_lags(self):
-        """Positive: diff_1_w3 of row t = (y_{t-1} - y_{t-4}) / 3."""
-        y = pd.Series(np.random.default_rng(1).normal(50.0, 10.0, 20))
-        out = add_derivative_features(
-            pd.DataFrame({"price_eur_mwh": y}), "price_eur_mwh",
-            order=[1], smooth_windows=[3],
-        )
-        expected = (y.shift(1) - y.shift(4)) / 3
-        pd.testing.assert_series_equal(
-            out["price_eur_mwh_diff_1_w3"].iloc[4:],
-            expected.iloc[4:],
-            check_names=False,
-        )
-
-    def test_one_column_per_order_window_pair(self):
-        """Positive: each (order, window) pair yields exactly one column."""
-        df = pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=8, freq="h", tz="UTC"),
-                "price_eur_mwh": np.linspace(1.0, 8.0, num=8),
-            }
-        )
-        result = add_derivative_features(
-            df, "price_eur_mwh", order=[1, 2], smooth_windows=[3, 6]
-        )
-        new_cols = [
-            c
-            for c in result.columns
-            if c not in ("timestamp", "price_eur_mwh")
-        ]
-        assert sorted(new_cols) == [
-            "price_eur_mwh_diff_1_w3",
-            "price_eur_mwh_diff_1_w6",
-            "price_eur_mwh_diff_2_w3",
-            "price_eur_mwh_diff_2_w6",
-        ]
-
-    def test_unsuffixed_columns_are_not_produced(self):
-        """Negative: unsuffixed derivative names must never appear."""
-        df = pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=5, freq="h", tz="UTC"),
-                "price_eur_mwh": [1.0, 2.0, 3.0, 4.0, 5.0],
-            }
-        )
-        result = add_derivative_features(
-            df, "price_eur_mwh", order=[1], smooth_windows=[1]
-        )
-        assert "price_eur_mwh_diff_1" not in result.columns
-
+    def test_name_always_carries_the_window(self):
+        assert make_derivative_name("price_eur_mwh", 1, 3) == "price_eur_mwh_diff_1_w3"
 
 
 def _weather_features(**derivative) -> FeaturesConfig:
@@ -488,16 +401,21 @@ def _weather_features(**derivative) -> FeaturesConfig:
             "weather": {
                 "variables": ["temperature_2m", "wind_speed_100m"],
                 "locations": ["warsaw", "gdansk"],
-                "level": {"enabled": True},
+                "level": {"enabled": True, "recent_hours": [0]},
                 "derivative": {"enabled": True, **derivative},
             }
         }
     )
 
 
-def _weather_inputs(n: int = 12) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
-    """A raw price frame and per-location weather frames over the same hours."""
-    timestamps = pd.date_range("2024-01-01", periods=n, freq="h", tz="UTC")
+def _weather_inputs(days: int = 4) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
+    """A raw price frame and per-location weather frames over whole local days.
+
+    Weather values are linear in the hour index (gdansk twice as steep), so
+    every first derivative is the slope.
+    """
+    n = 24 * days
+    timestamps = pd.date_range("2024-01-01 23:00", periods=n, freq="h", tz="UTC")
     raw = pd.DataFrame(
         {"timestamp": timestamps, "price_eur_mwh": np.linspace(40.0, 60.0, n)}
     )
@@ -512,58 +430,6 @@ def _weather_inputs(n: int = 12) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]
         for location, scale in (("warsaw", 1.0), ("gdansk", 2.0))
     }
     return raw, weather
-
-
-class TestAddDerivativeFeaturesForColumns:
-    def test_known_sequence_per_column(self):
-        """Positive: each column gets its own smoothed difference."""
-        df = pd.DataFrame(
-            {"a": [1.0, 2.0, 3.0, 4.0, 5.0], "b": [1.0, 2.0, 4.0, 8.0, 16.0]}
-        )
-        out = add_derivative_features_for_columns(
-            df, ["a", "b"], order=[1, 2], smooth_windows=[1]
-        )
-        assert out["a_diff_1_w1"].tolist()[1:] == [1.0, 1.0, 1.0, 1.0]
-        assert out["b_diff_2_w1"].tolist()[2:] == [3.0, 6.0, 12.0]
-
-    def test_target_wrapper_output_unchanged(self):
-        """Regression: the target wrapper = shift-smooth-diff of the target."""
-        rng = np.random.default_rng(0)
-        df = pd.DataFrame({"price_eur_mwh": rng.normal(50.0, 10.0, 48)})
-        out = add_derivative_features(
-            df.copy(), "price_eur_mwh", order=[1, 2], smooth_windows=[3, 6]
-        )
-        for window in (3, 6):
-            known = df["price_eur_mwh"].shift(TARGET_ORIGIN_OFFSET)
-            smoothed = known.rolling(window, min_periods=1).mean()
-            for n in (1, 2):
-                pd.testing.assert_series_equal(
-                    out[f"price_eur_mwh_diff_{n}_w{window}"],
-                    smoothed.diff(n),
-                    check_names=False,
-                )
-        assert list(out.columns)[1:] == [
-            "price_eur_mwh_diff_1_w3",
-            "price_eur_mwh_diff_2_w3",
-            "price_eur_mwh_diff_1_w6",
-            "price_eur_mwh_diff_2_w6",
-        ]
-
-    def test_shift_moves_the_source_back(self):
-        """Positive: ``shift`` differentiates the column shifted back."""
-        df = pd.DataFrame({"a": [1.0, 2.0, 4.0, 8.0, 16.0]})
-        out = add_derivative_features_for_columns(
-            df, ["a"], order=[1], smooth_windows=[1], shift=2
-        )
-        assert out["a_diff_1_w1"].iloc[:3].isna().all()
-        assert out["a_diff_1_w1"].iloc[3:].tolist() == [1.0, 2.0]
-
-    def test_missing_column_raises(self):
-        """Negative: a missing source column fails instead of skipping."""
-        with pytest.raises(ValueError, match="nope"):
-            add_derivative_features_for_columns(
-                pd.DataFrame({"a": [1.0]}), ["nope"], order=[1], smooth_windows=[1]
-            )
 
 
 class TestWeatherDerivatives:
@@ -586,12 +452,12 @@ class TestWeatherDerivatives:
         }
         assert set(schema.select(family="weather.derivative")) == expected
         assert expected <= set(out.columns)
-        assert all(
-            schema.columns[c].availability == "forecastable" for c in expected
-        )
+        for name in expected:
+            assert schema.columns[name].availability == "observed"
+            assert schema.columns[name].alignment == "origin"
 
-    def test_values_follow_the_level_column(self):
-        """Positive: derivative of a linear level series is its slope."""
+    def test_values_are_the_slope_at_the_cutoff(self):
+        """Positive: a linear series has its slope as derivative, every row."""
         raw, weather = _weather_inputs()
         features = _weather_features(
             variables=["temperature_2m"], order=[1], smooth_windows=[1]
@@ -599,8 +465,20 @@ class TestWeatherDerivatives:
         out, _ = build_features(
             raw, features, "price_eur_mwh", weather=weather, drop_na=False
         )
-        assert out["warsaw__temperature_2m_diff_1_w1"].iloc[1:].eq(1.0).all()
-        assert out["gdansk__temperature_2m_diff_1_w1"].iloc[1:].eq(2.0).all()
+        known = out.dropna(subset=["warsaw__temperature_2m_diff_1_w1"])
+        assert len(known) > 0
+        assert known["warsaw__temperature_2m_diff_1_w1"].eq(1.0).all()
+        assert known["gdansk__temperature_2m_diff_1_w1"].eq(2.0).all()
+
+    def test_one_value_per_delivery_day(self):
+        """Positive: origin-relative weather is identical across a day's slots."""
+        raw, weather = _weather_inputs()
+        features = _weather_features(variables=["temperature_2m"])
+        out, _ = build_features(
+            raw, features, "price_eur_mwh", weather=weather, drop_na=False
+        )
+        per_day = out.groupby("delivery_date")["warsaw__temperature_2m_recent_0h"]
+        assert (per_day.nunique(dropna=False) == 1).all()
 
     def test_level_family_excludes_derivatives(self):
         """No-leakage: a weather.level selection never picks up derivatives."""
@@ -611,10 +489,7 @@ class TestWeatherDerivatives:
         )
         level = schema.select(family="weather.level")
         assert level and not any("_diff_" in c for c in level)
-        assert select_weather_columns(out, variable="wind_speed_100m") == [
-            "warsaw__wind_speed_100m",
-            "gdansk__wind_speed_100m",
-        ]
+        assert "warsaw__wind_speed_100m" not in out.columns
 
     def test_disabled_leaf_adds_nothing(self):
         """Negative: derivative off → no weather.derivative columns."""
@@ -625,12 +500,13 @@ class TestWeatherDerivatives:
         )
         assert schema.select(family="weather.derivative") == []
 
-    def test_missing_level_column_raises_actionable_error(self):
-        """Negative: a configured variable absent from the frame fails fast."""
+    def test_missing_variable_raises_actionable_error(self):
+        """Negative: a configured variable absent from the cache fails fast."""
+        raw, weather = _weather_inputs()
+        weather["gdansk"] = weather["gdansk"].drop(columns=["wind_speed_100m"])
         features = _weather_features(variables=["wind_speed_100m"])
-        df = pd.DataFrame({"warsaw__wind_speed_100m": [1.0, 2.0]})
-        with pytest.raises(ValueError, match="gdansk__wind_speed_100m.*make ingest"):
-            _run_weather_derivative(df, features, {})
+        with pytest.raises(ValueError, match="gdansk.*make ingest"):
+            build_features(raw, features, "price_eur_mwh", weather=weather)
 
 
 class TestTrainValTestSplit:

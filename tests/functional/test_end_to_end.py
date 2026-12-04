@@ -11,9 +11,7 @@ import numpy as np
 from src.common.metrics import compute_metrics
 from src.common.splits import get_split_masks
 from src.common.superset import build_manifest, superset_paths, write_manifest
-from src.features.calendar import _get_holiday_dates, add_calendar_features
-from src.features.lags import add_lag_features
-from src.features.main import load_raw_data, save_reference_data
+from src.features.main import build_features, load_raw_data, save_reference_data
 from src.ingestion.entsoe import generate_synthetic_data
 from src.ingestion.manifest import save_raw_data
 from src.ingestion.validation import validate_schema
@@ -21,36 +19,30 @@ from src.training.loader import load_model, load_superset_features
 
 
 def _materialise(cfg, tmp_path, loaded):
-    """Write the superset artifacts and return their directory.
+    """Featurise ``loaded`` and materialise the superset into ``tmp_path``.
 
-    Training and evaluation read a superset (parquet + schema sidecar + manifest)
-    whose columns carry the group metadata ``features.select`` needs.
+    Training and evaluation read a superset (parquet + schema sidecar +
+    manifest) whose columns carry the family metadata ``features.select``
+    needs.
 
     Args:
         cfg: Pipeline config (``data.superset_dir`` is redirected to tmp).
         tmp_path: Pytest temp directory.
-        loaded: Fully engineered frame (NaNs may remain).
+        loaded: Raw hourly frame as written by ingest.
 
     Returns:
         The superset directory path.
     """
-    from src.common.schema import schema_from_dataframe
-
     directory = tmp_path / "superset"
     directory.mkdir(parents=True, exist_ok=True)
     cfg.data.superset_dir = str(directory) + "/"
 
+    frame, schema = build_features(
+        loaded, cfg.features, cfg.data.target_col, drop_na=False
+    )
     paths = superset_paths(cfg)
-    loaded.to_parquet(paths.parquet, index=False)
-    families = {
-        col: "target.lag" if col.startswith("lag_") else "calendar.basic"
-        for col in loaded.columns
-        if col not in {"timestamp", cfg.data.target_col, "is_imputed", "load_mw"}
-    }
-    families["load_mw"] = "external.load"
-    schema_from_dataframe(
-        loaded, target_col=cfg.data.target_col, families=families
-    ).save(paths.schema)
+    frame.to_parquet(paths.parquet, index=False)
+    schema.save(paths.schema)
     write_manifest(paths, build_manifest(paths, cfg))
     return directory
 
@@ -72,10 +64,6 @@ class TestEndToEndPipeline:
 
         # --- 2. Featurise (superset materialisation, NaNs kept) ---
         loaded = load_raw_data(str(raw_path))
-        loaded = loaded.sort_values("timestamp").reset_index(drop=True)
-        holidays = _get_holiday_dates(loaded)
-        loaded = add_calendar_features(loaded, holidays)
-        loaded = add_lag_features(loaded, cfg.data.target_col, [1, 2, 24])
 
         superset_dir = _materialise(cfg, tmp_path, loaded)
 
@@ -129,10 +117,6 @@ class TestEndToEndPipeline:
 
         # --- 2. Featurise (superset materialisation, NaNs kept) ---
         loaded = load_raw_data(str(raw_path))
-        loaded = loaded.sort_values("timestamp").reset_index(drop=True)
-        holidays = _get_holiday_dates(loaded)
-        loaded = add_calendar_features(loaded, holidays)
-        loaded = add_lag_features(loaded, cfg.data.target_col, [1, 2, 24])
 
         superset_dir = _materialise(cfg, tmp_path, loaded)
 

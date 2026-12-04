@@ -1,10 +1,9 @@
 """Resolution-aware feature construction.
 
-At daily/weekly resolution every name suffix must encode the resolution
-(``lag_1d``, ``rolling_mean_7d``, ``load_mw_lag1d``), availability lags
-configured in hours must convert to native periods (rounded up), and the
-calendar leaves must emit their own family and drop columns that carry no
-information at the resolution.
+Daily and weekly rows are local delivery days and delivery weeks. Their
+origin-relative features read the hourly series at the same anchors as hourly
+rows (the first delivery day's origin), seasonal lags step in periods, and the
+calendar leaves drop columns that carry no information at the resolution.
 """
 
 import numpy as np
@@ -12,11 +11,11 @@ import pandas as pd
 import pytest
 
 from src.config.models import PipelineConfig
-from src.features.main import availability_lag_periods, build_features
+from src.features.main import build_features
 
 
-def _hourly(n_days=40, start="2024-01-01"):
-    """Hourly raw frame (target + load), as ingest always stores it."""
+def _hourly(n_days=40, start="2023-12-31 23:00"):
+    """Hourly raw frame (target + load) over whole local (winter) days."""
     ts = pd.date_range(start, periods=n_days * 24, freq="h", tz="UTC")
     return pd.DataFrame(
         {
@@ -27,11 +26,11 @@ def _hourly(n_days=40, start="2024-01-01"):
     )
 
 
-def _cfg(resolution, **features):
+def _cfg(resolution, aggregation="mean", **features):
     base = {
         "target": {
-            "lag": {"enabled": True, "periods": [1, 7]},
-            "rolling": {"enabled": True, "windows": [7]},
+            "recent": {"enabled": True, "hours": [0]},
+            "seasonal": {"enabled": True, "extra_periods": [2]},
         },
         "external": {"load": {"enabled": True, "availability_lag_hours": 1}},
     }
@@ -43,7 +42,7 @@ def _cfg(resolution, **features):
                 "train_end": "2024-01-20",
                 "val_end": "2024-01-30",
             },
-            "temporal": {"resolution": resolution},
+            "temporal": {"resolution": resolution, "target_aggregation": aggregation},
             "features": base,
             "model": {"type": "sklearn.dummy.DummyRegressor"},
         }
@@ -60,54 +59,56 @@ def _build(cfg, df=None):
     )
 
 
-class TestResolutionSuffix:
-    """Lag / rolling / availability names carry the resolution suffix."""
-
-    @pytest.mark.parametrize(
-        ("resolution", "suffix"), [("hourly", "h"), ("daily", "d"), ("weekly", "w")]
-    )
-    def test_suffixes(self, resolution, suffix):
-        """Positive: names encode the resolution of their periods."""
-        df, schema = _build(_cfg(resolution))
-        for name in (f"lag_1{suffix}", f"lag_7{suffix}", f"rolling_mean_7{suffix}"):
-            assert name in df.columns
-            assert name in schema.feature_names()
-        assert f"load_mw_lag1{suffix}" in df.columns
-
-    def test_daily_has_no_hourly_names(self):
-        """Negative: a daily superset never carries ``...h`` lag names."""
+class TestPeriodFeatures:
+    def test_daily_rows_are_local_delivery_days(self):
         df, _ = _build(_cfg("daily"))
-        assert not [c for c in df.columns if c.startswith("lag_") and c.endswith("h")]
+        assert df["delivery_date"].iloc[0] == pd.Timestamp("2024-01-01")
+        assert df["timestamp"].iloc[0] == pd.Timestamp("2023-12-31 23:00", tz="UTC")
+        assert (df["slot"] == 0).all()
 
-    def test_daily_lag_is_one_day(self):
-        """Positive: lag_1d of day D equals the daily mean of day D-1."""
+    def test_daily_price_fresh_is_the_previous_day(self):
+        """Positive: every price of D-1 is known at the origin of D."""
         df, _ = _build(_cfg("daily"))
-        assert df["lag_1d"].iloc[5] == pytest.approx(df["price_eur_mwh"].iloc[4])
+        assert df["price_eur_mwh_seasonal_fresh"].iloc[5] == pytest.approx(
+            df["price_eur_mwh"].iloc[4]
+        )
+        assert df["price_eur_mwh_seasonal_lag_2d"].iloc[5] == pytest.approx(
+            df["price_eur_mwh"].iloc[3]
+        )
 
+    def test_load_weighted_target_fresh_is_two_days_back(self):
+        """No-leakage: D-1's load-weighted price needs D-1's (unpublished) load."""
+        df, _ = _build(_cfg("daily", aggregation="load_weighted"))
+        assert df["price_eur_mwh_seasonal_fresh"].iloc[5] == pytest.approx(
+            df["price_eur_mwh"].iloc[3]
+        )
 
-class TestResolutionAwareLagSteps:
-    """``availability_lag_hours`` -> native periods (ceil)."""
+    def test_daily_load_fresh_is_two_days_back(self):
+        """Negative: the day before is not complete at the cutoff."""
+        raw = _hourly()
+        raw["load_mw"] = np.repeat(np.arange(40, dtype=float), 24)
+        df, _ = _build(_cfg("daily"), raw)
+        assert df["load_mw_seasonal_fresh"].iloc[5] == 3.0
 
-    @pytest.mark.parametrize(
-        ("hours", "resolution", "periods"),
-        [(1, "hourly", 1), (3, "hourly", 3), (1, "daily", 1), (25, "daily", 2),
-         (1, "weekly", 1), (169, "weekly", 2)],
-    )
-    def test_conversion(self, hours, resolution, periods):
-        """Positive: a lag of h hours is ceil(h / hours_per_period) periods."""
-        assert availability_lag_periods(hours, resolution) == periods
+    def test_daily_origin_relative_reads_the_hourly_series(self):
+        df, _ = _build(_cfg("daily"))
+        # Index 0 = 2024-01-01 00:00 local; for D = 2024-01-06 the last known
+        # price is 2024-01-05 23:00 local = index 4 * 24 + 23.
+        assert df["price_eur_mwh_recent_0h"].iloc[5] == 119.0
 
-    def test_schema_records_effective_hours(self):
-        """Positive: the schema records the lag actually applied, in hours."""
-        _, schema = _build(_cfg("daily"))
-        spec = schema.columns["load_mw_lag1d"]
-        assert spec.availability_lag_hours == 24
-        assert spec.family == "external.load"
+    def test_weekly_rows_start_on_monday_and_skip_partial_weeks(self):
+        df, _ = _build(_cfg("weekly"))
+        assert (pd.DatetimeIndex(df["delivery_date"]).dayofweek == 0).all()
+        # 2024-01-01 is a Monday; 40 days hold 5 complete weeks
+        assert len(df) == 5
+        assert "price_eur_mwh_seasonal_week" not in df.columns
+        assert "price_eur_mwh_seasonal_lag_2w" in df.columns
 
-    def test_hourly_unchanged(self):
-        """Negative: hourly output keeps the historical ``_lag1h`` / 1 hour."""
-        _, schema = _build(_cfg("hourly"))
-        assert schema.columns["load_mw_lag1h"].availability_lag_hours == 1
+    def test_weekly_price_fresh_is_the_previous_week(self):
+        df, _ = _build(_cfg("weekly"))
+        assert df["price_eur_mwh_seasonal_fresh"].iloc[2] == pytest.approx(
+            df["price_eur_mwh"].iloc[1]
+        )
 
 
 class TestCalendarLeaves:
@@ -203,8 +204,8 @@ class TestLoadWeightedTargetFeaturise:
         assert out["price_eur_mwh"].iloc[0] == pytest.approx(
             (hours * weights).sum() / weights.sum()
         )
-        # The load feature stays a plain daily mean, lagged one day.
-        assert out["load_mw_lag1d"].iloc[1] == pytest.approx(2.0)
+        # The load features stay plain means of the hourly load.
+        assert out["load_mw_rolling_mean_24h"].iloc[2] == pytest.approx(2.0)
 
     def test_mean_target_unchanged(self):
         """Regression: the default aggregation is the plain daily mean."""

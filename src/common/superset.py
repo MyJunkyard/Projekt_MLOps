@@ -57,7 +57,7 @@ logger = logging.getLogger(MODULE_LOGGER_NAME)
 #: hash. Bump it whenever a code change alters the values of an existing
 #: column for the same config (e.g. a changed time anchor), so supersets
 #: built by the old code are reported stale.
-FEATURE_SEMANTICS_VERSION: int = 2
+FEATURE_SEMANTICS_VERSION: int = 3
 
 #: Legacy shared (not per-resolution) manifest file name.
 LEGACY_MANIFEST_NAME = "manifest.json"
@@ -156,7 +156,8 @@ def _content_view(cfg: PipelineConfig) -> dict[str, Any]:
 
     The whole feature tree (every area and leaf) plus the target, the
     resolution, how the target is aggregated to it (only where that has
-    an effect, so hourly supersets ignore the setting) and the
+    an effect, so hourly supersets ignore the setting), the bidding zone
+    (its market clock defines delivery days, slots and origins) and the
     ``FEATURE_SEMANTICS_VERSION`` of the feature code.
     ``features.select`` is excluded by design: it chooses what a run trains
     on, not what the superset contains.
@@ -164,6 +165,7 @@ def _content_view(cfg: PipelineConfig) -> dict[str, Any]:
     return {
         "feature_semantics_version": FEATURE_SEMANTICS_VERSION,
         "target_col": cfg.data.target_col,
+        "bidding_zone": cfg.data.entsoe.bidding_zone,
         "resolution": cfg.temporal.resolution,
         "target_aggregation": cfg.temporal.effective_target_aggregation,
         "features": cfg.features.model_dump(exclude={"select"}),
@@ -327,7 +329,7 @@ def selection_summary(select: FeatureSelection | None, feature_names: list[str])
 
     Returns:
         A one-line description such as
-        ``families=[calendar.basic,target.lag] -> 12 feature columns``.
+        ``families=[calendar.basic,target.seasonal] -> 9 feature columns``.
     """
     if select is None:
         return f"all superset features ({len(feature_names)} columns)"

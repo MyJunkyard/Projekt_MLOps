@@ -177,7 +177,7 @@ def log_to_mlflow(
     Logs:
     - The config echo (:func:`config_echo`): every leaf of ``temporal``,
       ``features`` and ``model`` as a param keyed by its dotted config path
-      (``temporal.strategy``, ``features.target.lag.periods``,
+      (``temporal.strategy``, ``features.target.recent.hours``,
       ``model.params.n_estimators``, …), lists comma-joined
     - The run's selection (``features.select.families`` /
       ``features.select.columns``), the families of the superset it read

@@ -154,7 +154,7 @@ class TestSharedRunColumns:
         mock_read.return_value = FeatureSchema(
             columns={
                 "gone": ColumnSpec(
-                    name="gone", role=ColumnRole.FEATURE, family="target.lag"
+                    name="gone", role=ColumnRole.FEATURE, family="target.recent"
                 )
             }
         )

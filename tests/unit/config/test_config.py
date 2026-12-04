@@ -63,9 +63,10 @@ class TestLoadConfig:
             features.calendar.holiday_adjacent,
             features.weather.level,
             features.weather.derivative,
-            features.target.lag,
+            features.target.recent,
             features.target.rolling,
             features.target.derivative,
+            features.target.seasonal,
             features.external.load,
             features.external.generation,
             features.external.cross_border,
@@ -116,7 +117,7 @@ class TestPipelineConfigSchema:
         assert cfg.data.target_col == "price_eur_mwh"
         assert cfg.data.train_end == date(2023, 12, 31)
         assert cfg.model.type == "sklearn.dummy.DummyRegressor"
-        assert cfg.features.target.lag.enabled is False
+        assert cfg.features.target.recent.enabled is False
 
     def test_missing_required_key_raises(self):
         """Negative: missing required key fails before any stage runs."""
@@ -203,10 +204,10 @@ class TestPipelineConfigSchema:
         with pytest.raises(ValidationError):
             PipelineConfig.model_validate(raw)
 
-    def test_non_positive_lag_period_raises(self):
-        """Negative: lag periods must be positive ints."""
+    def test_negative_recent_hour_raises(self):
+        """Negative: recent hours are offsets >= 0."""
         raw = _minimal_raw()
-        raw["features"] = {"target": {"lag": {"enabled": True, "periods": [0, 24]}}}
+        raw["features"] = {"target": {"recent": {"enabled": True, "hours": [-1, 0]}}}
         with pytest.raises(ValidationError):
             PipelineConfig.model_validate(raw)
 
@@ -236,14 +237,56 @@ class TestTargetLeaves:
         cfg = PipelineConfig.model_validate(_minimal_raw())
         assert cfg.features.target.rolling.windows == [24, 168]
 
-    def test_periods_deduped_and_sorted(self):
-        """Positive: duplicate/unsorted periods normalize to unique sorted."""
+    def test_recent_hours_deduped_and_sorted(self):
+        """Positive: duplicate/unsorted hours normalize to unique sorted."""
         raw = _minimal_raw()
         raw["features"] = {
-            "target": {"lag": {"enabled": True, "periods": [168, 24, 24, 1]}}
+            "target": {"recent": {"enabled": True, "hours": [23, 0, 0, 1]}}
         }
         cfg = PipelineConfig.model_validate(raw)
-        assert cfg.features.target.lag.periods == [1, 24, 168]
+        assert cfg.features.target.recent.hours == [0, 1, 23]
+
+    def test_seasonal_extra_periods_deduped_and_at_least_two(self):
+        """Positive/negative: extra lags are sorted; lag 1 is the fresh value."""
+        raw = _minimal_raw()
+        raw["features"] = {"target": {"seasonal": {"extra_periods": [3, 2, 3]}}}
+        cfg = PipelineConfig.model_validate(raw)
+        assert cfg.features.target.seasonal.extra_periods == [2, 3]
+        raw["features"] = {"target": {"seasonal": {"extra_periods": [1]}}}
+        with pytest.raises(ValidationError):
+            PipelineConfig.model_validate(raw)
+
+    def test_target_lag_rejected_with_hint(self):
+        """Negative: the removed lag leaf points to recent and seasonal."""
+        raw = _minimal_raw()
+        raw["features"] = {"target": {"lag": {"enabled": True, "periods": [1]}}}
+        with pytest.raises(ValidationError, match="features.target.recent"):
+            PipelineConfig.model_validate(raw)
+
+    def test_external_settings_deduped(self):
+        """Positive: an external leaf carries the observed-series settings."""
+        raw = _minimal_raw()
+        raw["features"] = {
+            "external": {
+                "load": {
+                    "enabled": True,
+                    "recent_hours": [2, 0, 2],
+                    "seasonal": {"weekly": False},
+                }
+            }
+        }
+        load = PipelineConfig.model_validate(raw).features.external.load
+        assert load.recent_hours == [0, 2]
+        assert load.seasonal.fresh and not load.seasonal.weekly
+
+    def test_publication_lag_bounded(self):
+        """Negative: a delay past 11h leaves no period of D-1 known."""
+        raw = _minimal_raw()
+        raw["features"] = {
+            "external": {"load": {"enabled": True, "availability_lag_hours": 12}}
+        }
+        with pytest.raises(ValidationError):
+            PipelineConfig.model_validate(raw)
 
     def test_non_positive_rolling_window_raises(self):
         """Negative: rolling windows must be positive ints."""
@@ -260,9 +303,10 @@ class TestTargetLeaves:
             features.calendar.holiday_adjacent,
             features.weather.level,
             features.weather.derivative,
-            features.target.lag,
+            features.target.recent,
             features.target.rolling,
             features.target.derivative,
+            features.target.seasonal,
             *features.external.leaves().values(),
         ]
         assert not any(leaf.enabled for leaf in leaves)
@@ -274,7 +318,7 @@ class TestLegacyFeatureKeys:
     @pytest.mark.parametrize(
         ("key", "hint"),
         [
-            ("lags", "features.target.lag"),
+            ("lags", "features.target.recent"),
             ("derivatives", "features.target.derivative"),
             ("generation_mix", "features.external.generation"),
             ("cross_border_flows", "features.external.cross_border"),
@@ -309,8 +353,8 @@ class TestFeatureSelection:
 
     def test_families_only_validates(self):
         """Positive: a families-only selection validates."""
-        sel = FeatureSelection(families=["calendar.basic", "target.lag"])
-        assert sel.families == ["calendar.basic", "target.lag"]
+        sel = FeatureSelection(families=["calendar.basic", "target.recent"])
+        assert sel.families == ["calendar.basic", "target.recent"]
         assert sel.columns == []
 
     def test_columns_only_validates(self):

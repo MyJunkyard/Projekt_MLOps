@@ -33,11 +33,13 @@ Design notes:
 from __future__ import annotations
 
 from datetime import date
-from typing import Any, Literal, get_args
+from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
     BaseModel,
     ConfigDict,
+    Field,
+    NonNegativeInt,
     PositiveInt,
     field_validator,
     model_validator,
@@ -264,6 +266,51 @@ def _unique_sorted(v: list[Any]) -> list[Any]:
     return sorted(set(v))
 
 
+#: Largest publication delay with a known period on ``D - 1`` at the origin
+#: (gate closure 12:00 local: a period ending at 11:00 needs a delay of 0..1).
+MAX_PUBLICATION_LAG_HOURS = 11
+
+
+class SeasonalConfig(_Strict):
+    """Same-slot values of earlier periods (target-relative features).
+
+    ``fresh`` is the freshest same-slot value known at the origin (``D - 1``
+    for prices, ``D - 1`` or ``D - 2`` for actuals depending on the slot);
+    ``weekly`` the same slot one week earlier (hourly/daily resolution);
+    ``extra_periods`` further fixed lags in periods (days at hourly/daily,
+    weeks at weekly), each >= 2 so it is always known at the origin.
+    """
+
+    fresh: bool = True
+    weekly: bool = True
+    extra_periods: list[Annotated[int, Field(ge=2)]] = []
+
+    @field_validator("extra_periods")
+    @classmethod
+    def _dedupe_sort_extra_periods(cls, v: list[Any]) -> list[Any]:
+        """Dedupe and sort: the values are a set, order carries no meaning."""
+        return _unique_sorted(v)
+
+
+class _ObservedSeriesSettings(_Strict):
+    """Origin-relative and seasonal settings of an observed hourly series.
+
+    ``recent_hours`` are offsets before the series' cutoff (0 = the last
+    published hour); ``rolling_windows`` are rolling-mean windows in hours
+    ending at the cutoff; ``seasonal`` adds the same-slot lags.
+    """
+
+    recent_hours: list[NonNegativeInt] = [0, 1, 2]
+    rolling_windows: list[PositiveInt] = [24]
+    seasonal: SeasonalConfig = SeasonalConfig()
+
+    @field_validator("recent_hours", "rolling_windows")
+    @classmethod
+    def _dedupe_sort_series_settings(cls, v: list[Any]) -> list[Any]:
+        """Dedupe and sort: the values are a set, order carries no meaning."""
+        return _unique_sorted(v)
+
+
 # -- calendar ---------------------------------------------------------------
 
 
@@ -271,10 +318,9 @@ class CalendarBasicConfig(FeatureLeaf):
     """``features.calendar.basic`` — hour, day of week, month, week of year,
     holiday and workday flags (family ``calendar.basic``).
 
-    Computed from UTC timestamps (documented limitation, see
-    ``features/calendar.py``). Columns that carry no information at the
-    resolution are dropped (``hour`` at daily, also the weekday columns at
-    weekly).
+    Computed on the local delivery date and slot of the target period.
+    Columns that carry no information at the resolution are dropped
+    (``hour`` at daily, also the weekday columns at weekly).
     """
 
 
@@ -294,9 +340,14 @@ class CalendarConfig(_Strict):
 # -- weather ----------------------------------------------------------------
 
 
-class WeatherLevelConfig(FeatureLeaf):
-    """``features.weather.level`` — weather variables per location (family
-    ``weather.level``), from the area's ``variables`` × ``locations``."""
+class WeatherLevelConfig(FeatureLeaf, _ObservedSeriesSettings):
+    """``features.weather.level`` — weather observations per location (family
+    ``weather.level``), from the area's ``variables`` × ``locations``.
+
+    Archive values up to the cutoff stand in for the observations a
+    forecaster has at the origin: recent values, rolling means and same-slot
+    lags (``_ObservedSeriesSettings``).
+    """
 
 
 class WeatherDerivativeConfig(FeatureLeaf):
@@ -305,9 +356,9 @@ class WeatherDerivativeConfig(FeatureLeaf):
 
     One derivative per configured ``variables`` entry, location, ``order``
     and smoothing window (the same smooth-then-difference recipe as
-    ``features.target.derivative``). Validated on :class:`WeatherConfig`:
-    requires ``weather.level`` and ``variables`` ⊆ the area's variables.
-    Columns are named ``{location}__{variable}_diff_{n}_w{w}``.
+    ``features.target.derivative``), sampled at the cutoff. Validated on
+    :class:`WeatherConfig`: requires ``weather.level`` and ``variables`` ⊆ the
+    area's variables. Columns are named ``{location}__{variable}_diff_{n}_w{w}``.
     """
 
     variables: list[WeatherVariable] = ["wind_speed_100m"]
@@ -329,6 +380,8 @@ class WeatherConfig(_Strict):
     whenever ``level`` is enabled). ``allow_synthetic`` gates the synthetic
     weather fallback explicitly: with the default ``false`` a failed download
     raises and featurise refuses a synthetic-marked cache.
+    ``availability_lag_hours`` is the delay after which an hour's observation
+    is treated as known (it sets the cutoff of both leaves).
     """
 
     variables: list[WeatherVariable] = [
@@ -340,6 +393,9 @@ class WeatherConfig(_Strict):
     ]
     locations: list[str] = ["warsaw"]
     allow_synthetic: bool = False
+    availability_lag_hours: Annotated[
+        int, Field(ge=0, le=MAX_PUBLICATION_LAG_HOURS)
+    ] = 1
     level: WeatherLevelConfig = WeatherLevelConfig()
     derivative: WeatherDerivativeConfig = WeatherDerivativeConfig()
 
@@ -390,16 +446,17 @@ class WeatherConfig(_Strict):
 # -- target history ---------------------------------------------------------
 
 
-class TargetLagConfig(FeatureLeaf):
-    """``features.target.lag`` — lagged target values (family ``target.lag``).
+class TargetRecentConfig(FeatureLeaf):
+    """``features.target.recent`` — the last known prices (family
+    ``target.recent``).
 
-    ``periods`` are past offsets in native time steps (hours at hourly
-    resolution).
+    Every price of ``D - 1`` is known at the origin of ``D``; ``hours`` are
+    offsets before the last of them (0 = ``D - 1`` 23:00 local).
     """
 
-    periods: list[PositiveInt] = [1, 2, 3, 24, 48, 168]
+    hours: list[NonNegativeInt] = [0, 1, 2, 3, 6, 12, 23]
 
-    @field_validator("periods")
+    @field_validator("hours")
     @classmethod
     def _dedupe_sort(cls, v: list[Any]) -> list[Any]:
         """Dedupe and sort: the values are a set, order carries no meaning."""
@@ -407,8 +464,9 @@ class TargetLagConfig(FeatureLeaf):
 
 
 class TargetRollingConfig(FeatureLeaf):
-    """``features.target.rolling`` — trailing rolling mean/std of the target
-    (family ``target.rolling``); ``windows`` in native time steps."""
+    """``features.target.rolling`` — rolling mean/std of the price over the
+    ``windows`` hours ending at the last known price (family
+    ``target.rolling``)."""
 
     windows: list[PositiveInt] = [24, 168]
 
@@ -420,8 +478,9 @@ class TargetRollingConfig(FeatureLeaf):
 
 
 class TargetDerivativeConfig(FeatureLeaf):
-    """``features.target.derivative`` — smoothed target derivatives (family
-    ``target.derivative``): one column per ``order`` × ``smooth_windows``."""
+    """``features.target.derivative`` — smoothed price derivatives at the last
+    known price (family ``target.derivative``): one column per ``order`` ×
+    ``smooth_windows``."""
 
     order: list[PositiveInt] = [1, 2]
     smooth_windows: list[PositiveInt] = [3, 6, 12]
@@ -433,27 +492,50 @@ class TargetDerivativeConfig(FeatureLeaf):
         return _unique_sorted(v)
 
 
-class TargetConfig(_Strict):
-    """``features.target`` — target-history area."""
+class TargetSeasonalConfig(FeatureLeaf, SeasonalConfig):
+    """``features.target.seasonal`` — same-slot prices of earlier periods
+    (family ``target.seasonal``; settings of :class:`SeasonalConfig`)."""
 
-    lag: TargetLagConfig = TargetLagConfig()
+
+class TargetConfig(_Strict):
+    """``features.target`` — price-history area."""
+
+    recent: TargetRecentConfig = TargetRecentConfig()
     rolling: TargetRollingConfig = TargetRollingConfig()
     derivative: TargetDerivativeConfig = TargetDerivativeConfig()
+    seasonal: TargetSeasonalConfig = TargetSeasonalConfig()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_lag(cls, data: Any) -> Any:
+        """Point the unsupported ``lag`` leaf to its replacements."""
+        if isinstance(data, dict) and "lag" in data:
+            raise ValueError(
+                "features.target.lag is not supported — prices are known up to "
+                "the end of D-1 at the origin: use features.target.recent "
+                "(hours before the last known price) and features.target."
+                "seasonal (same-slot prices of earlier days)"
+            )
+        return data
 
 
 # -- external actuals -------------------------------------------------------
 
 
-class _ExternalLeaf(FeatureLeaf):
-    """An external actual, aligned to its real-time publication lag.
+class _ExternalLeaf(FeatureLeaf, _ObservedSeriesSettings):
+    """An external actual, featurised as known at the origin.
 
-    The raw ``*_mw`` columns are replaced by ``{col}_lag{L}{suffix}`` — the
-    value actually known at prediction time — so training matches the
-    deployed information set. Raw columns of a disabled leaf are dropped
-    from the superset; they never become features unlagged.
+    ``availability_lag_hours`` is the publication delay: an hour's value is
+    known ``availability_lag_hours`` after the hour ends, which sets the
+    cutoff (10:00 local on ``D - 1`` for the default 1 hour). Every raw
+    ``*_mw`` column becomes recent values, rolling means and same-slot lags
+    taken at or before that cutoff (``_ObservedSeriesSettings``); the raw
+    columns never reach the superset.
     """
 
-    availability_lag_hours: PositiveInt = 1
+    availability_lag_hours: Annotated[
+        int, Field(ge=0, le=MAX_PUBLICATION_LAG_HOURS)
+    ] = 1
 
     def raw_columns(self) -> list[str]:
         """Raw ingest columns this leaf aligns (configured members only)."""
@@ -572,7 +654,7 @@ class FeatureSelection(_Strict):
     columns in the materialised superset".
 
     ``families`` are leaf feature families (``src/common/families.py``,
-    e.g. ``calendar.basic``, ``target.lag``), matched exactly — no prefixes
+    e.g. ``calendar.basic``, ``target.seasonal``), matched exactly — no prefixes
     or aliases, so a feature family added later never joins an existing
     selection. ``columns`` adds individual columns (sub-family picks).
     Existence is checked at train time against the superset sidecar
@@ -591,7 +673,7 @@ class FeatureSelection(_Strict):
             raise ValueError(
                 "features.select.groups is not supported — use "
                 "features.select.families "
-                "(leaf families such as calendar.basic, target.lag, "
+                "(leaf families such as calendar.basic, target.seasonal, "
                 "weather.level — see src/common/families.py)"
             )
         return data
@@ -616,7 +698,7 @@ class FeatureSelection(_Strict):
 
 #: Feature config keys that no longer exist, with where their content lives.
 _LEGACY_FEATURE_KEYS: dict[str, str] = {
-    "lags": "features.target.lag (periods) and features.target.rolling (windows)",
+    "lags": "features.target.recent (hours) and features.target.rolling (windows)",
     "derivatives": "features.target.derivative",
     "generation_mix": "features.external.generation",
     "cross_border_flows": "features.external.cross_border",

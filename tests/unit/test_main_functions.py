@@ -78,8 +78,8 @@ class TestFeaturiseMain:
                         "holiday_adjacent": {"enabled": True},
                     },
                     "target": {
-                        "lag": {"enabled": True, "periods": [1, 2, 24]},
-                        "rolling": {"enabled": True},
+                        "recent": {"enabled": True, "hours": [0, 1, 23]},
+                        "rolling": {"enabled": True, "windows": [24]},
                         "derivative": {
                             "enabled": False,
                             "order": [1, 2],
@@ -103,7 +103,7 @@ class TestFeaturiseMain:
 
         features = pd.read_parquet(parquet)
         assert "hour" in features.columns
-        assert "lag_1h" in features.columns
+        assert "price_eur_mwh_recent_0h" in features.columns
 
 
 class TestTrainMain:
@@ -186,7 +186,7 @@ class TestTrainMain:
 
         features = pd.read_parquet(paths.parquet)
         assert "hour" in features.columns
-        assert "lag_1h" in features.columns
+        assert "price_eur_mwh_recent_0h" in features.columns
 
         # Three runs — primary model + persistence + seasonal naive.
         assert mock_log.call_count == 3

@@ -46,7 +46,7 @@ def _subset_schema() -> FeatureSchema:
                 name="hour", role=ColumnRole.FEATURE, family="calendar.basic"
             ),
             "lag_1h": ColumnSpec(
-                name="lag_1h", role=ColumnRole.FEATURE, family="target.lag"
+                name="lag_1h", role=ColumnRole.FEATURE, family="target.recent"
             ),
         }
     )
@@ -77,7 +77,7 @@ class TestConfigEchoParams:
         assert params["model.type"] == "sklearn.dummy.DummyRegressor"
         assert params["model.params.strategy"] == "mean"
         # Lists are comma-joined, not str(list); disabled leaves are echoed too.
-        assert params["features.target.lag.periods"] == "1,2,24"
+        assert params["features.target.recent.hours"] == "0,1,23"
         assert params["features.target.derivative.order"] == "1,2"
         assert params["features.target.derivative.smooth_windows"] == "3,6,12"
         assert params["features.weather.derivative.enabled"] is False
@@ -92,14 +92,19 @@ class TestConfigEchoParams:
     def test_config_echo_covers_every_feature_leaf(self, sample_config):
         """Positive: a new config leaf is echoed without registry changes."""
         echo = config_echo(sample_config)
+
+        def scalar_paths(prefix, value):
+            if isinstance(value, dict):
+                for key, child in value.items():
+                    yield from scalar_paths(f"{prefix}.{key}", child)
+            else:
+                yield prefix
+
         leaves = sample_config.features.model_dump(exclude={"select"})
-        for area, area_value in leaves.items():
-            for key, value in area_value.items():
-                if isinstance(value, dict):
-                    for leaf_key in value:
-                        assert f"features.{area}.{key}.{leaf_key}" in echo
-                else:
-                    assert f"features.{area}.{key}" in echo
+        paths = list(scalar_paths("features", leaves))
+        assert "features.external.load.seasonal.fresh" in paths
+        for path in paths:
+            assert path in echo
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -129,7 +134,7 @@ class TestConfigEchoParams:
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
         sample_config.features.select = FeatureSelection(
-            families=["calendar.basic", "target.lag"], columns=["lag_24h"]
+            families=["calendar.basic", "target.recent"], columns=["lag_24h"]
         )
 
         log_to_mlflow(
@@ -140,7 +145,7 @@ class TestConfigEchoParams:
         )
 
         params = _logged_params(mock_mlflow)
-        assert params["features.select.families"] == "calendar.basic,target.lag"
+        assert params["features.select.families"] == "calendar.basic,target.recent"
         assert params["features.select.columns"] == "lag_24h"
 
     @mock.patch("src.training.registry.log_model")
@@ -399,7 +404,7 @@ class TestFamilyParams:
         )
 
         params = _logged_params(mock_mlflow)
-        assert params["superset_families"] == "calendar.basic,target.lag"
+        assert params["superset_families"] == "calendar.basic,target.recent"
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -439,7 +444,7 @@ class TestFamilyParams:
 
         params = _logged_params(mock_mlflow)
         assert params["n_features"] == 2  # hour + lag_1h
-        assert params["feature_families"] == "calendar.basic,target.lag"
+        assert params["feature_families"] == "calendar.basic,target.recent"
         assert params["n_features_known"] == 1  # hour
         assert params["n_features_observed"] == 1  # lag_1h
 

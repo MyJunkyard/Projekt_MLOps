@@ -10,12 +10,11 @@ import pandas as pd
 
 from src.features.calendar import (
     _get_holiday_dates,
-    add_calendar_features,
     add_holiday_features,
     add_holiday_proximity_features,
 )
-from src.features.lags import add_lag_features, add_rolling_features
 from src.features.main import (
+    build_features,
     load_raw_data,
     save_reference_data,
     train_val_test_split,
@@ -37,19 +36,11 @@ class TestIngestToFeaturise:
 
         # --- Featurise stage ---
         loaded = load_raw_data(str(raw_path))
-        loaded = loaded.sort_values("timestamp").reset_index(drop=True)
+        features, _ = build_features(
+            loaded, sample_config.features, sample_config.data.target_col
+        )
 
-        if sample_config.features.calendar.basic.enabled:
-            holidays = _get_holiday_dates(loaded)
-            loaded = add_calendar_features(loaded, holidays)
-
-        if sample_config.features.target.lag.enabled:
-            periods = sample_config.features.target.lag.periods
-            loaded = add_lag_features(loaded, sample_config.data.target_col, periods)
-
-        loaded = loaded.dropna().reset_index(drop=True)
-
-        train, val, test = train_val_test_split(loaded, sample_config.data)
+        train, val, test = train_val_test_split(features, sample_config.data)
 
         reference = tmp_path / "reference" / "reference.parquet"
         save_reference_data(train, str(reference))
@@ -59,31 +50,27 @@ class TestIngestToFeaturise:
         # reference split; no concatenated features.parquet is written.
         assert reference.exists()
 
-        features = loaded
         assert len(features) == len(train) + len(val) + len(test)
         assert "hour" in features.columns
-        assert "lag_1h" in features.columns
+        assert "price_eur_mwh_recent_0h" in features.columns
         assert features["price_eur_mwh"].notna().all()
 
         ref = pd.read_parquet(reference)
         assert len(ref) == len(train)
 
-    def test_lag_rows_dropped_before_split(self, tmp_path, sample_config):
-        """Positive: NaN rows from lag creation are dropped before splitting."""
-        df = generate_synthetic_data(n_hours=50, seed=1)
+    def test_warmup_rows_dropped_before_split(self, tmp_path, sample_config):
+        """Positive: rows without a known day before them are dropped."""
+        df = generate_synthetic_data(n_hours=96, seed=1)
         raw_path = tmp_path / "raw.csv"
         save_raw_data(df, str(raw_path))
 
-        loaded = (
-            load_raw_data(str(raw_path)).sort_values("timestamp").reset_index(drop=True)
+        loaded = load_raw_data(str(raw_path))
+        features, _ = build_features(
+            loaded, sample_config.features, sample_config.data.target_col
         )
-        holidays = _get_holiday_dates(loaded)
-        loaded = add_calendar_features(loaded, holidays)
-        loaded = add_lag_features(loaded, sample_config.data.target_col, [1, 2, 24])
-        loaded = loaded.dropna().reset_index(drop=True)
-
-        # First 24 rows dropped due to lag_24h NaN
-        assert len(loaded) == len(df) - 24
+        first_day = features["delivery_date"].min()
+        assert first_day > loaded["timestamp"].min().tz_localize(None).normalize()
+        assert not features.isna().any().any()
 
 
 class TestEntsoeToFeaturise:
@@ -119,40 +106,21 @@ class TestEntsoeToFeaturise:
         save_raw_data(df, str(raw_path))
 
         loaded = load_raw_data(str(raw_path))
-        loaded = loaded.sort_values("timestamp").reset_index(drop=True)
+        features, _ = build_features(loaded, cfg.features, cfg.data.target_col)
 
-        calendar = cfg.features.calendar
-        holidays = _get_holiday_dates(loaded)
-        if calendar.basic.enabled:
-            loaded = add_calendar_features(loaded, holidays)
-        if calendar.holiday_adjacent.enabled:
-            loaded = add_holiday_proximity_features(loaded, holidays)
-
-        target = cfg.features.target
-        if target.lag.enabled:
-            loaded = add_lag_features(loaded, cfg.data.target_col, target.lag.periods)
-        if target.rolling.enabled:
-            loaded = add_rolling_features(
-                loaded, cfg.data.target_col, target.rolling.windows
-            )
-
-        loaded = loaded.dropna().reset_index(drop=True)
-
-        train, val, test = train_val_test_split(loaded, cfg.data)
+        train, val, test = train_val_test_split(features, cfg.data)
 
         reference = tmp_path / "reference" / "reference.parquet"
         save_reference_data(train, str(reference))
 
         assert reference.exists()
-        features = loaded
         assert "is_holiday" in features.columns
         assert "days_to_next_holiday" in features.columns
         assert "days_since_last_holiday" in features.columns
-        assert "lag_1h" in features.columns
-        assert "rolling_mean_24h" in features.columns
-        # load_mw survives the full ingest → featurise flow as a feature
-        assert "load_mw" in features.columns
-        assert features["load_mw"].notna().all()
+        assert "price_eur_mwh_recent_0h" in features.columns
+        assert "price_eur_mwh_rolling_mean_24h" in features.columns
+        # The raw load of a disabled external leaf never reaches the features.
+        assert "load_mw" not in features.columns
 
     def test_holiday_features_in_processed_data(self, tmp_path, sample_config_stage2):
         """Positive: holiday features are present in featurised output."""
@@ -177,7 +145,8 @@ class TestDailyFromHourly:
     """ingest main() -> featurise main() at daily resolution (real stages).
 
     Ingest keeps every hourly row and featurise aggregates, so the daily
-    target is the mean of the day's 24 hours, never a single hour's price.
+    target is the mean of the delivery day's 24 local hours, never a single
+    hour's price.
     """
 
     def test_daily_target_is_mean_of_24_hours(self, tmp_path):
@@ -189,7 +158,10 @@ class TestDailyFromHourly:
         from src.features import main as featurise_mod
         from src.ingestion import main as ingest_mod
 
-        hours = pd.date_range("2024-01-01", periods=10 * 24, freq="h", tz="UTC")
+        # Local delivery days 2024-01-01..10 start at 23:00 UTC (winter).
+        hours = pd.date_range(
+            "2023-12-31 23:00", periods=10 * 24, freq="h", tz="UTC"
+        )
         hourly = pd.DataFrame(
             {"timestamp": hours, "price_eur_mwh": np.arange(len(hours), dtype=float)}
         )
@@ -205,7 +177,7 @@ class TestDailyFromHourly:
                     "entsoe": {"start_date": "2024-01-01"},
                 },
                 "temporal": {"resolution": "daily", "target_aggregation": "mean"},
-                "features": {"target": {"lag": {"enabled": True, "periods": [1]}}},
+                "features": {"target": {"recent": {"enabled": True, "hours": [0]}}},
                 "model": {"type": "sklearn.dummy.DummyRegressor"},
             }
         )
@@ -225,4 +197,4 @@ class TestDailyFromHourly:
         assert len(superset) == 10
         expected = [np.arange(d * 24, (d + 1) * 24).mean() for d in range(10)]
         assert list(superset["price_eur_mwh"]) == expected
-        assert "lag_1d" in superset.columns
+        assert "price_eur_mwh_recent_0h" in superset.columns

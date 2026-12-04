@@ -40,7 +40,7 @@ def _schema() -> FeatureSchema:
 
 class TestColumnSpec:
     def test_default_availability_lag_is_zero(self):
-        spec = ColumnSpec(name="x", role=ColumnRole.FEATURE, family="target.lag")
+        spec = ColumnSpec(name="x", role=ColumnRole.FEATURE, family="target.recent")
         assert spec.availability_lag_hours == 0
 
     def test_negative_availability_lag_rejected(self):
@@ -48,7 +48,7 @@ class TestColumnSpec:
             ColumnSpec(
                 name="x",
                 role=ColumnRole.FEATURE,
-                family="target.lag",
+                family="target.recent",
                 availability_lag_hours=-1,
             )
 
@@ -62,7 +62,7 @@ class TestColumnSpec:
         assert (
             ColumnSpec(name="w", role=ColumnRole.FEATURE, family="weather.level")
             .availability
-            == "forecastable"
+            == "observed"
         )
 
     def test_non_feature_family_has_no_availability(self):
@@ -82,7 +82,7 @@ class TestColumnSpec:
             ColumnSpec(
                 name="x",
                 role=ColumnRole.FEATURE,
-                family="target.lag",
+                family="target.recent",
                 availability="known_future",
             )
 

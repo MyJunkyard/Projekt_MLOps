@@ -235,7 +235,7 @@ class TestSupersetHashCoversFeatureTree:
         "features",
         [
             {"target": {"rolling": {"windows": [48]}}},
-            {"target": {"lag": {"periods": [1]}}},
+            {"target": {"recent": {"hours": [1]}}},
             {"calendar": {"holiday_adjacent": {"enabled": True}}},
             {"weather": {"locations": ["krakow"]}},
             {"external": {"generation": {"availability_lag_hours": 2}}},
@@ -274,8 +274,8 @@ class TestSupersetHashCoversFeatureTree:
             families={
                 "hour": "calendar.basic",
                 "month": "calendar.basic",
-                "lag_1h": "target.lag",
+                "lag_1h": "target.recent",
             },
         ).save(paths.schema)
         manifest = build_manifest(paths, cfg, raw_csv_path=None)
-        assert manifest.families == {"calendar.basic": 2, "target.lag": 1}
+        assert manifest.families == {"calendar.basic": 2, "target.recent": 1}

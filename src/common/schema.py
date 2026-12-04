@@ -12,8 +12,8 @@ Design rules:
 
 - **Flat names stay opaque identifiers.** Nothing in this module
   interprets name structure; semantics live in the metadata fields
-  (``role``, ``family``, ``availability``, ``availability_lag_hours``,
-  ``derived_from``).
+  (``role``, ``family``, ``availability``, ``alignment``,
+  ``availability_lag_hours``, ``derived_from``).
 - **Families come from one registry.** ``family`` must be registered in
   ``common/families.py``; ``availability`` is filled from the registry (an
   explicit value must agree with it), so the selection unit and the
@@ -36,6 +36,7 @@ import logging
 from collections.abc import Mapping
 from enum import Enum
 from pathlib import Path
+from typing import Literal
 
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -44,6 +45,17 @@ from src.common.families import Availability, availability_of
 
 MODULE_LOGGER_NAME = "src.common.schema"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
+
+
+#: How a feature value moves when a later target period is forecast from an
+#: earlier origin (multi-period horizons, ``training.horizon``):
+#:
+#: - ``origin``: a property of the origin (values known at it, the freshest
+#:   same-slot value); taken from the origin's own period.
+#: - ``target``: a property of the target period (calendar); taken from it.
+#: - ``weekly``: the same slot one or more weeks before the target period;
+#:   taken from the latest week still known at the origin.
+Alignment = Literal["origin", "target", "weekly"]
 
 
 class ColumnRole(str, Enum):
@@ -62,17 +74,18 @@ class ColumnSpec(BaseModel):
         name: Column name (the flat string used in the DataFrame).
         role: Semantic role (see :class:`ColumnRole`).
         family: Registered family (``common/families.py``), e.g.
-            ``"calendar.basic"``, ``"target.lag"``, ``"external.load"``;
+            ``"calendar.basic"``, ``"target.seasonal"``, ``"external.load"``;
             non-feature columns use ``"base"``, ``"target"`` or ``"meta"``.
             The unit of ``features.select.families``.
         availability: When the value is known relative to the forecast
             origin. Filled from the family registry; ``None`` for
             non-feature families.
         dtype: Pandas/numpy dtype string of the column values.
-        availability_lag_hours: Real-time publication lag of the
-            underlying measurement in hours (0 = current value known at
-            prediction time). Non-zero marks deployment-consistent
-            lagged externals (e.g. ``load_mw_lag1h``).
+        alignment: How the value is re-anchored for later target periods
+            (see :data:`Alignment`); ``None`` for non-feature columns.
+        availability_lag_hours: Publication delay of the underlying
+            measurement in hours (time between the end of a period and its
+            value being known; 0 for prices and calendar).
         derived_from: Names of the raw/source columns this column was
             computed from (empty for base columns).
         description: Human-readable explanation (optional).
@@ -84,6 +97,7 @@ class ColumnSpec(BaseModel):
     role: ColumnRole
     family: str = "base"
     availability: Availability | None = None
+    alignment: Alignment | None = None
     dtype: str = "float64"
     availability_lag_hours: int = Field(default=0, ge=0)
     derived_from: list[str] = Field(default_factory=list)

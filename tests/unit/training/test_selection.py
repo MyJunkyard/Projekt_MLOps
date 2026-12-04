@@ -80,8 +80,8 @@ def superset_config(tmp_path, sample_df):
                 "holiday_adjacent": {"enabled": True},
             },
             "target": {
-                "lag": {"enabled": True, "periods": [1, 2, 24]},
-                "rolling": {"enabled": True},
+                "recent": {"enabled": True, "hours": [0, 1, 23]},
+                "rolling": {"enabled": True, "windows": [24]},
             },
         },
     )
@@ -106,7 +106,7 @@ class TestResolveSelection:
         names = resolve_selection(
             schema,
             FeatureSelection(
-                families=["calendar.basic", "target.lag", "target.rolling"]
+                families=["calendar.basic", "target.recent", "target.rolling"]
             ),
         )
         assert set(names) == {
@@ -116,13 +116,11 @@ class TestResolveSelection:
             "week_of_year",
             "is_holiday",
             "is_workday",
-            "lag_1h",
-            "lag_2h",
-            "lag_24h",
-            "rolling_mean_24h",
-            "rolling_std_24h",
-            "rolling_mean_168h",
-            "rolling_std_168h",
+            "price_eur_mwh_recent_0h",
+            "price_eur_mwh_recent_1h",
+            "price_eur_mwh_recent_23h",
+            "price_eur_mwh_rolling_mean_24h",
+            "price_eur_mwh_rolling_std_24h",
         }
 
     def test_calendar_families_are_separate(self, superset_config):
@@ -144,16 +142,18 @@ class TestResolveSelection:
         cfg = superset_config
         _, schema = open_superset(cfg)
         names = resolve_selection(
-            schema, FeatureSelection(columns=["lag_24h", "hour"])
+            schema, FeatureSelection(columns=["price_eur_mwh_recent_23h", "hour"])
         )
-        assert names == ["hour", "lag_24h"]
+        assert names == ["hour", "price_eur_mwh_recent_23h"]
 
     def test_families_and_columns(self, superset_config):
         cfg = superset_config
         _, schema = open_superset(cfg)
         names = resolve_selection(
             schema,
-            FeatureSelection(families=["calendar.basic"], columns=["lag_24h"]),
+            FeatureSelection(
+                families=["calendar.basic"], columns=["price_eur_mwh_recent_23h"]
+            ),
         )
         assert set(names) == {
             "hour",
@@ -162,7 +162,7 @@ class TestResolveSelection:
             "week_of_year",
             "is_holiday",
             "is_workday",
-            "lag_24h",
+            "price_eur_mwh_recent_23h",
         }
 
     def test_families_are_in_canonical_schema_order(self, superset_config):
@@ -171,20 +171,22 @@ class TestResolveSelection:
         names = resolve_selection(
             schema,
             FeatureSelection(
-                families=["target.rolling", "target.lag", "calendar.holiday_adjacent"]
+                families=[
+                    "target.rolling",
+                    "target.recent",
+                    "calendar.holiday_adjacent",
+                ]
             ),
         )
         assert names == [
             "days_to_next_holiday",
             "days_since_last_holiday",
             "is_long_weekend",
-            "lag_1h",
-            "lag_2h",
-            "lag_24h",
-            "rolling_mean_24h",
-            "rolling_std_24h",
-            "rolling_mean_168h",
-            "rolling_std_168h",
+            "price_eur_mwh_recent_0h",
+            "price_eur_mwh_recent_1h",
+            "price_eur_mwh_recent_23h",
+            "price_eur_mwh_rolling_mean_24h",
+            "price_eur_mwh_rolling_std_24h",
         ]
 
 
@@ -206,8 +208,8 @@ class TestResolveSelectionErrors:
                     "holiday_adjacent": {"enabled": True},
                 },
                 "target": {
-                    "lag": {"enabled": True, "periods": [1, 2, 24]},
-                    "rolling": {"enabled": True},
+                    "recent": {"enabled": True, "hours": [0, 1, 23]},
+                    "rolling": {"enabled": True, "windows": [24]},
                 },
             },
         )
@@ -247,8 +249,8 @@ class TestPerSubsetNaN:
             tmp_path,
             {
                 "target": {
-                    "lag": {"enabled": True, "periods": [1, 2, 24]},
-                    "rolling": {"enabled": True},
+                    "recent": {"enabled": True, "hours": [0, 1, 23]},
+                    "rolling": {"enabled": True, "windows": [24]},
                 },
             },
         )

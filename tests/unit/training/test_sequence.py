@@ -68,7 +68,7 @@ class TestHistory:
 
 class TestFeatureAvailability:
     def test_availability_and_known_future(self, sample_superset_frame):
-        """Positive: availability comes from the schema; calendar/weather known."""
+        """Positive: availability comes from the schema; only calendar is known."""
         _, schema = sample_superset_frame
         availability = feature_availability(
             schema, ["hour", "lag_1h", "warsaw__temperature_2m"]
@@ -76,8 +76,8 @@ class TestFeatureAvailability:
         assert availability == {
             "hour": "known_future",
             "lag_1h": "observed",
-            "warsaw__temperature_2m": "forecastable",
+            "warsaw__temperature_2m": "observed",
         }
         assert is_known_future(availability["hour"])
-        assert is_known_future(availability["warsaw__temperature_2m"])
+        assert not is_known_future(availability["warsaw__temperature_2m"])
         assert not is_known_future(availability["lag_1h"])

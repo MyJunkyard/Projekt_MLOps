@@ -244,8 +244,8 @@ def sample_config() -> PipelineConfig:
                     "holiday_adjacent": {"enabled": True},
                 },
                 "target": {
-                    "lag": {"enabled": True, "periods": [1, 2, 24]},
-                    "rolling": {"enabled": True},
+                    "recent": {"enabled": True, "hours": [0, 1, 23]},
+                    "rolling": {"enabled": True, "windows": [24]},
                 },
             },
             "model": {
@@ -274,8 +274,8 @@ def sample_config_stage2() -> PipelineConfig:
                     "holiday_adjacent": {"enabled": True},
                 },
                 "target": {
-                    "lag": {"enabled": True, "periods": [1, 2, 24]},
-                    "rolling": {"enabled": True},
+                    "recent": {"enabled": True, "hours": [0, 1, 23]},
+                    "rolling": {"enabled": True, "windows": [24]},
                     "derivative": {
                         "enabled": False,
                         "order": [1, 2],
@@ -363,9 +363,9 @@ SAMPLE_FEATURE_FAMILIES: dict[str, str] = {
     "week_of_year": "calendar.basic",
     "is_holiday": "calendar.basic",
     "is_workday": "calendar.basic",
-    "lag_1h": "target.lag",
-    "lag_2h": "target.lag",
-    "lag_24h": "target.lag",
+    "lag_1h": "target.recent",
+    "lag_2h": "target.recent",
+    "lag_24h": "target.recent",
 }
 
 
@@ -455,7 +455,7 @@ _SUPERSET_FIXTURE_FAMILIES: dict[str, list[str]] = {
     "calendar.basic": ["hour", "day_of_week", "month"],
     "weather.level": ["warsaw__temperature_2m"],
     "external.load": ["load_mw_lag1h"],
-    "target.lag": ["lag_1h", "lag_24h"],
+    "target.recent": ["lag_1h", "lag_24h"],
     "target.rolling": ["rolling_mean_24h"],
 }
 

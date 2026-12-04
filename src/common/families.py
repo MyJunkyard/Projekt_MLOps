@@ -29,12 +29,10 @@ from typing import Literal
 #:
 #: - ``known_future``: known for every future step at the origin (calendar,
 #:   forecast step index).
-#: - ``forecastable``: trained on archive actuals, but a forecast of the value
-#:   exists at the origin (weather). Results using these features assume the
-#:   forecast is as good as the actual — the leakage caveat of the
-#:   weather experiments lives here, in the metadata.
-#: - ``observed``: known only up to the origin (target lags, lagged actual
-#:   load/generation/flows).
+#: - ``forecastable``: an official forecast of the value exists at the origin
+#:   (e.g. a day-ahead load forecast); trained on the forecast as issued.
+#: - ``observed``: known only up to the origin (price history, actual
+#:   load/generation/flows and weather observations before the cutoff).
 Availability = Literal["known_future", "forecastable", "observed"]
 
 #: Availabilities a sequence model treats as known for future steps.
@@ -71,26 +69,39 @@ FAMILIES: dict[str, FamilySpec] = {
         "known_future",
         "distance to the nearest holidays and long-weekend context",
     ),
-    # Weather (archive actuals; a forecast exists at serving time).
+    # Weather observations up to the publication cutoff of the origin.
     "weather.level": FamilySpec(
-        "forecastable", "weather variables per location ({location}__{variable})"
+        "observed",
+        "weather per location ({location}__{variable}): recent values, rolling "
+        "means and same-slot lags known at the origin",
     ),
     "weather.derivative": FamilySpec(
-        "forecastable", "smoothed derivatives of weather variables"
+        "observed", "smoothed weather derivatives at the publication cutoff"
     ),
-    # Target history.
-    "target.lag": FamilySpec("observed", "lagged target values"),
+    # Price history known at the origin (every price of D-1).
+    "target.recent": FamilySpec(
+        "observed", "the last known prices before the origin's known end"
+    ),
     "target.rolling": FamilySpec(
-        "observed", "trailing rolling statistics of the target"
+        "observed", "rolling statistics of the price ending at the known end"
     ),
-    "target.derivative": FamilySpec("observed", "smoothed derivatives of the target"),
-    # External actuals, aligned to their real-time publication lag.
-    "external.load": FamilySpec("observed", "actual load, availability-lagged"),
+    "target.derivative": FamilySpec(
+        "observed", "smoothed price derivatives at the known end"
+    ),
+    "target.seasonal": FamilySpec(
+        "observed", "same-slot prices of earlier periods (freshest, weekly, extra)"
+    ),
+    # External actuals up to their publication cutoff.
+    "external.load": FamilySpec(
+        "observed",
+        "actual load: recent values, rolling means and same-slot lags known at "
+        "the origin",
+    ),
     "external.generation": FamilySpec(
-        "observed", "actual generation per source, availability-lagged"
+        "observed", "actual generation per source, known at the origin"
     ),
     "external.cross_border": FamilySpec(
-        "observed", "net cross-border physical flows, availability-lagged"
+        "observed", "net cross-border physical flows, known at the origin"
     ),
     # Produced by temporal.strategy, not by a features.* leaf.
     "horizon": FamilySpec("known_future", "forecast step 1..H of a shared model"),

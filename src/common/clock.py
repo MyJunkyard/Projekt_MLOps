@@ -175,6 +175,56 @@ def cutoff_utc(
     return origins - _ONE_HOUR - pd.Timedelta(hours=publication_lag_hours)
 
 
+def cutoff_slot(publication_lag_hours: int) -> int:
+    """Return the last slot of ``D - 1`` whose value is known at the origin of ``D``.
+
+    The cutoff is a fixed local hour (gate closure is at a fixed local time),
+    so it does not depend on the date or on DST.
+
+    Args:
+        publication_lag_hours: Publication delay in hours (>= 0).
+
+    Returns:
+        The local hour of the cutoff period (10 for a 1-hour delay); negative
+        when no period of ``D - 1`` is known.
+    """
+    return ORIGIN_LOCAL_HOUR - 1 - publication_lag_hours
+
+
+#: Days in one period of each resolution (the step of same-slot lags).
+DAYS_PER_PERIOD: dict[str, int] = {"hourly": 1, "daily": 1, "weekly": 7}
+
+
+def fresh_lag(
+    resolution: str, slot: np.ndarray | int, publication_lag_hours: int | None
+) -> np.ndarray:
+    """Return the smallest period lag of a same-slot value known at the origin.
+
+    Prices of ``D - 1`` are all known at the origin of ``D``, so the target
+    (``publication_lag_hours=None``) always has lag 1. An actual measurement of
+    period ``P - 1`` is known only when it ends before the cutoff: at hourly
+    resolution that holds for slots up to :func:`cutoff_slot`, otherwise the
+    freshest value is ``P - 2``. A daily or weekly period ``P - 1`` ends after
+    the cutoff, so it is never complete.
+
+    Args:
+        resolution: ``"hourly"``, ``"daily"`` or ``"weekly"``.
+        slot: Local hour(s) of the target period (ignored unless hourly).
+        publication_lag_hours: Publication delay of the measurement, or
+            ``None`` for the price itself.
+
+    Returns:
+        Integer array of lags in periods (1 or 2), shaped like ``slot``.
+    """
+    slots_arr = np.asarray(slot)
+    if publication_lag_hours is None:
+        return np.ones_like(slots_arr, dtype=np.int64)
+    if resolution != "hourly":
+        return np.full_like(slots_arr, 2, dtype=np.int64)
+    known = slots_arr <= cutoff_slot(publication_lag_hours)
+    return np.where(known, 1, 2).astype(np.int64)
+
+
 def delivery_week(dates: pd.DatetimeIndex | pd.Series) -> pd.DatetimeIndex:
     """Return the Monday that starts the delivery week of each date.
 

@@ -34,8 +34,9 @@ def superset_config(tmp_path, sample_df):
                     "holiday_adjacent": {"enabled": True},
                 },
                 "target": {
-                    "lag": {"enabled": True, "periods": [1, 2, 24]},
-                    "rolling": {"enabled": True},
+                    "recent": {"enabled": True, "hours": [0, 1, 23]},
+                    "rolling": {"enabled": True, "windows": [24]},
+                    "seasonal": {"enabled": True, "weekly": False},
                     "derivative": {
                         "enabled": True,
                         "order": [1, 2],
@@ -89,9 +90,13 @@ class TestSidecarDrivesFeatureNames:
             superset_paths(superset_config).schema
         )
         on_disk = pd.read_parquet(superset_paths(superset_config).parquet)
-        assert set(on_disk_schema.feature_names()) == (
-            set(built.columns) - {"timestamp", "price_eur_mwh"}
-        )
+        assert set(on_disk_schema.feature_names()) == set(built.columns) - {
+            "timestamp",
+            "delivery_date",
+            "slot",
+            "price_eur_mwh",
+            "is_dst_filled",
+        }
         on_disk_schema.assert_matches_dataframe(on_disk)
 
 
@@ -128,4 +133,5 @@ class TestWarmupNanRowsRetained:
         on_disk = pd.read_parquet(superset_paths(superset_config).parquet)
         assert len(on_disk) == len(built)
         assert on_disk.isna().any(axis=1).sum() == built.isna().any(axis=1).sum()
-        assert on_disk["lag_24h"].isna().sum() == 24
+        # The first delivery day has no known day before it.
+        assert on_disk["price_eur_mwh_seasonal_fresh"].isna().sum() == 24
