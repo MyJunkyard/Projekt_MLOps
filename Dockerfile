@@ -14,8 +14,9 @@ COPY pyproject.toml README.md ./
 COPY src/ ./src/
 RUN pip install --no-cache-dir ".${EXTRAS:+[$EXTRAS]}"
 
-# Copy application configuration
-COPY params.yaml .
+# Default configuration: the committed template. docker-compose bind-mounts
+# the local params.yaml over it, so the image carries no local values.
+COPY params.example.yaml params.yaml
 
 # Expose FastAPI port
 EXPOSE 8000

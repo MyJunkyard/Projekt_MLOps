@@ -43,7 +43,21 @@ source .venv/bin/activate  # Linux/Mac
 
 # Install with development dependencies
 pip install -e ".[dev]"
+
+# Create the local config from the committed template (never overwrites)
+make init
 ```
+
+`params.yaml` is local and gitignored. `params.example.yaml` is the committed
+template. After `make init`, set the machine-specific values listed in its
+header:
+
+- `evaluation.dm_reference_run_id`: the run id of the run that other runs
+  are DM-tested against, once it exists on your MLflow server.
+- `data.entsoe.end_date`: the last delivery day of your ingest window.
+
+A change to the defaults goes into `params.example.yaml` (the schema test
+validates it); mirror it into your `params.yaml`.
 
 ## Configuration
 
@@ -264,6 +278,7 @@ pytest -m "deep or models"   # tests needing the optional extras
 
 | Command | Description |
 |---------|-------------|
+| `make init` | Create `params.yaml` from `params.example.yaml` (skips an existing file) |
 | `make up` | Build images and start PostgreSQL + MLflow containers |
 | `make serve` | Build and start the API container |
 | `make down` | Stop all containers |
@@ -311,7 +326,8 @@ pytest -m "deep or models"   # tests needing the optional extras
 │   ├── unit/           # Unit tests
 │   ├── integration/    # Integration tests
 │   └── functional/     # End-to-end tests
-├── params.yaml         # Pipeline configuration
+├── params.example.yaml # Config template (`make init` copies it to params.yaml)
+├── params.yaml         # Local pipeline configuration (gitignored)
 ├── pyproject.toml      # Project metadata and dependencies (single source of truth)
 ├── Dockerfile          # API image
 ├── Dockerfile.mlflow   # MLflow tracking-server image
@@ -329,11 +345,12 @@ The repository deliberately tracks **source** and **templates**, and leaves
 
 | Class | Committed? | Where it lives |
 |-------|-----------|----------------|
-| Authored source (`src/`, `tests/`, `.github/`, `params.yaml`, `pyproject.toml`, `Makefile`, `Dockerfile*`, `docker-compose.yml`, `README.md`) | ✅ yes | GitHub |
-| Bootstrap templates (`secrets/.env.example`, `.gitkeep` placeholders) | ✅ yes | GitHub |
+| Authored source (`src/`, `tests/`, `.github/`, `pyproject.toml`, `Makefile`, `Dockerfile*`, `docker-compose.yml`, `README.md`) | ✅ yes | GitHub |
+| Bootstrap templates (`secrets/.env.example`, `params.example.yaml`, `.gitkeep` placeholders) | ✅ yes | GitHub |
 | Pipeline output (`data/**` incl. **every `manifest.json`**, `models/`, `reports/`, `logs/`) | ❌ no | local disk |
 | MLflow runs, artifacts and registry (`mlruns/`, `mlartifacts/`) | ❌ no | local Docker volume |
 | Secrets (`secrets/.env`, `secrets/*.txt`) | ❌ no | local disk |
+| Local config (`params.yaml`; every run logs it to MLflow) | ❌ no | local disk |
 | Caches and build artifacts (`__pycache__/`, `*_cache/`, `.venv/`, `build/`, `dist/`, `*.egg-info/`, `backups/`) | ❌ no | local disk |
 | Docs and notebooks (`docs/`, `notebooks/` scratch) | ❌ no | local disk |
 
@@ -350,7 +367,8 @@ the exact raw-data snapshot it was trained on — without a single file in git.
 Since `models/` and `mlruns/` are local, the manifest that describes them is
 local for exactly the same reason; committing it would only add churn.
 
-Everything ignored can be regenerated from `params.yaml`:
+Everything ignored can be regenerated from `params.yaml` (created by
+`make init`):
 `make ingest` → `make featurise` → `make train` → `make evaluate`
 (or simply `make all`). The full policy lives as a header comment in
 `.gitignore`.

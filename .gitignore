@@ -22,11 +22,13 @@
 # The five classes:
 #
 #   1. Authored source ............... COMMITTED (everything not ignored below)
-#                                     src/, tests/, .github/, params.yaml,
+#                                     src/, tests/, .github/,
 #                                     pyproject.toml, Makefile, Dockerfile*,
 #                                     docker-compose.yml, README.md, .gitignore
 #   2. Bootstrap templates ........... COMMITTED (small, hand-written, stable):
-#                                     secrets/.env.example, *.gitkeep
+#                                     secrets/.env.example, *.gitkeep,
+#                                     params.example.yaml (`make init`
+#                                     copies it to the local params.yaml)
 #   3. Pipeline-generated output ..... IGNORED: data/, models/, reports/,
 #                                     logs/, mlruns/, mlartifacts/,
 #                                     EXPERIMENTS.md (template
@@ -51,6 +53,12 @@ venv/
 
 # --- Environment variables (class 4) ----------------------------------------
 .env
+
+# --- Local pipeline config (class 4) ----------------------------------------
+# Holds machine-specific values (DM reference run id, ingest end_date).
+# Template: params.example.yaml (committed); each run logs its active config
+# to MLflow, which is the store of record for what produced a run.
+/params.yaml
 
 # --- Secrets (class 4) ------------------------------------------------------
 # Ignore the *contents* of secrets/ (not the directory itself) so the

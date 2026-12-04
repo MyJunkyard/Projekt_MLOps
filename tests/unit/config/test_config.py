@@ -45,13 +45,14 @@ def _minimal_raw() -> dict:
 # load_config (loader)
 # ---------------------------------------------------------------------------
 class TestLoadConfig:
-    def test_loads_real_params_yaml(self, repo_root):
-        """Positive: the tracked params.yaml validates and keeps its invariants.
+    def test_loads_params_example_yaml(self, repo_root):
+        """Positive: the committed template validates and keeps its invariants.
 
         Only structural rules are checked; values that change between
-        experiments (dates, run IDs, metric lists) are not pinned.
+        experiments (dates, metric lists) are not pinned. Unknown keys fail
+        validation, so the template cannot drift from the schema.
         """
-        cfg = load_config(str(repo_root / "params.yaml"))
+        cfg = load_config(str(repo_root / "params.example.yaml"))
         assert isinstance(cfg, PipelineConfig)
         assert cfg.data.superset_dir == "data/processed/superset/"
         # The base config materialises the whole superset; experiments narrow it.
@@ -77,6 +78,15 @@ class TestLoadConfig:
         # Sequence models are never served.
         assert not SEQUENCE_MODEL_TYPES & set(cfg.mlflow.supported_model_types)
         assert cfg.evaluation.primary_metric in cfg.evaluation.metrics
+        # Machine-local values stay out of the template.
+        assert cfg.evaluation.dm_reference_run_id is None
+
+    def test_local_params_yaml_validates(self, repo_root):
+        """Positive: the local (gitignored) params.yaml, if any, validates."""
+        path = repo_root / "params.yaml"
+        if not path.exists():
+            pytest.skip("no local params.yaml (run `make init`)")
+        assert isinstance(load_config(str(path)), PipelineConfig)
 
     def test_minimal_yaml_fills_defaults(self, tmp_path):
         """Positive: a minimal config validates; defaults fill the rest."""
@@ -98,6 +108,15 @@ class TestLoadConfig:
         """Negative: missing file raises FileNotFoundError."""
         with pytest.raises(FileNotFoundError):
             load_config(str(tmp_path / "does_not_exist.yaml"))
+
+    def test_missing_default_points_to_make_init(self):
+        """Negative: no params.yaml in the working directory -> `make init`.
+
+        The autouse fixtures run each test in an empty directory with the
+        config env var removed, so the default path resolves to nothing.
+        """
+        with pytest.raises(FileNotFoundError, match="make init"):
+            load_config()
 
     def test_invalid_yaml_raises(self, tmp_path):
         """Negative: malformed YAML raises yaml.YAMLError."""

@@ -35,6 +35,10 @@ jobs:
       - name: Show installed versions
         run: pip freeze
 
+      # params.yaml is local (gitignored); the serving app loads it at import.
+      - name: Create params.yaml from the template
+        run: make init
+
       - name: Lint
         run: ruff check src/ tests/ scripts/
 

@@ -16,7 +16,27 @@
 # commands.
 # =============================================================================
 
-.PHONY: ingest featurise train evaluate report report-dm serve test lint lock all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env
+.PHONY: init ingest featurise train evaluate report report-dm serve test lint lock all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env check-config check-params
+
+# --- Setup ---
+
+# params.yaml is local (gitignored); params.example.yaml is the committed
+# template. `init` creates params.yaml from it and never overwrites one.
+init:
+	@if [ -f params.yaml ]; then echo "params.yaml exists, left untouched."; else cp params.example.yaml params.yaml && echo "Created params.yaml from params.example.yaml. Set the local values listed in its header (dm_reference_run_id, end_date)."; fi
+
+# Preflight: fail early when the config file is missing. Pipeline stages check
+# $(CONFIG); Docker targets check params.yaml, which compose bind-mounts (a
+# missing bind-mount source would be created as an empty directory).
+# Recipes stay on one line: GNU Make on Windows mangles continued lines.
+INIT_HINT = Run 'make init' (copies params.example.yaml) and set the local values.
+require_config = @if [ ! -f "$(1)" ]; then echo "Config file $(1) not found."; if [ "$(1)" = params.yaml ]; then echo "$(INIT_HINT)"; fi; exit 1; fi
+
+check-config:
+	$(call require_config,$(CONFIG))
+
+check-params:
+	$(call require_config,params.yaml)
 
 # --- Pipeline steps (run locally, need MLflow running in Docker) ---
 
@@ -47,26 +67,26 @@ ifndef ENTSOE_API_TOKEN_FILE
 endif
 endif
 
-ingest: check-env
+ingest: check-config check-env
 	python -m src --config $(CONFIG) ingest
 
-featurise:
+featurise: check-config
 	python -m src --config $(CONFIG) featurise
 
-train:
+train: check-config
 	python -m src --config $(CONFIG) train
 
-evaluate:
+evaluate: check-config
 	python -m src --config $(CONFIG) evaluate $(if $(RUN_ID),--run-id $(RUN_ID))
 
 # --- Cross-run comparison (WS6): read the tracking store, print a table ---
 
-report:
+report: check-config
 	python -m src --config $(CONFIG) report $(if $(RUN_ID),--run-id $(RUN_ID)) \
 		$(if $(SERIES),--series $(SERIES)) $(if $(EXP_ID),--exp-id $(EXP_ID))
 
 # --- Cross-run DM comparison (WS7): candidate vs reference runs ---
-report-dm:
+report-dm: check-config
 	python -m src --config $(CONFIG) report --dm \
 		$(if $(CANDIDATE),--run-id $(CANDIDATE)) \
 		$(if $(REFERENCE),--reference $(REFERENCE)) \
@@ -75,25 +95,25 @@ report-dm:
 
 # --- Docker management ---
 
-up:
+up: check-params
 	docker compose --env-file secrets/.env up -d
 
 down:
 	docker compose down
 
-serve:
+serve: check-params
 	docker compose --env-file secrets/.env up -d api
 
-rebuild:
+rebuild: check-params
 	docker compose --env-file secrets/.env up -d --build
 
-rebuild-api:
+rebuild-api: check-params
 	docker compose --env-file secrets/.env up -d --build api
 
-rebuild-mlflow:
+rebuild-mlflow: check-params
 	docker compose --env-file secrets/.env up -d --build mlflow
 
-rebuild-fresh:
+rebuild-fresh: check-params
 	docker compose --env-file secrets/.env build --no-cache
 	docker compose --env-file secrets/.env up -d
 

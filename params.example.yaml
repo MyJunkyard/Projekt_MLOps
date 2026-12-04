@@ -1,3 +1,20 @@
+# =============================================================================
+# params.example.yaml — template of the pipeline configuration
+# =============================================================================
+# `make init` copies this file to params.yaml (only if params.yaml does not
+# exist). params.yaml is local and gitignored; this template is the committed
+# default. Every training run logs its active config as an MLflow artifact.
+#
+# Values to set in your local params.yaml:
+#   * evaluation.dm_reference_run_id — run id of the run that other runs are
+#     DM-tested against, once it exists on your MLflow server.
+#   * data.entsoe.end_date — last delivery day of your ingest window; move it
+#     forward when you ingest newer data.
+#
+# A change to the defaults (new key, new default) goes into THIS file, so the
+# schema test and other clones see it; then mirror it into params.yaml.
+# =============================================================================
+
 data:
   raw_path: data/raw/
   superset_dir: data/processed/superset/  # featurise writes the superset; train/evaluate read it
@@ -32,15 +49,18 @@ data:
 
 temporal:
   resolution: hourly            # hourly | daily | weekly
-  horizon: 24                   # steps ahead to predict (multi-step strategies)
-  # horizon=24 at hourly resolution = the next 24 hours
-  # horizon=7  at daily  resolution = the next week
-  # horizon=4  at weekly resolution = roughly the next month
-  strategy: single_step         # single_step | direct | shared | native
-  # single_step = fit X_t -> y_t; horizon is not used for training
-  # direct      = H separate models, model h predicts y_{t+h}
+  horizon: 24                   # steps per origin (multi-step strategies)
+  # One origin per delivery day D, at day-ahead gate closure (12:00 local, D-1):
+  # horizon=24 at hourly resolution = the 24 hours of D (the auction);
+  #   48..168 = D..D+1 .. D..D+6 (whole days only)
+  # horizon=7  at daily  resolution = days D..D+6
+  # horizon=4  at weekly resolution = the next 4 delivery weeks
+  strategy: shared              # single_step | direct | shared | native
+  # single_step = one model over every target period, each forecast from its
+  #               own origin; horizon is not used
+  # direct      = H separate models, model h predicts step h
   # shared      = one model with `horizon_step` (1..H) as a feature
-  # native      = a model that forecasts all H steps itself (TFT)
+  # native      = a sequence model that forecasts all H steps itself (TFT, LSTM)
   target_aggregation: load_weighted   # daily/weekly target: load_weighted | mean
   # load_weighted = each hour's price weighted by its actual load (needs
   # features.external.load); mean = plain time-weighted average. No effect
@@ -156,11 +176,15 @@ evaluation:
   residual_quantiles: 5         # price-quantile residual bins (0 disables)
   sample_week: "2024-03-04"     # ISO week start for the sample actual-vs-predicted window
   run_analysis_after_train: true   # train runs the residual analysis too
-  naive_period: null            # seasonal-naive lag in native steps (rmae/mase); null = 168/7/1 by resolution
+  naive_period: null            # seasonal-naive season in origin periods (days hourly/daily, weeks weekly); null = 7/7/1
   dm_test: true                 # Diebold-Mariano comparison against the reference run
-  dm_mode: one_step             # one_step | trajectory (report --dm-mode overrides)
-  # DM reference run for `make report-dm`.
-  dm_reference_run_id: "a37062daa7a34131a0810fac259a43e8"   # xgboost-single_step
+  dm_mode: trajectory           # one_step | trajectory (report --dm-mode overrides)
+  # trajectory = one loss per delivery day (the 24 hours of one auction);
+  # one_step   = the day-ahead hours paired one by one
+  # DM reference run for `make report-dm` (LOCAL: a run id exists only on
+  # your MLflow server). Set it once the reference run is trained and
+  # evaluated; until then `report --dm` needs --reference.
+  dm_reference_run_id: null
 
 mlflow:
   tracking_uri: http://localhost:5000
