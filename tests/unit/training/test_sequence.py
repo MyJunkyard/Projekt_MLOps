@@ -1,16 +1,19 @@
 """``training.sequence`` — the sequence-model contract helpers."""
 
+from dataclasses import replace
 from unittest import mock
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from src.common.families import is_known_future
+from src.config.models import PipelineConfig
+from src.training.loader import build_horizon_bundle
 from src.training.sequence import (
+    build_sequence_samples,
     feature_availability,
-    history_before,
     is_native_horizon,
-    predict_sequence,
     requires_context,
 )
 
@@ -32,38 +35,87 @@ class TestCapabilityProbes:
         assert not requires_context(object())
 
 
-class TestHistory:
-    def _clean(self):
-        ts = pd.date_range("2024-01-01", periods=10, freq="h", tz="UTC")
-        return pd.DataFrame(
-            {"timestamp": ts, "f": np.arange(10.0), "y": np.arange(10.0)}
+FEATURES = ["hour", "price_eur_mwh_seasonal_fresh", "load_mw_recent_0h"]
+
+
+def _bundle(sample_superset_frame, horizon=24):
+    frame, schema = sample_superset_frame
+    cfg = PipelineConfig.model_validate(
+        {
+            "data": {
+                "target_col": "price_eur_mwh",
+                "train_end": "2024-01-14",
+                "val_end": "2024-01-20",
+            },
+            "temporal": {"strategy": "native", "horizon": horizon},
+            "model": {"type": "sklearn.dummy.DummyRegressor"},
+        }
+    )
+    return frame, build_horizon_bundle(frame, FEATURES, schema.subset(FEATURES), cfg)
+
+
+class TestBuildSequenceSamples:
+    def test_shapes_follow_the_origins(self, sample_superset_frame):
+        _, bundle = _bundle(sample_superset_frame, horizon=48)
+        samples = build_sequence_samples(bundle, 1, 36, "price_eur_mwh")
+        n = len(bundle.parts[1])
+        assert samples.encoder.shape == (n, 36, len(FEATURES))
+        assert samples.encoder_y.shape == (n, 36)
+        assert samples.decoder.shape == (n, 48, len(FEATURES))
+        np.testing.assert_array_equal(samples.y, bundle.parts[1].Y.to_numpy())
+
+    def test_encoder_ends_at_23_of_the_day_before(self, sample_superset_frame):
+        """Positive: the last encoder row is (D-1, 23), with its known price."""
+        frame, bundle = _bundle(sample_superset_frame)
+        samples = build_sequence_samples(bundle, 1, 24, "price_eur_mwh")
+        origin = pd.Timestamp(bundle.parts[1].origin_dates.iloc[0])
+        before = frame[frame["delivery_date"] == origin - pd.Timedelta(days=1)]
+        np.testing.assert_allclose(samples.encoder_y[0], before["price_eur_mwh"])
+        np.testing.assert_allclose(
+            samples.encoder[0, :, 1], before["price_eur_mwh_seasonal_fresh"]
         )
 
-    def test_rows_strictly_before_window(self):
-        """Positive: history ends right before the first eval row."""
-        clean = self._clean()
-        mask = np.array([False] * 6 + [True] * 4)
-        hist = history_before(clean, mask, ["f"], "y")
-        assert list(hist["f"]) == [0, 1, 2, 3, 4, 5]
-        assert list(hist.columns) == ["timestamp", "f", "y"]
-        assert len(history_before(clean, mask, ["f"], "y", n_rows=2)) == 2
+    def test_decoder_is_the_per_step_features(self, sample_superset_frame):
+        _, bundle = _bundle(sample_superset_frame, horizon=48)
+        samples = build_sequence_samples(bundle, 1, 24, "price_eur_mwh")
+        np.testing.assert_allclose(
+            samples.decoder[:, 30, :], bundle.parts[1].X_steps[30].to_numpy()
+        )
 
-    def test_empty_window(self):
-        """Negative: no eval rows -> empty history."""
-        clean = self._clean()
-        assert history_before(clean, np.zeros(10, bool), ["f"], "y").empty
+    def test_no_value_after_the_origin(self, sample_superset_frame):
+        """No-leakage: corrupting the origin's day changes no encoder value."""
+        frame, bundle = _bundle(sample_superset_frame)
+        base = build_sequence_samples(bundle, 1, 48, "price_eur_mwh")
+        origin = pd.Timestamp(bundle.parts[1].origin_dates.iloc[0])
+        corrupted = frame.copy()
+        later = corrupted["delivery_date"] >= origin
+        corrupted.loc[later, ["price_eur_mwh", *FEATURES]] = 1e9
+        changed = build_sequence_samples(
+            replace(bundle, frame=corrupted), 1, 48, "price_eur_mwh"
+        )
+        np.testing.assert_array_equal(base.encoder[0], changed.encoder[0])
+        np.testing.assert_array_equal(base.encoder_y[0], changed.encoder_y[0])
 
-    def test_predict_sequence_passes_context(self):
-        """Positive: eval rows, timestamps, history and actuals are passed."""
-        clean = self._clean()
-        mask = np.array([False] * 6 + [True] * 4)
-        model = mock.Mock()
-        model.predict.return_value = np.zeros(4)
-        predict_sequence(model, clean, mask, ["f"], "y")
-        kwargs = model.predict.call_args.kwargs
-        assert len(kwargs["history"]) == 6
-        assert list(kwargs["y"]) == [6.0, 7.0, 8.0, 9.0]
-        assert kwargs["mode"] == "step1"
+    def test_load_weighted_target_masks_the_unpublished_period(
+        self, sample_superset_frame
+    ):
+        """No-leakage: at daily resolution a weighted D-1 value is unknown."""
+        from src.training.horizon import step_layout
+
+        _, bundle = _bundle(sample_superset_frame)
+        daily = replace(
+            bundle,
+            layout=step_layout("daily", 1),
+            target_lag=1,
+        )
+        samples = build_sequence_samples(daily, 1, 3, "price_eur_mwh")
+        # The last encoder target (D-1) is filled from D-2, never D-1 itself.
+        assert samples.encoder_y[0, -1] == samples.encoder_y[0, -2]
+
+    def test_invalid_encoder_length(self, sample_superset_frame):
+        _, bundle = _bundle(sample_superset_frame)
+        with pytest.raises(ValueError, match="encoder_length"):
+            build_sequence_samples(bundle, 1, 0, "price_eur_mwh")
 
 
 class TestFeatureAvailability:

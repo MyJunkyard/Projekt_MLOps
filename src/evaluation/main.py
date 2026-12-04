@@ -54,6 +54,7 @@ from src.training.loader import (  # noqa: E402
     resolve_naive_period,
     row_naive_lag,
 )
+from src.training.sequence import build_sequence_samples  # noqa: E402
 
 # Stable module name (not `__name__` — under `python -m` it is
 # `"__main__"` and would bypass the configured src logger).
@@ -77,8 +78,7 @@ def _score_multi_step(
         ``(metrics, predictions_long, df_lead0, y_pred_lead0)``.
 
     Raises:
-        NotImplementedError: For ``native`` runs (sequence models are not
-            wired to the day-ahead slot grid).
+        ValueError: If ``strategy`` is not a multi-step strategy.
     """
     run_cfg = cfg.model_copy(
         update={
@@ -98,10 +98,10 @@ def _score_multi_step(
             model.predict(X_stacked[feature_cols]), len(test), horizon
         )
     elif strategy == "native":
-        raise NotImplementedError(
-            "native (sequence-model) runs cannot be scored on the day-ahead "
-            "slot grid"
+        samples = build_sequence_samples(
+            bundle, 2, int(model.encoder_length), cfg.data.target_col
         )
+        Y_pred = np.asarray(model.predict(samples), dtype=float)
     else:
         raise ValueError(f"not a multi-step strategy: {strategy!r}")
 

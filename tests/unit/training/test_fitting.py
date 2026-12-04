@@ -107,29 +107,26 @@ class TestSequenceDispatch:
     class _Seq:
         requires_context = True
 
-        def fit(self, X, y, **kwargs):
-            self.kwargs = kwargs
+        def fit(self, train, val=None):
+            self.train, self.val = train, val
             self.training_history_ = [{"iteration": 1, "loss": 0.1}]
 
-    def test_sequence_model_gets_val_and_context(self, caplog):
-        """Positive: timestamps / availability / val passed; ES rounds ignored."""
-        import pandas as pd
-
+    def test_sequence_model_gets_the_samples(self, caplog):
+        """Positive: train/val samples passed; ES rounds ignored."""
         X_tr, y_tr, X_va, y_va = _data()
-        ts = pd.Series(pd.date_range("2024", periods=80, freq="h", tz="UTC"))
-        inputs = SequenceInputs(ts, ts[:40], {"a": "observed"})
+        train, val = object(), object()
         model = self._Seq()
         result = fit_model(
             model, X_tr, y_tr, X_va, y_va,
-            FitOptions(early_stopping_rounds=5), sequence_inputs=inputs,
+            FitOptions(early_stopping_rounds=5),
+            sequence_inputs=SequenceInputs(train=train, val=val),
         )
-        assert model.kwargs["feature_availability"] == {"a": "observed"}
-        assert model.kwargs["X_val"] is X_va
+        assert model.train is train and model.val is val
         assert result.training_history == [{"iteration": 1, "loss": 0.1}]
         assert "ignored" in caplog.text
 
     def test_sequence_model_without_inputs_raises(self):
-        """Negative: context is mandatory."""
+        """Negative: samples are mandatory."""
         X_tr, y_tr, X_va, y_va = _data()
         with pytest.raises(ValueError, match="sequence_inputs"):
             fit_model(self._Seq(), X_tr, y_tr, X_va, y_va, FitOptions())

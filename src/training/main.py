@@ -47,7 +47,7 @@ from src.training.baselines import (
     target_lookup,
 )
 from src.training.ensemble import DirectEnsemble
-from src.training.fitting import FitResult, fit_model
+from src.training.fitting import FitResult, SequenceInputs, fit_model
 from src.training.horizon import (
     HORIZON_STEP_COL,
     long_predictions,
@@ -66,7 +66,11 @@ from src.training.loader import (
     target_publication_lag,
 )
 from src.training.registry import log_to_mlflow
-from src.training.sequence import requires_context
+from src.training.sequence import (
+    build_sequence_samples,
+    is_native_horizon,
+    requires_context,
+)
 
 # Stable module logger name (not __name__ — `python -m` sets __name__ to
 # "__main__", which would bypass the configured src handlers).
@@ -482,15 +486,50 @@ def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
 def _run_native(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOutcome:
     """A natively multi-horizon sequence model decodes all H steps itself.
 
+    Every origin becomes one sample: the superset rows before it (encoder)
+    and its H steps as known at the origin (decoder) — ``training.sequence``.
+
     Raises:
-        NotImplementedError: Sequence models are not wired to the day-ahead
-            slot grid.
+        ValueError: If the configured model is not natively multi-horizon.
     """
-    _require_bundle(loaded, "native")
-    raise NotImplementedError(
-        "temporal.strategy 'native' (sequence models) is not available for the "
-        "day-ahead origin: the encoder must end at the origin's known history "
-        "on the 24-slot grid. Use 'direct' or 'shared' with a tabular model."
+    bundle = _require_bundle(loaded, "native")
+    model, fit_options = load_model(cfg.model)
+    if not is_native_horizon(model):
+        raise ValueError(
+            f"temporal.strategy 'native' needs a natively multi-horizon model "
+            f"(e.g. src.training.wrappers.tft.TFTRegressor); {cfg.model.type} "
+            "is not — use 'direct' or 'shared' for tabular models."
+        )
+    target = cfg.data.target_col
+    length = int(model.encoder_length)
+    train = build_sequence_samples(bundle, 0, length, target)
+    val = build_sequence_samples(bundle, 1, length, target)
+    logger.info(
+        "Training %s (native, H=%d, encoder %d) on %d origins",
+        cfg.model.model_type,
+        bundle.horizon,
+        length,
+        len(train),
+    )
+    fit = fit_model(
+        model,
+        None,
+        None,
+        None,
+        None,
+        fit_options,
+        feature_names=bundle.feature_cols,
+        sequence_inputs=SequenceInputs(train=train, val=val),
+    )
+    return _finish_multi_step(
+        cfg,
+        bundle,
+        model,
+        model.predict(val),
+        naive_period,
+        feature_names=bundle.feature_cols,
+        schema=bundle.subset_schema,
+        fit=fit,
     )
 
 

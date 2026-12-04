@@ -1,25 +1,24 @@
 """training/wrappers/tft.py — ``TFTRegressor`` (EXP-021), a sequence model.
 
 A Temporal Fusion Transformer (``pytorch-forecasting``) behind the pipeline's
-sequence contract.
+sequence contract (``training.sequence``).
 
 The wrapper:
 
-- builds a ``TimeSeriesDataSet`` with an integer ``time_idx`` derived from
-  the timestamps (gaps allowed — ``allow_missing_timesteps``), one series id,
-  the target as an observed real, **known-future** reals from the columns whose
-  availability is ``known_future``/``forecastable`` (calendar, weather) and
-  **observed-only** reals from everything else
-  (``common.families.is_known_future``);
+- turns the per-origin ``SequenceSamples`` into a ``TimeSeriesDataSet`` with
+  **one series per origin** of exactly ``encoder + H`` rows, so every series
+  yields one window: the encoder rows (the superset rows before the origin,
+  with their targets) and the H decoder steps;
+- feeds every feature as a **known** real — in the encoder each row's own
+  values, in the decoder the step's values as known at the origin — and the
+  target as the only unknown real, so no decoder input is later than the
+  origin;
 - trains ``TemporalFusionTransformer.from_dataset`` (variable selection,
   LSTM encoder/decoder, interpretable multi-head attention, quantile loss)
-  with a CPU ``lightning`` trainer, early stopping on the validation split and
-  the best epoch's weights restored;
-- is **natively multi-horizon**: the decoder emits ``max_prediction_length``
-  (= ``temporal.horizon``) steps per origin (``temporal.strategy: native``);
-  under ``single_step`` the pipeline uses step 1;
-- predicts with the preceding rows as encoder history (``predict`` without
-  ``history`` raises);
+  with a CPU ``lightning`` trainer, early stopping on the validation samples
+  and the best epoch's weights restored;
+- is **natively multi-horizon**: the decoder emits all H steps of an origin
+  (``temporal.strategy: native``);
 - pickles as weights + hyperparameters + dataset parameters (no trainer /
   dataloaders), so ``mlflow.sklearn.log_model`` (cloudpickle) works;
 - exposes ``feature_importances_`` from the variable-selection weights.
@@ -35,13 +34,13 @@ import copy
 import io
 import logging
 import warnings
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
-from src.common.families import is_known_future
+from src.training.sequence import SequenceSamples
 
 MODULE_LOGGER_NAME = "src.training.wrappers.tft"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -50,12 +49,9 @@ _TARGET = "target__"
 _GROUP = "series__"
 _TIME_IDX = "time_idx"
 
-_HISTORY_MISSING = (
-    "TFTRegressor.predict needs the preceding rows as `history` and the "
-    "evaluation rows' timestamps: its encoder reads the last "
-    "max_encoder_length steps of features and actual prices. The pipeline "
-    "passes them via training.sequence.predict_sequence; /predict cannot "
-    "(planned for Stage 5 — docs/bugfix_tft_plan.md, 'What TFT needs')."
+_SAMPLES_NEEDED = (
+    "TFTRegressor.predict needs SequenceSamples (the history before each "
+    "origin); /predict cannot provide it yet (docs/bugfix_tft_plan.md)."
 )
 
 _PARAM_NAMES = (
@@ -100,9 +96,10 @@ class TFTRegressor:
     All hyperparameters come from ``model.params``.
 
     Args:
-        max_encoder_length: Encoder (history) length in native steps.
-        max_prediction_length: Decoder length H; ``None`` = set by the
-            pipeline from ``temporal.horizon`` (1 when fitted directly).
+        max_encoder_length: Encoder length in superset rows (hours at hourly
+            resolution).
+        max_prediction_length: Decoder length H; ``None`` = taken from the
+            training samples.
         hidden_size: Main hidden size of the TFT.
         lstm_layers: LSTM layers in the encoder/decoder.
         attention_head_size: Attention heads.
@@ -116,7 +113,8 @@ class TFTRegressor:
         loss: ``"quantile"`` (QuantileLoss, median used as point forecast)
             or ``"mae"``.
         quantiles: Quantiles for the quantile loss (must contain 0.5).
-        target_normalizer: ``"encoder"`` (per-window) or ``"global"``.
+        target_normalizer: ``"encoder"`` (per window) or ``"global"`` (one
+            standardisation over all training targets).
         limit_train_batches: Lightning ``limit_train_batches`` (smoke runs).
         num_workers: DataLoader workers (keep 0 on Windows).
         random_state: Seed.
@@ -176,12 +174,9 @@ class TFTRegressor:
 
         self.training_history_: list[dict[str, float]] = []
         self.feature_names_: list[str] = []
-        self.feature_availability_: dict[str, str] = {}
         self.feature_importances_: np.ndarray = np.array([])
         self.dataset_parameters_: dict[str, Any] | None = None
-        self.target_name_: str | None = None
-        self.step_: pd.Timedelta | None = None
-        self.ts0_: pd.Timestamp | None = None
+        self.x_fill_: np.ndarray | None = None
         self._net: Any = None
         self._net_hparams: dict[str, Any] | None = None
         self._state_bytes: bytes | None = None
@@ -205,112 +200,103 @@ class TFTRegressor:
         """Decoder length H."""
         return int(self.max_prediction_length or 1)
 
+    @property
+    def encoder_length(self) -> int:
+        """Encoder length the samples are built with."""
+        return int(self.max_encoder_length)
+
     # -- frames ------------------------------------------------------------------
 
     def _long_frame(
-        self, X: pd.DataFrame, y: Any, timestamps: pd.Series
+        self, samples: SequenceSamples, prefix: str, with_target: bool
     ) -> pd.DataFrame:
-        """Feature frame + target + series id + integer ``time_idx``."""
-        frame = pd.DataFrame(
-            np.asarray(X[self.feature_names_], dtype=float),
-            columns=self.feature_names_,
-        )
-        frame[_TARGET] = np.asarray(y, dtype=float)
-        frame[_GROUP] = "PL"
-        ts = pd.Series(pd.to_datetime(timestamps)).reset_index(drop=True)
-        frame[_TIME_IDX] = ((ts - self.ts0_) / self.step_).round().astype(int)
-        return frame.drop_duplicates(_TIME_IDX, keep="last").reset_index(drop=True)
+        """One series per sample: ``encoder + H`` rows, ``time_idx`` 0.."""
+        n, length = len(samples), samples.encoder_length + samples.horizon
+        X = np.concatenate([samples.encoder, samples.decoder], axis=1)
+        fill = self.x_fill_ if self.x_fill_ is not None else 0.0
+        X = np.where(np.isnan(X), fill, X).reshape(n * length, -1)
+        decoder_y = samples.y if with_target else np.zeros((n, samples.horizon))
+        y = np.concatenate([samples.encoder_y, decoder_y], axis=1).reshape(-1)
+        frame = pd.DataFrame(X, columns=self.feature_names_)
+        frame[_TARGET] = np.nan_to_num(y, nan=float(np.nanmean(y)) if n else 0.0)
+        frame[_GROUP] = np.repeat([f"{prefix}{i}" for i in range(n)], length)
+        frame[_TIME_IDX] = np.tile(np.arange(length), n)
+        return frame
 
     def _dataset_kwargs(self, pf: Any) -> dict[str, Any]:
-        known = [c for c in self.feature_names_
-                 if is_known_future(self.feature_availability_.get(c))]
-        observed = [c for c in self.feature_names_ if c not in known]
         normalizer = (
             pf.data.EncoderNormalizer()
             if self.target_normalizer == "encoder"
-            else pf.data.GroupNormalizer(groups=[_GROUP])
+            else pf.data.TorchNormalizer()
         )
         return {
             "time_idx": _TIME_IDX,
             "target": _TARGET,
             "group_ids": [_GROUP],
             "max_encoder_length": self.max_encoder_length,
-            "min_encoder_length": max(1, self.max_encoder_length // 2),
+            "min_encoder_length": self.max_encoder_length,
             "max_prediction_length": self.horizon,
-            "time_varying_known_reals": [*known, _TIME_IDX],
-            "time_varying_unknown_reals": [_TARGET, *observed],
+            "min_prediction_length": self.horizon,
+            "time_varying_known_reals": [*self.feature_names_, _TIME_IDX],
+            "time_varying_unknown_reals": [_TARGET],
             "target_normalizer": normalizer,
             "add_relative_time_idx": True,
             "add_target_scales": True,
-            "add_encoder_length": True,
-            "allow_missing_timesteps": True,
         }
 
     # -- fit -----------------------------------------------------------------------
 
     def fit(
-        self,
-        X: pd.DataFrame,
-        y: Any,
-        *,
-        timestamps: pd.Series,
-        feature_availability: Mapping[str, str],
-        X_val: pd.DataFrame | None = None,
-        y_val: Any = None,
-        val_timestamps: pd.Series | None = None,
+        self, train: SequenceSamples, val: SequenceSamples | None = None
     ) -> TFTRegressor:
-        """Train the TFT; early-stop on the validation split.
+        """Train the TFT; early-stop on the validation samples.
 
         Args:
-            X: Training features (time-ordered, gaps allowed).
-            y: Training target.
-            timestamps: Training timestamps.
-            feature_availability: ``{column: availability}`` — decides
-                known-future vs observed-only inputs.
-            X_val: Validation features (continuing after the train rows).
-            y_val: Validation target.
-            val_timestamps: Validation timestamps.
+            train: Training samples (one per origin).
+            val: Validation samples.
 
         Returns:
             ``self``.
 
         Raises:
-            ValueError: Too little data for one encoder + decoder window.
+            ValueError: If there are no training samples, or their encoder
+                length differs from ``max_encoder_length``.
         """
         pl, pf, torch = _import_deep()
-        pl.seed_everything(self.random_state, workers=True, verbose=False)
-
-        self.feature_names_ = list(X.columns)
-        self.feature_availability_ = dict(feature_availability)
-        self.target_name_ = getattr(y, "name", None)
-        ts = pd.Series(pd.to_datetime(timestamps)).reset_index(drop=True)
-        diffs = ts.diff().dropna()
-        self.step_ = diffs.median() if len(diffs) else pd.Timedelta(hours=1)
-        self.ts0_ = ts.iloc[0]
-
-        train_frame = self._long_frame(X, y, ts)
-        if len(train_frame) < self.max_encoder_length // 2 + self.horizon:
+        if len(train) == 0:
+            raise ValueError("TFTRegressor: no training samples")
+        if train.encoder_length != self.max_encoder_length:
             raise ValueError(
-                f"TFTRegressor: {len(train_frame)} training rows cannot hold one "
-                f"encoder ({self.max_encoder_length // 2}+) + decoder "
-                f"({self.horizon}) window"
+                f"TFTRegressor: samples have encoder length "
+                f"{train.encoder_length}, expected {self.max_encoder_length}"
             )
+        pl.seed_everything(self.random_state, workers=True, verbose=False)
+        self.feature_names_ = list(train.feature_names)
+        self.max_prediction_length = train.horizon
+        stacked = np.concatenate(
+            [train.encoder.reshape(-1, len(self.feature_names_)),
+             train.decoder.reshape(-1, len(self.feature_names_))]
+        )
+        self.x_fill_ = np.nan_to_num(np.nanmean(stacked, axis=0))
+
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
-            train_ds = pf.TimeSeriesDataSet(train_frame, **self._dataset_kwargs(pf))
+            train_ds = pf.TimeSeriesDataSet(
+                self._long_frame(train, "t", with_target=True),
+                **self._dataset_kwargs(pf),
+            )
         self.dataset_parameters_ = train_ds.get_parameters()
 
         val_loader = None
-        if X_val is not None and y_val is not None and len(X_val):
-            val_frame = self._long_frame(X_val, y_val, val_timestamps)
-            combined = pd.concat([train_frame, val_frame], ignore_index=True)
-            val_ds = pf.TimeSeriesDataSet.from_dataset(
-                train_ds,
-                combined.drop_duplicates(_TIME_IDX, keep="last"),
-                stop_randomization=True,
-                predict=False,
-                min_prediction_idx=int(val_frame[_TIME_IDX].min()),
-            )
+        if val is not None and len(val):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                val_ds = pf.TimeSeriesDataSet.from_dataset(
+                    train_ds,
+                    self._long_frame(val, "v", with_target=True),
+                    stop_randomization=True,
+                    predict=True,
+                )
             val_loader = val_ds.to_dataloader(
                 train=False, batch_size=self.batch_size, num_workers=self.num_workers
             )
@@ -359,11 +345,11 @@ class TFTRegressor:
         self._net_hparams = dict(net.hparams)
         self.feature_importances_ = self._variable_importances(net, val_loader)
         logger.info(
-            "TFTRegressor fit: %d epoch(s), H=%d, %d known / %d observed inputs",
+            "TFTRegressor fit: %d epoch(s), H=%d, encoder %d, %d inputs",
             len(history.history),
             self.horizon,
-            len(self._dataset_kwargs(pf)["time_varying_known_reals"]) - 1,
-            len(self._dataset_kwargs(pf)["time_varying_unknown_reals"]) - 1,
+            self.max_encoder_length,
+            len(self.feature_names_),
         )
         return self
 
@@ -405,74 +391,27 @@ class TFTRegressor:
 
     # -- predict -------------------------------------------------------------------
 
-    def predict(
-        self,
-        X: pd.DataFrame,
-        *,
-        timestamps: pd.Series | None = None,
-        history: pd.DataFrame | None = None,
-        y: Any = None,
-        mode: str = "step1",
-    ) -> np.ndarray:
-        """Forecast every evaluation row from the history before it.
-
-        Args:
-            X: Evaluation features (time-ordered).
-            timestamps: Their timestamps (required).
-            history: Preceding rows: ``timestamp``, the feature columns and
-                the target (column named like the training target).
-                Required; may be empty only if the evaluation rows hold
-                enough encoder history themselves.
-            y: Actual targets of the evaluation rows (rolling-origin
-                evaluation: origin ``t + k`` encodes actuals up to
-                ``t + k - 1``). Required.
-            mode: ``"step1"`` → ``(n,)``; ``"all"`` → ``(n, H)`` (row i =
-                steps 1..H from origin i, NaN beyond the available rows).
-
-        Returns:
-            The predictions.
+    def predict(self, samples: SequenceSamples) -> np.ndarray:
+        """``(n, H)`` forecasts, one row per sample.
 
         Raises:
             RuntimeError: Before ``fit``.
-            ValueError: Missing history / timestamps / actuals, or an
-                evaluation row without a forecast window (``step1``).
+            TypeError: If called with a feature matrix instead of samples.
         """
         if self.dataset_parameters_ is None:
             raise RuntimeError("TFTRegressor must be fit before predict")
-        if history is None or timestamps is None or y is None:
-            raise ValueError(_HISTORY_MISSING)
-        if mode not in ("step1", "all"):
-            raise ValueError(f"mode must be 'step1' or 'all', got {mode!r}")
+        if not isinstance(samples, SequenceSamples):
+            raise TypeError(_SAMPLES_NEEDED)
+        if len(samples) == 0:
+            return np.empty((0, self.horizon))
         _, pf, _ = _import_deep()
-
-        eval_frame = self._long_frame(X, y, timestamps)
-        frames = [eval_frame]
-        if len(history):
-            target_col = self.target_name_ if self.target_name_ in history else next(
-                c for c in history.columns
-                if c != "timestamp" and c not in self.feature_names_
-            )
-            frames.insert(
-                0,
-                self._long_frame(
-                    history[self.feature_names_],
-                    history[target_col],
-                    history["timestamp"],
-                ),
-            )
-        frame = pd.concat(frames, ignore_index=True).drop_duplicates(
-            _TIME_IDX, keep="last"
-        )
-        first_eval = int(eval_frame[_TIME_IDX].min())
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
             dataset = pf.TimeSeriesDataSet.from_parameters(
                 self.dataset_parameters_,
-                frame,
+                self._long_frame(samples, "p", with_target=False),
                 stop_randomization=True,
-                predict=False,
-                min_prediction_idx=first_eval,
-                min_prediction_length=1,
+                predict=True,
             )
         net = self._ensure_net()
         out = net.predict(
@@ -481,40 +420,13 @@ class TFTRegressor:
             ),
             mode="prediction",
             return_index=True,
-            return_decoder_lengths=True,
             trainer_kwargs=_quiet_trainer_kwargs(),
         )
         preds = out.output.detach().cpu().numpy()
-        lengths = out.decoder_lengths.detach().cpu().numpy()
-        starts = out.index[_TIME_IDX].to_numpy()
-
-        # One window per decoder start: keep the longest.
-        best: dict[int, int] = {}
-        for i, (start, length) in enumerate(zip(starts, lengths, strict=True)):
-            if int(start) not in best or length > lengths[best[int(start)]]:
-                best[int(start)] = i
-        eval_idx = set(eval_frame[_TIME_IDX].to_numpy().tolist())
-        row_idx = (
-            ((pd.Series(pd.to_datetime(timestamps)).reset_index(drop=True) - self.ts0_)
-             / self.step_)
-            .round()
-            .astype(int)
-            .to_numpy()
-        )
-        result = np.full((len(row_idx), self.horizon), np.nan)
-        for row, t in enumerate(row_idx):
-            if t in best and t in eval_idx:
-                i = best[t]
-                result[row, : lengths[i]] = preds[i, : lengths[i]]
-        if mode == "all":
-            return result
-        missing = int(np.isnan(result[:, 0]).sum())
-        if missing:
-            raise ValueError(
-                f"TFTRegressor: {missing} evaluation row(s) have no forecast "
-                "window (too little encoder history before them)"
-            )
-        return result[:, 0]
+        order = out.index[_GROUP].str[1:].astype(int).to_numpy()
+        result = np.full((len(samples), self.horizon), np.nan)
+        result[order] = preds
+        return result
 
     # -- pickling ------------------------------------------------------------------
 

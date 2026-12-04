@@ -12,7 +12,7 @@ xgboost         native ``xgb.train`` + ``evals``; fitted state re-attached to
 lightgbm        ``fit(eval_set=…, callbacks=[early_stopping, record_evaluation])``
 catboost        ``fit(eval_set=…, early_stopping_rounds=…)``
 sequence model  the wrapper's own val-loss early stopping (``fit`` gets the
-                val split + timestamps + feature availability)
+                train and val ``SequenceSamples``)
 anything else   ``ValueError`` when early stopping is configured (fail loudly)
 ==============  ===============================================================
 
@@ -27,15 +27,14 @@ the contract shape ``{"val_0": [{"iteration": i, "<eval_metric>": v}]}``.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
-import pandas as pd
 
 from src.training.loader import FitOptions
-from src.training.sequence import requires_context
+from src.training.sequence import SequenceSamples, requires_context
 
 MODULE_LOGGER_NAME = "src.training.fitting"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -67,11 +66,10 @@ class FitResult:
 
 @dataclass(frozen=True)
 class SequenceInputs:
-    """Extra inputs a context-requiring (sequence) model needs at fit time."""
+    """What a sequence model fits on: one sample per origin, per split."""
 
-    timestamps: pd.Series
-    val_timestamps: pd.Series
-    feature_availability: Mapping[str, str]
+    train: SequenceSamples
+    val: SequenceSamples | None = None
 
 
 def model_family(model: object) -> str:
@@ -143,7 +141,8 @@ def fit_model(
         y_val: Validation target.
         fit_options: Early-stopping options popped from ``model.params``.
         feature_names: Feature names (XGBoost DMatrix labels).
-        sequence_inputs: Required for context-requiring models.
+        sequence_inputs: Required for context-requiring models (their
+            ``X``/``y`` arguments are unused).
 
     Returns:
         The :class:`FitResult`.
@@ -159,8 +158,8 @@ def fit_model(
     if requires_context(model):
         if sequence_inputs is None:
             raise ValueError(
-                f"{type(model).__name__} needs timestamps and feature availability "
-                "(sequence_inputs) to fit"
+                f"{type(model).__name__} fits on per-origin sequence samples "
+                "(sequence_inputs)"
             )
         if es_rounds is not None:
             logger.warning(
@@ -169,15 +168,7 @@ def fit_model(
                 "(early_stopping_patience)",
                 type(model).__name__,
             )
-        model.fit(
-            X_train,
-            y_train,
-            timestamps=sequence_inputs.timestamps,
-            feature_availability=sequence_inputs.feature_availability,
-            X_val=X_val,
-            y_val=y_val,
-            val_timestamps=sequence_inputs.val_timestamps,
-        )
+        model.fit(sequence_inputs.train, sequence_inputs.val)
         return FitResult(
             model=model, training_history=getattr(model, "training_history_", None)
         )

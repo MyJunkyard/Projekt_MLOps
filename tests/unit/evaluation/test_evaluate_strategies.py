@@ -101,13 +101,25 @@ class TestEvaluateMultiStep:
         self._check(out, 24)
         assert np.isfinite(out[1]["y_pred"]).all()
 
-    def test_native_not_available(self, sample_superset_frame):
-        """Negative: sequence models are not scored on the slot grid."""
+    def test_native_gets_per_origin_samples(self, sample_superset_frame):
+        """Positive: the sequence model receives the test origins' samples."""
+
+        class _FakeNative:
+            requires_context = True
+            native_horizon = True
+            encoder_length = 24
+
+            def predict(self, samples):
+                self.samples = samples
+                return np.repeat(samples.encoder_y[:, -1:], samples.horizon, axis=1)
+
         frame, schema = sample_superset_frame
-        with pytest.raises(NotImplementedError):
-            _score_multi_step(
-                _cfg(), object(), frame, FEATURES, schema, "native", 24, 7
-            )
+        model = _FakeNative()
+        out = _score_multi_step(
+            _cfg(), model, frame, FEATURES, schema, "native", 24, 7
+        )
+        self._check(out, 24)
+        assert model.samples.encoder.shape[1] == 24
 
     def test_unknown_strategy_raises(self, sample_superset_frame):
         """Negative: single_step is not a multi-step strategy."""

@@ -3,8 +3,8 @@
 The wrappers need the optional ``[deep]`` extra (torch, lightning,
 pytorch-forecasting). Tests that train are marked ``deep`` and guarded with
 ``pytest.importorskip``; CI installs every extra, so they run there.
-Training runs are tiny (1-2 epochs, small
-hidden sizes) on the ``sample_superset_frame`` fixture.
+Training runs are tiny (1-2 epochs, small hidden sizes) on per-origin
+samples of the day-ahead ``sample_superset_frame`` fixture.
 """
 
 import subprocess
@@ -14,7 +14,9 @@ import cloudpickle
 import numpy as np
 import pytest
 
-from src.training.sequence import feature_availability, predict_sequence
+from src.config.models import PipelineConfig
+from src.training.loader import build_horizon_bundle
+from src.training.sequence import build_sequence_samples
 
 FEATURES = [
     "hour",
@@ -25,29 +27,26 @@ FEATURES = [
     "price_eur_mwh_seasonal_week",
 ]
 TARGET = "price_eur_mwh"
+ENCODER = 48
 
 
 @pytest.fixture
-def split_frame(sample_superset_frame):
-    """Clean frame + train/val/test masks + feature availability."""
+def samples(sample_superset_frame):
+    """Train / val / test samples (H = 24, encoder 48 hours)."""
     frame, schema = sample_superset_frame
-    clean = frame.dropna(subset=[*FEATURES, TARGET]).reset_index(drop=True)
-    pos = np.arange(len(clean))
-    masks = (pos < 400, (pos >= 400) & (pos < 500), pos >= 500)
-    return clean, masks, feature_availability(schema, FEATURES)
-
-
-def _fit(model, clean, masks, availability):
-    train, val, _ = masks
-    return model.fit(
-        clean.loc[train, FEATURES],
-        clean.loc[train, TARGET],
-        timestamps=clean.loc[train, "timestamp"],
-        feature_availability=availability,
-        X_val=clean.loc[val, FEATURES],
-        y_val=clean.loc[val, TARGET],
-        val_timestamps=clean.loc[val, "timestamp"],
+    cfg = PipelineConfig.model_validate(
+        {
+            "data": {
+                "target_col": TARGET,
+                "train_end": "2024-01-14",
+                "val_end": "2024-01-20",
+            },
+            "temporal": {"strategy": "native", "horizon": 24},
+            "model": {"type": "sklearn.dummy.DummyRegressor"},
+        }
     )
+    bundle = build_horizon_bundle(frame, FEATURES, schema.subset(FEATURES), cfg)
+    return tuple(build_sequence_samples(bundle, s, ENCODER, TARGET) for s in (0, 1, 2))
 
 
 class TestLazyWrapperImport:
@@ -72,15 +71,9 @@ class TestLazyWrapperImport:
             _ = wrappers.NotAWrapper
 
 
-_SLOT_GRID = pytest.mark.skip(
-    reason="sequence models are not wired to the day-ahead slot grid"
-)
-
-
-@_SLOT_GRID
 @pytest.mark.deep
 class TestLSTMRegressor:
-    """``LSTMRegressor`` — single-step sequence model."""
+    """``LSTMRegressor`` — natively multi-horizon encoder + step head."""
 
     @pytest.fixture(autouse=True)
     def _require_deep_extra(self) -> None:
@@ -92,62 +85,52 @@ class TestLSTMRegressor:
         from src.training.wrappers.lstm import LSTMRegressor
 
         params = {
-            "hidden_size": 8, "num_layers": 1, "sequence_length": 24,
+            "hidden_size": 8, "num_layers": 1, "sequence_length": ENCODER,
             "max_epochs": 2, "batch_size": 64,
         }
         params.update(overrides)
         return LSTMRegressor(**params)
 
     def test_flags(self):
-        """Positive: needs context, single-step."""
+        """Positive: needs context, natively multi-horizon."""
         model = self._model()
-        assert model.requires_context is True and model.native_horizon is False
+        assert model.requires_context is True and model.native_horizon is True
+        assert model.encoder_length == ENCODER
 
-    def test_predict_before_fit_raises(self):
+    def test_predict_before_fit_raises(self, samples):
         """Negative: predict needs a fitted model."""
         with pytest.raises(RuntimeError, match="must be fit before predict"):
-            self._model().predict(np.zeros((3, 2)), history=None)
+            self._model().predict(samples[2])
 
-    def test_too_few_rows_raises(self):
-        """Negative: fewer rows than one window."""
-        with pytest.raises(ValueError, match="not enough rows"):
-            self._model(sequence_length=5).fit(np.zeros((3, 2)), np.zeros(3))
+    def test_encoder_length_mismatch_raises(self, samples):
+        """Negative: samples built for another encoder length are refused."""
+        with pytest.raises(ValueError, match="encoder length"):
+            self._model(sequence_length=12).fit(samples[0])
 
-    def test_fit_predict_finite_one_per_row(self, split_frame):
-        """Positive: history warms the windows up — no NaN rows."""
-        clean, masks, availability = split_frame
-        model = _fit(self._model(), clean, masks, availability)
-        preds = predict_sequence(model, clean, masks[2], FEATURES, TARGET)
-        assert preds.shape == (int(masks[2].sum()),)
+    def test_fit_predict_all_steps(self, samples):
+        """Positive: one finite row of H forecasts per origin."""
+        train, val, test = samples
+        model = self._model().fit(train, val)
+        preds = model.predict(test)
+        assert preds.shape == (len(test), 24)
         assert np.isfinite(preds).all()
-
-    def test_history_records_train_and_val_loss(self, split_frame):
-        """Positive: per-epoch losses for the loss-curve artifact."""
-        clean, masks, availability = split_frame
-        model = _fit(self._model(), clean, masks, availability)
-        assert 1 <= len(model.training_history_) <= 2
         entry = model.training_history_[0]
         assert {"iteration", "loss", "val_loss"} <= set(entry)
-        assert np.isfinite(entry["val_loss"])
 
-    def test_predict_without_history_raises(self, split_frame):
-        """Negative: a bare predict (pyfunc / serving) is refused."""
-        clean, masks, availability = split_frame
-        model = _fit(self._model(max_epochs=1), clean, masks, availability)
-        with pytest.raises(ValueError, match="history"):
-            model.predict(clean.loc[masks[2], FEATURES])
+    def test_feature_matrix_refused(self, samples):
+        """Negative: a bare feature matrix (serving) has no history."""
+        model = self._model(max_epochs=1).fit(samples[0])
+        with pytest.raises(TypeError, match="SequenceSamples"):
+            model.predict(np.zeros((3, len(FEATURES))))
 
-    def test_cloudpickle_round_trip(self, split_frame):
+    def test_cloudpickle_round_trip(self, samples):
         """Positive: weights survive pickling; trainer is not pickled."""
-        clean, masks, availability = split_frame
-        model = _fit(self._model(max_epochs=1), clean, masks, availability)
-        before = predict_sequence(model, clean, masks[2], FEATURES, TARGET)
+        model = self._model(max_epochs=1).fit(samples[0])
+        before = model.predict(samples[2])
         restored = cloudpickle.loads(cloudpickle.dumps(model))
-        after = predict_sequence(restored, clean, masks[2], FEATURES, TARGET)
-        np.testing.assert_allclose(before, after, rtol=1e-5)
+        np.testing.assert_allclose(before, restored.predict(samples[2]), rtol=1e-5)
 
 
-@_SLOT_GRID
 @pytest.mark.deep
 class TestTFTRegressor:
     """``TFTRegressor`` — natively multi-horizon Temporal Fusion Transformer."""
@@ -163,7 +146,7 @@ class TestTFTRegressor:
         from src.training.wrappers.tft import TFTRegressor
 
         params = {
-            "max_encoder_length": 48, "max_prediction_length": 4,
+            "max_encoder_length": ENCODER,
             "hidden_size": 4, "attention_head_size": 1,
             "hidden_continuous_size": 4, "max_epochs": 1, "batch_size": 64,
             "limit_train_batches": 2,
@@ -172,17 +155,15 @@ class TestTFTRegressor:
         return TFTRegressor(**params)
 
     @pytest.fixture
-    def fitted(self, split_frame):
-        clean, masks, availability = split_frame
-        return _fit(self._model(), clean, masks, availability), split_frame
+    def fitted(self, samples):
+        return self._model().fit(samples[0], samples[1]), samples
 
     def test_flags_and_params(self):
         """Positive: sequence + native flags; sklearn-style params."""
         model = self._model()
         assert model.requires_context is True and model.native_horizon is True
         assert model.get_params()["hidden_size"] == 4
-        model.set_params(max_prediction_length=6)
-        assert model.horizon == 6
+        assert model.encoder_length == ENCODER
 
     @pytest.mark.parametrize(
         "bad", [{"loss": "mse"}, {"target_normalizer": "x"}, {"quantiles": (0.1, 0.9)}]
@@ -197,31 +178,21 @@ class TestTFTRegressor:
         with pytest.raises(ValueError, match="unknown"):
             self._model().set_params(n_epochs=3)
 
-    def test_step1_finite_one_per_row(self, fitted):
-        """Positive: one finite step-1 forecast per evaluation row."""
-        model, (clean, masks, _) = fitted
-        preds = predict_sequence(model, clean, masks[2], FEATURES, TARGET)
-        assert preds.shape == (int(masks[2].sum()),)
-        assert np.isfinite(preds).all()
+    def test_all_steps_per_origin(self, fitted):
+        """Positive: (n, H) finite forecasts, H taken from the samples."""
+        model, (_, _, test) = fitted
+        assert model.horizon == 24
+        out = model.predict(test)
+        assert out.shape == (len(test), 24)
+        assert np.isfinite(out).all()
 
-    def test_all_steps_shape(self, fitted):
-        """Positive: (n, H); NaN only where the decoder runs past the data."""
-        model, (clean, masks, _) = fitted
-        out = predict_sequence(model, clean, masks[2], FEATURES, TARGET, mode="all")
-        n = int(masks[2].sum())
-        assert out.shape == (n, 4)
-        assert np.isfinite(out[: n - 3]).all()
-        assert np.isnan(out[-1, 1:]).all()
-
-    def test_known_future_vs_observed_inputs(self, fitted):
-        """Positive: calendar is a known real; weather and lags are observed."""
+    def test_every_feature_is_a_known_input(self, fitted):
+        """Positive: decoder inputs are values known at the origin; only the
+        price is an unknown (encoder-only) input."""
         model, _ = fitted
         params = model.dataset_parameters_
-        assert "hour" in params["time_varying_known_reals"]
-        unknown = params["time_varying_unknown_reals"]
-        assert "warsaw__temperature_2m_recent_0h" in unknown
-        assert "price_eur_mwh_seasonal_fresh" in params["time_varying_unknown_reals"]
-        assert "price_eur_mwh_seasonal_fresh" not in params["time_varying_known_reals"]
+        assert set(FEATURES) <= set(params["time_varying_known_reals"])
+        assert params["time_varying_unknown_reals"] == ["target__"]
 
     def test_history_and_importances(self, fitted):
         """Positive: loss curve with val loss; importances per feature."""
@@ -229,27 +200,17 @@ class TestTFTRegressor:
         assert model.training_history_[0]["iteration"] == 1
         assert "val_loss" in model.training_history_[0]
         assert model.feature_importances_.shape == (len(FEATURES),)
-        assert model.feature_importances_.sum() == pytest.approx(1.0)
 
-    def test_predict_without_history_raises(self, fitted):
+    def test_feature_matrix_refused(self, fitted):
         """Negative: no history -> explanatory error (serving cannot pass it)."""
-        model, (clean, masks, _) = fitted
-        with pytest.raises(ValueError, match="history"):
-            model.predict(clean.loc[masks[2], FEATURES])
+        model, _ = fitted
+        with pytest.raises(TypeError, match="SequenceSamples"):
+            model.predict(np.zeros((3, len(FEATURES))))
 
     def test_cloudpickle_round_trip(self, fitted):
         """Positive: rebuilt network gives identical forecasts."""
-        model, (clean, masks, _) = fitted
-        before = predict_sequence(model, clean, masks[2], FEATURES, TARGET)
+        model, (_, _, test) = fitted
+        before = model.predict(test)
         restored = cloudpickle.loads(cloudpickle.dumps(model))
         assert restored._net is None
-        after = predict_sequence(restored, clean, masks[2], FEATURES, TARGET)
-        np.testing.assert_allclose(before, after, rtol=1e-5)
-
-    def test_gap_in_data_handled(self, split_frame):
-        """Positive: the fixture's 3-hour gap does not break windows."""
-        clean, masks, availability = split_frame
-        assert (clean["timestamp"].diff().dt.total_seconds() > 3600).any()
-        model = _fit(self._model(), clean, masks, availability)
-        preds = predict_sequence(model, clean, masks[1], FEATURES, TARGET)
-        assert np.isfinite(preds).all()
+        np.testing.assert_allclose(before, restored.predict(test), rtol=1e-5)

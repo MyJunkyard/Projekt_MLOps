@@ -1,42 +1,82 @@
 """training/sequence.py — The sequence-model contract (LSTM, TFT).
 
-Sequence models differ from tabular regressors in three ways the pipeline
-must accommodate:
+Sequence models forecast every step of an origin from the **history before
+it**. On the day-ahead superset that history is a run of earlier superset
+rows, and an origin's sample has three parts (:class:`SequenceSamples`):
 
-1. They need **time structure** (timestamps, to build a time index across
-   the gaps left by NaN-row drops) and **feature roles** (known-future vs
-   observed-only inputs, from each column's registered availability —
-   ``common/families.py``).
-2. They need **history at predict time**: the rows before the evaluation
-   window feed the encoder. A bare ``predict(X)`` (pyfunc, serving) has none,
-   so it fails loudly instead of returning a silent garbage forecast.
-3. Some (the TFT) are **natively multi-horizon**: one forward pass emits all
-   H steps (``temporal.strategy: native``).
+- **encoder** — the ``L`` superset rows before the origin's first period (on
+  the 24-slot grid at hourly resolution: the last ``L`` hours up to 23:00 of
+  the day before). Each row carries its own features (known at its own,
+  earlier origin) and its target. Every price before the origin's day is
+  published at the origin; a load-weighted daily/weekly target is masked for
+  the periods whose load is not yet published (``common.clock.fresh_lag``).
+- **decoder** — the features of the H steps as known at the origin, exactly
+  the ``(origin, step)`` rows of ``training.horizon``.
+- **targets** — the H target values.
 
-The pipeline recognises them by capability probe (``docs/contracts.md``:
-duck typing only as a capability probe): ``requires_context`` and
-``native_horizon`` class flags. This module imports no torch so the training
+Missing encoder values (data gaps, the start of the data, masked targets) are
+forward-filled within the sample, then back-filled; a column with no value at
+all is left to the wrapper's scaling (zero = mean).
+
+The pipeline recognises sequence models by capability probe
+(``docs/contracts.md``: duck typing only as a capability probe):
+``requires_context`` and ``native_horizon`` class flags. They run under
+``temporal.strategy: native``. This module imports no torch so the training
 package stays importable without the ``[deep]`` extra.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from typing import Any, Literal, Protocol, runtime_checkable
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
 import pandas as pd
 
+from src.common.clock import (
+    DAYS_PER_PERIOD,
+    DELIVERY_DATE_COL,
+    SLOT_COL,
+    SLOTS_PER_DAY,
+    fresh_lag,
+)
 from src.common.schema import FeatureSchema
 
-#: Known-future inputs are the columns whose availability is ``known_future``
-#: (calendar, horizon step) or ``forecastable`` (weather: in training the
-#: archive actuals stand in for the forecast). Everything ``observed`` (target
-#: history, lagged load/generation/flows) feeds the encoder only
-#: (``common.families.is_known_future``).
-#: TODO: Stage 5 - feed forecast weather at serving (docs/bugfix_tft_plan.md).
+if TYPE_CHECKING:
+    from src.training.loader import HorizonBundle
 
-PredictMode = Literal["step1", "all"]
+
+@dataclass(frozen=True)
+class SequenceSamples:
+    """One sample per forecast origin.
+
+    Attributes:
+        encoder: ``(n, L, F)`` features of the ``L`` rows before each origin.
+        encoder_y: ``(n, L)`` their targets (as known at the origin).
+        decoder: ``(n, H, F)`` features of each step, as known at the origin.
+        y: ``(n, H)`` targets of the steps.
+        feature_names: The ``F`` feature names.
+    """
+
+    encoder: np.ndarray
+    encoder_y: np.ndarray
+    decoder: np.ndarray
+    y: np.ndarray
+    feature_names: list[str]
+
+    def __len__(self) -> int:
+        return int(self.encoder.shape[0])
+
+    @property
+    def encoder_length(self) -> int:
+        """Encoder length ``L``."""
+        return int(self.encoder.shape[1])
+
+    @property
+    def horizon(self) -> int:
+        """Number of steps H."""
+        return int(self.decoder.shape[1])
 
 
 @runtime_checkable
@@ -44,42 +84,23 @@ class SequenceForecaster(Protocol):
     """Interface of the sequence wrappers (``training.wrappers``).
 
     Attributes:
-        requires_context: Always ``True`` — predict needs history.
-        native_horizon: ``True`` when one forward pass emits all H steps.
+        requires_context: Always ``True`` — predict needs the history.
+        native_horizon: Always ``True`` — one forward pass emits all H steps.
+        encoder_length: Encoder length ``L`` the samples are built with.
     """
 
     requires_context: bool
     native_horizon: bool
+    encoder_length: int
 
     def fit(
-        self,
-        X: pd.DataFrame,
-        y: pd.Series | np.ndarray,
-        *,
-        timestamps: pd.Series,
-        feature_availability: Mapping[str, str],
-        X_val: pd.DataFrame | None = None,
-        y_val: pd.Series | np.ndarray | None = None,
-        val_timestamps: pd.Series | None = None,
+        self, train: SequenceSamples, val: SequenceSamples | None = None
     ) -> Any:
-        """Fit on contiguous-in-time rows (gaps allowed), validate on val."""
+        """Fit on the train samples; early-stop on the val samples."""
         ...
 
-    def predict(
-        self,
-        X: pd.DataFrame,
-        *,
-        timestamps: pd.Series | None = None,
-        history: pd.DataFrame | None = None,
-        y: pd.Series | np.ndarray | None = None,
-        mode: PredictMode = "step1",
-    ) -> np.ndarray:
-        """Predict the eval rows given the preceding history.
-
-        ``mode="step1"`` returns ``(n,)`` — the one-step forecast for every
-        eval row (finite for every row). ``mode="all"`` returns ``(n, H)`` —
-        row i holds steps 1..H from origin i (NaN where unavailable).
-        """
+    def predict(self, samples: SequenceSamples) -> np.ndarray:
+        """``(n, H)`` forecasts, one row per sample."""
         ...
 
 
@@ -106,70 +127,79 @@ def feature_availability(
     }
 
 
-def history_before(
-    clean: pd.DataFrame,
-    eval_mask: np.ndarray,
-    feature_cols: Sequence[str],
-    target_col: str,
-    n_rows: int | None = None,
-) -> pd.DataFrame:
-    """The rows preceding the evaluation window (encoder history).
+def _fill_along_time(values: np.ndarray) -> np.ndarray:
+    """Forward-, then back-fill NaN along axis 1 of ``(n, L[, F])``."""
+    if not np.isnan(values).any():
+        return values
+    shape = values.shape
+    flat = values.reshape(shape[0], shape[1], -1)
+    out = np.empty_like(flat)
+    for i in range(shape[0]):
+        frame = pd.DataFrame(flat[i])
+        out[i] = frame.ffill().bfill().to_numpy()
+    return out.reshape(shape)
+
+
+def build_sequence_samples(
+    bundle: HorizonBundle, split: int, encoder_length: int, target_col: str
+) -> SequenceSamples:
+    """The sequence samples of one split's valid origins.
 
     Args:
-        clean: The per-selection clean frame (all splits, time-ordered).
-        eval_mask: Boolean mask of the evaluation rows over ``clean``.
-        feature_cols: Model input columns.
-        target_col: Target column (history carries actuals).
-        n_rows: Keep only the last ``n_rows`` history rows (``None`` = all).
+        bundle: The horizon bundle (superset, origins, per-step features).
+        split: 0 train, 1 val, 2 test.
+        encoder_length: Encoder length ``L`` in superset rows.
+        target_col: The target column.
 
     Returns:
-        ``timestamp`` + features + target of the rows strictly before the
-        first evaluation timestamp.
+        The :class:`SequenceSamples` (rows aligned with ``bundle.parts[split]``).
+
+    Raises:
+        ValueError: If ``encoder_length`` < 1.
     """
-    columns = ["timestamp", *feature_cols, target_col]
-    eval_ts = clean.loc[np.asarray(eval_mask), "timestamp"]
-    if eval_ts.empty:
-        return clean.iloc[0:0][columns]
-    before = clean[clean["timestamp"] < eval_ts.min()][columns]
-    if n_rows is not None:
-        before = before.tail(n_rows)
-    return before.reset_index(drop=True)
+    if encoder_length < 1:
+        raise ValueError(f"encoder_length must be >= 1, got {encoder_length}")
+    part = bundle.parts[split]
+    layout = bundle.layout
+    feature_cols = bundle.feature_cols
+    slots_per_period = SLOTS_PER_DAY if layout.resolution == "hourly" else 1
+    period = pd.Timedelta(days=DAYS_PER_PERIOD[layout.resolution])
 
+    # The full period grid: every period from the first to the last, every slot.
+    keyed = bundle.frame.set_index([DELIVERY_DATE_COL, SLOT_COL]).sort_index()
+    dates = pd.DatetimeIndex(keyed.index.get_level_values(0).unique())
+    all_dates = pd.date_range(dates.min(), dates.max(), freq=period)
+    grid_keys = pd.MultiIndex.from_product(
+        [all_dates, range(slots_per_period)], names=[DELIVERY_DATE_COL, SLOT_COL]
+    )
+    grid = keyed.reindex(grid_keys)
+    grid_X = grid[feature_cols].to_numpy(dtype=float)
+    grid_y = grid[target_col].to_numpy(dtype=float)
+    grid_slots = np.tile(np.arange(slots_per_period), len(all_dates))
 
-def predict_sequence(
-    model: Any,
-    clean: pd.DataFrame,
-    eval_mask: np.ndarray,
-    feature_cols: Sequence[str],
-    target_col: str,
-    mode: PredictMode = "step1",
-) -> np.ndarray:
-    """Predict a context-requiring model on one split of the clean frame.
+    origins = pd.DatetimeIndex(part.origin_dates)
+    first_rows = all_dates.get_indexer(origins) * slots_per_period
+    offsets = np.arange(-encoder_length, 0)
+    positions = first_rows[:, None] + offsets[None, :]
+    inside = positions >= 0
+    safe = np.where(inside, positions, 0)
 
-    History = every clean row before the split; the eval rows' own actuals
-    are passed too, because the encoder of origin ``t + k`` legitimately sees
-    actuals up to ``t + k - 1`` (rolling-origin evaluation).
+    encoder = np.where(inside[..., None], grid_X[safe], np.nan)
+    encoder_y = np.where(inside, grid_y[safe], np.nan)
 
-    Args:
-        model: A :class:`SequenceForecaster`.
-        clean: The clean frame.
-        eval_mask: Boolean mask of the split's rows over ``clean``.
-        feature_cols: Model input columns.
-        target_col: Target column.
-        mode: ``"step1"`` → ``(n,)``; ``"all"`` → ``(n, H)``.
+    # Targets not yet known at the origin (a load-weighted period target whose
+    # load is published after the cutoff) are masked before filling.
+    periods_back = -(offsets // slots_per_period)  # 1 for the last period
+    known_lag = fresh_lag(layout.resolution, grid_slots[safe], bundle.target_lag)
+    encoder_y = np.where(periods_back[None, :] >= known_lag, encoder_y, np.nan)
 
-    Returns:
-        The predictions, one row per eval row.
-    """
-    eval_rows = clean.loc[np.asarray(eval_mask)]
-    history = history_before(clean, eval_mask, feature_cols, target_col)
-    return np.asarray(
-        model.predict(
-            eval_rows[list(feature_cols)],
-            timestamps=eval_rows["timestamp"],
-            history=history,
-            y=eval_rows[target_col].to_numpy(),
-            mode=mode,
-        ),
-        dtype=float,
+    decoder = np.stack(
+        [X.to_numpy(dtype=float) for X in part.X_steps], axis=1
+    ) if part.X_steps else np.empty((len(part), 0, len(feature_cols)))
+    return SequenceSamples(
+        encoder=_fill_along_time(encoder),
+        encoder_y=_fill_along_time(encoder_y),
+        decoder=decoder,
+        y=part.Y.to_numpy(dtype=float),
+        feature_names=list(feature_cols),
     )

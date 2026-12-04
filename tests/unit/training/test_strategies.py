@@ -60,13 +60,62 @@ def _bundle(cfg, sample_superset_frame):
     return build_horizon_bundle(frame, FEATURES, schema.subset(FEATURES), cfg)
 
 
-class TestMainNative:
-    """``native`` is not wired to the day-ahead slot grid."""
+class FakeNative:
+    """Natively multi-horizon sequence model: forecasts the last encoder price."""
 
-    def test_native_not_available(self, sample_superset_frame):
-        """Negative: a clear error instead of a leaky sequence forecast."""
+    requires_context = True
+    native_horizon = True
+    encoder_length = 24
+
+    def fit(self, train, val=None):
+        self.train, self.val = train, val
+        self.training_history_ = [{"iteration": 1, "loss": 1.0, "val_loss": 1.1}]
+        return self
+
+    def predict(self, samples):
+        last = samples.encoder_y[:, -1]
+        return np.repeat(last[:, None], samples.horizon, axis=1)
+
+
+class TestMainNative:
+    """``native``: the model decodes all H steps; pipeline scores each."""
+
+    @mock.patch("src.training.main.log_to_mlflow", return_value="run-native")
+    @mock.patch("src.training.main.load_model")
+    def test_native_runs_and_scores_every_step(
+        self, mock_load_model, mock_log, sample_superset_frame
+    ):
+        """Positive: per-origin samples, per-step metrics, context tags."""
+        cfg = _cfg(strategy="native", horizon=48, model_type="tft")
+        model = FakeNative()
+        mock_load_model.return_value = (model, FitOptions())
+        bundle = _bundle(cfg, sample_superset_frame)
+
+        outcome = train_mod._run_native(cfg, bundle, naive_period=7)
+
+        assert outcome.run_id == "run-native"
+        assert len(model.train) == len(bundle.parts[0])
+        assert model.train.encoder.shape[1:] == (24, len(FEATURES))
+        assert model.val.decoder.shape[1] == 48
+        assert {"mae_h1", "mae_h48", "mae_h_mean"} <= set(outcome.metrics)
+        kwargs = mock_log.call_args.kwargs
+        assert kwargs["model_tags"] == {
+            "requires_context": "true",
+            "output_horizon": "48",
+        }
+        assert len(kwargs["predictions"]) == 48 * len(bundle.parts[1])
+        assert kwargs["training_history"][0]["val_loss"] == 1.1
+
+    @mock.patch("src.training.main.load_model")
+    def test_native_refuses_tabular_model(
+        self, mock_load_model, sample_superset_frame
+    ):
+        """Negative: native needs a natively multi-horizon model."""
+        from sklearn.dummy import DummyRegressor
+
         cfg = _cfg(strategy="native", horizon=24)
-        with pytest.raises(NotImplementedError, match="day-ahead"):
+        mock_load_model.return_value = (DummyRegressor(), FitOptions())
+        with pytest.raises(ValueError, match="natively multi-horizon"):
             train_mod._run_native(cfg, _bundle(cfg, sample_superset_frame), 7)
 
 
@@ -171,7 +220,7 @@ class TestRunName:
 
     @pytest.mark.parametrize(
         ("strategy", "expected"),
-        [("single_step", "tft-single_step"), ("shared", "tft-shared-h24")],
+        [("single_step", "tft-single_step"), ("native", "tft-native-h24")],
     )
     def test_names(self, strategy, expected):
         cfg = _cfg(strategy=strategy, horizon=24, model_type="tft")
@@ -186,3 +235,32 @@ class TestHourlyHorizonValidation:
 
     def test_single_step_ignores_horizon(self):
         assert _cfg(strategy="single_step", horizon=6).temporal.horizon == 6
+
+
+@pytest.mark.deep
+class TestNativeWithRealTFT:
+    """``native`` runner end-to-end with the real TFT (needs ``[deep]``)."""
+
+    @mock.patch("src.training.main.log_to_mlflow", return_value="run-tft")
+    @mock.patch("src.training.main.load_model")
+    def test_real_tft_scores_every_step(
+        self, mock_load_model, mock_log, sample_superset_frame
+    ):
+        """Positive: finite per-step metrics + context/horizon model tags."""
+        pytest.importorskip("pytorch_forecasting")
+        from src.training.wrappers.tft import TFTRegressor
+
+        cfg = _cfg(strategy="native", horizon=24, model_type="tft")
+        model = TFTRegressor(
+            max_encoder_length=48, hidden_size=4, attention_head_size=1,
+            hidden_continuous_size=4, max_epochs=1, limit_train_batches=2,
+        )
+        mock_load_model.return_value = (model, FitOptions())
+
+        outcome = train_mod._run_native(
+            cfg, _bundle(cfg, sample_superset_frame), naive_period=7
+        )
+
+        assert model.horizon == 24
+        assert np.isfinite([outcome.metrics[f"mae_h{h}"] for h in (1, 24)]).all()
+        assert mock_log.call_args.kwargs["model_tags"]["output_horizon"] == "24"

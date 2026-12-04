@@ -1,24 +1,19 @@
 """training/wrappers/lstm.py — ``LSTMRegressor`` (EXP-020), a sequence model.
 
-A many-to-one LSTM: the window of the last ``sequence_length`` feature rows
-ending at ``t`` predicts the target at ``t`` (the features of row ``t`` are
-already lagged, so the window only holds information known at forecast
-time). Implements the ``training.sequence.SequenceForecaster`` contract
-(``requires_context = True``, ``native_horizon = False``): it runs under
-``temporal.strategy: single_step`` and needs the preceding rows as history
-at predict time.
+A natively multi-horizon encoder–head network on the per-origin samples of
+``training.sequence``:
 
-Behaviour:
+- an LSTM reads the ``sequence_length`` superset rows before the origin
+  (their features and their targets, all known at the origin);
+- a shared head maps the LSTM's last hidden state together with each step's
+  own features (known at the origin: calendar of the target hour, the
+  origin's latest values) to that step's forecast, so one forward pass emits
+  all H steps (``temporal.strategy: native``).
 
-- the Lightning module uses ``lightning.pytorch`` (what the ``[deep]`` extra
-  installs);
-- the preceding rows (``history``) warm the windows up, so every row gets a
-  finite prediction (sklearn metrics and JSON serving reject NaN);
-- windows live on a regular time grid, so they never silently span rows
-  dropped by the NaN policy (short gaps forward-filled, the rest zero =
-  mean);
-- features and target are scaled; training tracks a validation loss with
-  early stopping.
+Features and target are standardised with the training statistics (missing
+values become the mean); training tracks a validation loss with early
+stopping and restores the best epoch's weights. Implements the
+``training.sequence.SequenceForecaster`` contract.
 
 Requires the ``[deep]`` extra; imported lazily by ``training.wrappers``.
 """
@@ -28,47 +23,50 @@ from __future__ import annotations
 import copy
 import io
 import logging
-from collections.abc import Mapping
 from typing import Any
 
 import lightning.pytorch as pl
 import numpy as np
-import numpy.typing as npt
-import pandas as pd
 import torch
 from lightning.pytorch.callbacks import Callback, EarlyStopping
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
+from src.training.sequence import SequenceSamples
+
 MODULE_LOGGER_NAME = "src.training.wrappers.lstm"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
-_HISTORY_MISSING = (
-    "LSTMRegressor.predict needs the preceding rows as `history` (a sequence "
-    "model's window reaches into the past). The pipeline passes it via "
-    "training.sequence.predict_sequence; serving cannot (planned for Stage 5)."
-)
-
 
 class _LSTMNet(nn.Module):
-    """LSTM over the window, linear head on the last hidden state."""
+    """LSTM over the encoder; shared head over (hidden state, step features)."""
 
     def __init__(
-        self, input_size: int, hidden_size: int, num_layers: int, dropout: float
+        self,
+        n_features: int,
+        hidden_size: int,
+        num_layers: int,
+        dropout: float,
     ) -> None:
         super().__init__()
         self.lstm = nn.LSTM(
-            input_size=input_size,
+            input_size=n_features + 1,
             hidden_size=hidden_size,
             num_layers=num_layers,
             dropout=dropout if num_layers > 1 else 0.0,
             batch_first=True,
         )
-        self.head = nn.Linear(hidden_size, 1)
+        self.head = nn.Sequential(
+            nn.Linear(hidden_size + n_features, hidden_size),
+            nn.ReLU(),
+            nn.Linear(hidden_size, 1),
+        )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out, _ = self.lstm(x)
-        return self.head(out[:, -1, :]).squeeze(-1)
+    def forward(self, encoder: torch.Tensor, decoder: torch.Tensor) -> torch.Tensor:
+        """``encoder (B, L, F+1)``, ``decoder (B, H, F)`` → ``(B, H)``."""
+        _, (hidden, _) = self.lstm(encoder)
+        last = hidden[-1].unsqueeze(1).expand(-1, decoder.shape[1], -1)
+        return self.head(torch.cat([last, decoder], dim=-1)).squeeze(-1)
 
 
 class _LitLSTM(pl.LightningModule):
@@ -80,18 +78,18 @@ class _LitLSTM(pl.LightningModule):
         self.learning_rate = learning_rate
         self.loss_fn = nn.MSELoss()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+    def forward(self, encoder: torch.Tensor, decoder: torch.Tensor) -> torch.Tensor:
+        return self.net(encoder, decoder)
 
     def training_step(self, batch, batch_idx) -> torch.Tensor:
-        x, y = batch
-        loss = self.loss_fn(self(x), y)
+        encoder, decoder, y = batch
+        loss = self.loss_fn(self(encoder, decoder), y)
         self.log("train_loss", loss, on_step=False, on_epoch=True)
         return loss
 
     def validation_step(self, batch, batch_idx) -> torch.Tensor:
-        x, y = batch
-        loss = self.loss_fn(self(x), y)
+        encoder, decoder, y = batch
+        loss = self.loss_fn(self(encoder, decoder), y)
         self.log("val_loss", loss, on_step=False, on_epoch=True)
         return loss
 
@@ -120,30 +118,25 @@ class _HistoryCallback(Callback):
             self.best_state = copy.deepcopy(pl_module.state_dict())
 
 
-def _to_numpy(values: Any) -> np.ndarray:
-    return np.asarray(values, dtype=np.float32)
-
-
 class LSTMRegressor:
-    """LSTM sequence regressor with a ``SequenceForecaster`` interface.
+    """LSTM encoder + step head with a ``SequenceForecaster`` interface.
 
     Args:
         hidden_size: LSTM hidden units.
         num_layers: Stacked LSTM layers.
         dropout: Dropout between LSTM layers (ignored for one layer).
-        sequence_length: Window length in native steps.
+        sequence_length: Encoder length in superset rows (hours at hourly
+            resolution).
         batch_size: Training batch size.
         learning_rate: Adam learning rate.
         max_epochs: Maximum training epochs.
         early_stopping_patience: Epochs without val-loss improvement before
             stopping (only with a validation split).
-        max_fill_steps: Gaps up to this many steps are forward-filled on the
-            time grid; longer gaps stay empty (zero = mean after scaling).
         random_state: Seed for weights and batching.
     """
 
     requires_context = True
-    native_horizon = False
+    native_horizon = True
 
     def __init__(
         self,
@@ -155,7 +148,6 @@ class LSTMRegressor:
         learning_rate: float = 0.001,
         max_epochs: int = 10,
         early_stopping_patience: int = 5,
-        max_fill_steps: int = 2,
         random_state: int = 42,
     ) -> None:
         self.hidden_size = hidden_size
@@ -166,12 +158,18 @@ class LSTMRegressor:
         self.learning_rate = learning_rate
         self.max_epochs = max_epochs
         self.early_stopping_patience = early_stopping_patience
-        self.max_fill_steps = max_fill_steps
         self.random_state = random_state
         self.n_features_in_: int | None = None
+        self.horizon_: int | None = None
+        self.feature_names_: list[str] = []
         self.training_history_: list[dict[str, float]] = []
         self._net: _LSTMNet | None = None
         self._state_bytes: bytes | None = None
+
+    @property
+    def encoder_length(self) -> int:
+        """Encoder length the samples are built with."""
+        return int(self.sequence_length)
 
     # -- sklearn-style params ------------------------------------------------
 
@@ -182,7 +180,7 @@ class LSTMRegressor:
             for name in (
                 "hidden_size", "num_layers", "dropout", "sequence_length",
                 "batch_size", "learning_rate", "max_epochs",
-                "early_stopping_patience", "max_fill_steps", "random_state",
+                "early_stopping_patience", "random_state",
             )
         }
 
@@ -192,96 +190,70 @@ class LSTMRegressor:
             setattr(self, name, value)
         return self
 
-    # -- time grid -------------------------------------------------------------
+    # -- scaling -------------------------------------------------------------
 
-    def _time_index(self, timestamps: pd.Series | None, n_rows: int) -> np.ndarray:
-        """Integer step index of each row (consecutive when no timestamps)."""
-        if timestamps is None:
-            return np.arange(n_rows)
-        ts = pd.Series(pd.to_datetime(timestamps)).reset_index(drop=True)
-        return ((ts - self.ts0_) / self.step_).round().astype(int).to_numpy()
+    def _tensors(
+        self, samples: SequenceSamples, with_target: bool
+    ) -> tuple[torch.Tensor, ...]:
+        """Scaled ``(encoder, decoder[, y])`` tensors; NaN becomes the mean."""
+        enc_X = (samples.encoder - self.x_mean_) / self.x_std_
+        enc_y = (samples.encoder_y - self.y_mean_) / self.y_std_
+        encoder = np.concatenate([enc_X, enc_y[..., None]], axis=-1)
+        decoder = (samples.decoder - self.x_mean_) / self.x_std_
+        arrays = [np.nan_to_num(encoder), np.nan_to_num(decoder)]
+        if with_target:
+            arrays.append((samples.y - self.y_mean_) / self.y_std_)
+        return tuple(torch.from_numpy(a.astype(np.float32)) for a in arrays)
 
-    def _grid(self, X: np.ndarray, idx: np.ndarray) -> tuple[np.ndarray, int]:
-        """Scaled features on a regular grid; returns ``(grid, first_idx)``."""
-        first = int(idx.min())
-        frame = pd.DataFrame(
-            (X - self.x_mean_) / self.x_std_, index=idx - first
-        )
-        frame = frame[~frame.index.duplicated(keep="last")]
-        frame = frame.reindex(range(int(idx.max()) - first + 1))
-        frame = frame.ffill(limit=self.max_fill_steps).fillna(0.0)
-        return frame.to_numpy(dtype=np.float32), first
-
-    def _windows(self, grid: np.ndarray, ends: np.ndarray) -> np.ndarray:
-        """``(len(ends), seq_len, n_features)`` windows ending at ``ends``.
-
-        Positions before the grid start are zero (the scaled mean).
-        """
-        seq = self.sequence_length
-        padded = np.vstack(
-            [np.zeros((seq - 1, grid.shape[1]), dtype=np.float32), grid]
-        )
-        return np.stack([padded[end : end + seq] for end in ends])
-
-    # -- fit / predict -----------------------------------------------------------
+    # -- fit / predict -------------------------------------------------------
 
     def fit(
-        self,
-        X: npt.ArrayLike,
-        y: npt.ArrayLike,
-        *,
-        timestamps: pd.Series | None = None,
-        feature_availability: Mapping[str, str] | None = None,
-        X_val: npt.ArrayLike | None = None,
-        y_val: npt.ArrayLike | None = None,
-        val_timestamps: pd.Series | None = None,
+        self, train: SequenceSamples, val: SequenceSamples | None = None
     ) -> LSTMRegressor:
-        """Fit on (possibly gapped) rows; early-stop on the val split.
+        """Fit on the train samples; early-stop on the val samples.
 
         Args:
-            X: Training features, time-ordered.
-            y: Training target.
-            timestamps: Row timestamps (``None`` = consecutive steps).
-            feature_availability: Unused (the LSTM treats all inputs alike).
-            X_val: Validation features (enables val loss + early stopping).
-            y_val: Validation target.
-            val_timestamps: Validation timestamps.
+            train: Training samples (one per origin).
+            val: Validation samples (enables val loss + early stopping).
 
         Returns:
             ``self``.
 
         Raises:
-            ValueError: If there are fewer rows than ``sequence_length``.
+            ValueError: If there are no training samples, or their encoder
+                length differs from ``sequence_length``.
         """
-        X_arr, y_arr = _to_numpy(X), _to_numpy(y).ravel()
-        if len(X_arr) < self.sequence_length:
+        if len(train) == 0:
+            raise ValueError("LSTMRegressor: no training samples")
+        if train.encoder_length != self.sequence_length:
             raise ValueError(
-                f"LSTMRegressor: not enough rows for sequence_length="
-                f"{self.sequence_length} (got {len(X_arr)} rows)"
+                f"LSTMRegressor: samples have encoder length "
+                f"{train.encoder_length}, expected {self.sequence_length}"
             )
         pl.seed_everything(self.random_state, workers=True, verbose=False)
-        self.n_features_in_ = X_arr.shape[1]
-        if timestamps is not None:
-            ts = pd.Series(pd.to_datetime(timestamps)).reset_index(drop=True)
-            diffs = ts.diff().dropna()
-            self.step_ = diffs.median() if len(diffs) else pd.Timedelta(hours=1)
-            self.ts0_ = ts.iloc[0]
-        else:
-            self.step_, self.ts0_ = None, None
-        self.x_mean_ = X_arr.mean(axis=0)
-        self.x_std_ = np.where(X_arr.std(axis=0) > 0, X_arr.std(axis=0), 1.0)
-        self.y_mean_ = float(y_arr.mean())
-        self.y_std_ = float(y_arr.std()) or 1.0
+        self.feature_names_ = list(train.feature_names)
+        self.n_features_in_ = len(self.feature_names_)
+        self.horizon_ = train.horizon
+        stacked = np.concatenate(
+            [train.encoder.reshape(-1, self.n_features_in_),
+             train.decoder.reshape(-1, self.n_features_in_)]
+        )
+        self.x_mean_ = np.nan_to_num(np.nanmean(stacked, axis=0))
+        std = np.nan_to_num(np.nanstd(stacked, axis=0))
+        self.x_std_ = np.where(std > 0, std, 1.0)
+        self.y_mean_ = float(np.nanmean(train.y))
+        self.y_std_ = float(np.nanstd(train.y)) or 1.0
 
-        train_loader = self._loader(X_arr, y_arr, timestamps, None, shuffle=True)
+        train_loader = DataLoader(
+            TensorDataset(*self._tensors(train, with_target=True)),
+            batch_size=self.batch_size,
+            shuffle=True,
+        )
         val_loader = None
-        if X_val is not None and y_val is not None and len(_to_numpy(y_val)):
-            val_loader = self._loader(
-                np.vstack([X_arr, _to_numpy(X_val)]),
-                np.concatenate([y_arr, _to_numpy(y_val).ravel()]),
-                None if timestamps is None
-                else pd.concat([pd.Series(timestamps), pd.Series(val_timestamps)]),
-                eval_from=len(X_arr),
+        if val is not None and len(val):
+            val_loader = DataLoader(
+                TensorDataset(*self._tensors(val, with_target=True)),
+                batch_size=self.batch_size,
                 shuffle=False,
             )
 
@@ -310,88 +282,34 @@ class LSTMRegressor:
             lit.load_state_dict(history.best_state)
         self.training_history_ = history.history
         logger.info(
-            "LSTMRegressor fit: %d epoch(s), best loss %.4f",
+            "LSTMRegressor fit: %d epoch(s), H=%d, best loss %.4f",
             len(history.history),
+            self.horizon_,
             history.best_loss,
         )
         return self
 
-    def _loader(
-        self,
-        X: np.ndarray,
-        y: np.ndarray,
-        timestamps: pd.Series | None,
-        eval_from: int | None,
-        shuffle: bool,
-    ) -> DataLoader:
-        """Windows ending at each row (from ``eval_from`` on) with their target."""
-        idx = self._time_index(timestamps, len(X))
-        grid, first = self._grid(X, idx)
-        rows = np.arange(len(X)) if eval_from is None else np.arange(eval_from, len(X))
-        ends = idx[rows] - first
-        xs = torch.from_numpy(self._windows(grid, ends))
-        scaled_y = ((y[rows] - self.y_mean_) / self.y_std_).astype(np.float32)
-        ys = torch.from_numpy(scaled_y)
-        return DataLoader(
-            TensorDataset(xs, ys), batch_size=self.batch_size, shuffle=shuffle
-        )
-
-    def predict(
-        self,
-        X: npt.ArrayLike,
-        *,
-        timestamps: pd.Series | None = None,
-        history: pd.DataFrame | None = None,
-        y: npt.ArrayLike | None = None,
-        mode: str = "step1",
-    ) -> np.ndarray:
-        """One finite prediction per row, windows warmed up by ``history``.
-
-        Args:
-            X: Evaluation features (time-ordered).
-            timestamps: Their timestamps (``None`` = consecutive after history).
-            history: Preceding rows (``timestamp`` + the feature columns, any
-                extra columns ignored). An empty frame is allowed; ``None``
-                raises — see the module docstring.
-            y: Unused (the LSTM reads features only).
-            mode: Only ``"step1"`` (the LSTM is single-step).
-
-        Returns:
-            ``(n_samples,)`` predictions.
+    def predict(self, samples: SequenceSamples) -> np.ndarray:
+        """``(n, H)`` forecasts, one row per sample.
 
         Raises:
             RuntimeError: Before ``fit``.
-            ValueError: Without ``history`` or with ``mode != "step1"``.
+            TypeError: If called with a feature matrix instead of samples
+                (the model needs the history before each origin).
         """
         if self.n_features_in_ is None:
             raise RuntimeError("LSTMRegressor must be fit before predict")
-        if history is None:
-            raise ValueError(_HISTORY_MISSING)
-        if mode != "step1":
-            raise ValueError("LSTMRegressor is single-step: use mode='step1'")
-        X_arr = _to_numpy(X)
-        feature_cols = list(X.columns) if isinstance(X, pd.DataFrame) else None
-        hist_X = (
-            _to_numpy(history[feature_cols])
-            if feature_cols is not None and len(history)
-            else np.empty((0, X_arr.shape[1]), dtype=np.float32)
-        )
-        all_X = np.vstack([hist_X, X_arr])
-        all_ts = None
-        if timestamps is not None and self.step_ is not None:
-            hist_ts = (
-                history["timestamp"] if len(history) else pd.Series([], dtype=object)
+        # TODO: Stage 5 - serve sequence models with history context.
+        if not isinstance(samples, SequenceSamples):
+            raise TypeError(
+                "LSTMRegressor.predict needs SequenceSamples (the history "
+                "before each origin); /predict cannot provide it yet"
             )
-            all_ts = pd.concat(
-                [pd.Series(hist_ts), pd.Series(timestamps)], ignore_index=True
-            )
-        idx = self._time_index(all_ts, len(all_X))
-        grid, first = self._grid(all_X, idx)
-        ends = idx[len(hist_X):] - first
+        encoder, decoder = self._tensors(samples, with_target=False)
         net = self._ensure_net()
         net.eval()
         with torch.no_grad():
-            scaled = net(torch.from_numpy(self._windows(grid, ends))).numpy()
+            scaled = net(encoder, decoder).numpy()
         return scaled.astype(float) * self.y_std_ + self.y_mean_
 
     # -- pickling --------------------------------------------------------------
