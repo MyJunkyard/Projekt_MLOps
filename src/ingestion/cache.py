@@ -164,7 +164,7 @@ class CsvCache:
             The cached frame, clipped to ``[start, end]`` when both are given.
         """
         df = pd.read_csv(self.csv_path(key))
-        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True).dt.as_unit("ns")
         df = df.sort_values("timestamp").reset_index(drop=True)
         if start is not None and end is not None:
             df = clip_to_window(df, start, end)

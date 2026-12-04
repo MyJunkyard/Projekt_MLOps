@@ -246,11 +246,11 @@ def load_raw_data(path: str) -> pd.DataFrame:
 
     Returns:
         A DataFrame with ``timestamp`` parsed as tz-aware UTC datetime
-        (explicitly normalized via ``pd.to_datetime(..., utc=True)``) and
+        (explicitly normalized via ``pd.to_datetime(..., utc=True)``, ns resolution) and
         the remaining columns as written by ingest.
     """
     df = pd.read_csv(path)
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True).dt.as_unit("ns")
     return df
 
 

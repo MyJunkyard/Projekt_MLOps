@@ -337,6 +337,10 @@ The repository deliberately tracks **source** and **templates**, and leaves
 | Caches and build artifacts (`__pycache__/`, `*_cache/`, `.venv/`, `build/`, `dist/`, `*.egg-info/`, `backups/`) | ❌ no | local disk |
 | Docs and notebooks (`docs/`, `notebooks/` scratch) | ❌ no | local disk |
 
+MLflow artifacts are proxied (`mlflow-artifacts:/`): local `make` runs and the
+API container upload and download them through the tracking server, which
+stores them in the `mlartifacts` volume. Nothing is written to a host path.
+
 **Why aren't the data manifests committed?** A manifest is *generated* by
 `make ingest` (it records `downloaded_at`, so it changes on every run) and its
 only consumer is the model it describes. `src/training/registry.py` logs

@@ -34,7 +34,7 @@ def _as_utc_aware(series: pd.Series) -> pd.Series:
     declaration in ``features.main._base_specs``
     (``datetime64[ns, UTC]``).
     """
-    return pd.to_datetime(series, utc=True)
+    return pd.to_datetime(series, utc=True).dt.as_unit("ns")
 
 
 def merge_weather(

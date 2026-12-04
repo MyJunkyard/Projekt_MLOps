@@ -35,11 +35,16 @@ services:
       - secrets/.env
     secrets:
       - postgres_password
+    # Proxied artifacts: experiments get mlflow-artifacts:/ locations, so
+    # clients (host or api container) upload/download through this server
+    # and everything lands in the mlartifacts volume. A plain-path root
+    # would make each client write to its own local /mlartifacts.
     command: >
       sh -c '
         PGPASS=$(cat /run/secrets/postgres_password) &&
         export _MLFLOW_SERVER_FILE_STORE=postgresql://$${POSTGRES_USER}:$$PGPASS@postgres:5432/$${POSTGRES_DB} &&
-        export _MLFLOW_SERVER_ARTIFACT_ROOT=/mlartifacts &&
+        export _MLFLOW_SERVER_ARTIFACT_ROOT=mlflow-artifacts:/ &&
+        export _MLFLOW_SERVER_SERVE_ARTIFACTS=true &&
         export _MLFLOW_SERVER_ARTIFACT_DESTINATION=/mlartifacts &&
         gunicorn -b 0.0.0.0:5000 -w 4 mlflow.server:app
       '

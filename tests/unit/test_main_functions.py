@@ -487,10 +487,7 @@ class TestEvaluateMain:
 
     @mock.patch("src.evaluation.main.get_model_run_id", return_value=None)
     @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
-    @mock.patch(
-        "src.evaluation.main.log_predictions",
-        return_value="/tmp/predictions_test.parquet",
-    )
+    @mock.patch("src.evaluation.main.log_predictions")
     @mock.patch("src.evaluation.main.log_evaluation_results")
     @mock.patch("src.evaluation.main.load_model_from_registry")
     @mock.patch("src.evaluation.main.load_config")
@@ -499,11 +496,12 @@ class TestEvaluateMain:
         mock_load_config,
         mock_load_model,
         mock_log_results,
+        mock_log_predictions,
         mock_reporting_run_id,
         mock_main_run_id,
-        mock_log_predictions,
         superset_dir,
         sample_config,
+        tmp_path,
     ):
         """Positive: the test split is delegated to ``run_analysis``.
 
@@ -521,6 +519,13 @@ class TestEvaluateMain:
         mock_load_config.return_value = cfg
         mock_model = mock.MagicMock()
         mock_load_model.return_value = mock_model
+        # main() removes the prediction file's parent dir after logging, so
+        # the mocked path must live in a throwaway dir — never a shared one
+        # like /tmp.
+        pred_dir = tmp_path / "predictions_tmp"
+        pred_dir.mkdir()
+        pred_path = str(pred_dir / "predictions_test.parquet")
+        mock_log_predictions.return_value = pred_path
 
         canned = AnalysisResult(
             metrics={"rmse": 1.0, "mae": 0.5},
@@ -541,9 +546,10 @@ class TestEvaluateMain:
         mock_log_results.assert_called_once_with(
             cfg,
             canned.metrics,
-            list(canned.artifact_paths) + ["/tmp/predictions_test.parquet"],
+            list(canned.artifact_paths) + [pred_path],
             run_id=None,
         )
+        assert not pred_dir.exists()  # temp prediction dir cleaned up
 
 
 class TestCliDispatch:

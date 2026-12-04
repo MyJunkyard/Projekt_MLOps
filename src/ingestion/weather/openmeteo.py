@@ -126,7 +126,8 @@ def _parse_archive_response(
             f"data: {'time' if 'time' not in hourly else missing}"
         )
 
-    df = pd.DataFrame({"timestamp": pd.to_datetime(hourly["time"], utc=True)})
+    timestamps = pd.to_datetime(hourly["time"], utc=True).as_unit("ns")
+    df = pd.DataFrame({"timestamp": timestamps})
     for variable in variables:
         # `coerce`: the API may return nulls for e.g. radiation at night.
         df[variable] = pd.to_numeric(

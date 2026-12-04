@@ -7,6 +7,8 @@ on:
 
 jobs:
   lint-and-test:
+    # One job with every extra installed, so the `deep` / `models` tests run
+    # (instead of importorskip-ing) and count towards the coverage gate.
     runs-on: ubuntu-latest
 
     steps:
@@ -17,9 +19,21 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+          cache: pip
+          cache-dependency-path: |
+            pyproject.toml
+            constraints.txt
 
-      - name: Install dependencies
-        run: pip install -e ".[dev]"
+      # constraints.txt pins every package to the versions validated locally
+      # (`make lock`), so CI does not drift onto newer releases.
+      - name: Install dependencies (CPU torch)
+        run: >
+          pip install -e ".[dev,models,deep]"
+          -c constraints.txt
+          --extra-index-url https://download.pytorch.org/whl/cpu
+
+      - name: Show installed versions
+        run: pip freeze
 
       - name: Lint
         run: ruff check src/ tests/ scripts/
@@ -29,25 +43,3 @@ jobs:
 
       - name: Tests + coverage gate
         run: pytest tests/ --cov=src --cov-report=term-missing --cov-fail-under=80
-
-  extras:
-    # Tests that need the optional model extras (marked `deep` / `models`).
-    # They importorskip in the main job, so they only really run here.
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Set up Python 3.11
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install dependencies (CPU torch)
-        run: >
-          pip install -e ".[dev,models,deep]"
-          --extra-index-url https://download.pytorch.org/whl/cpu
-
-      - name: Extras tests
-        run: pytest tests/ -m "deep or models"
