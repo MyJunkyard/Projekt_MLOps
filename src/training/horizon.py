@@ -27,6 +27,7 @@ import pandas as pd
 
 from src.common.metrics import compute_metrics
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
+from src.common.splits import split_ids
 from src.config.models import DataConfig
 
 #: One native period per temporal resolution.
@@ -79,10 +80,7 @@ def build_horizon_targets(
 
 def split_index(timestamps: pd.Series, data: DataConfig) -> np.ndarray:
     """Split id per timestamp: 0 train, 1 val, 2 test (``common.splits`` rule)."""
-    train_end = pd.Timestamp(data.train_end, tz="UTC")
-    val_end = pd.Timestamp(data.val_end, tz="UTC")
-    ts = pd.Series(timestamps).to_numpy()
-    return np.where(ts < train_end, 0, np.where(ts < val_end, 1, 2))
+    return split_ids(pd.Series(timestamps), data)
 
 
 def horizon_valid_mask(

@@ -118,8 +118,9 @@ class TestDownloadGenerationMix:
         )
         start, end = query_bounds_for(entsoe, None, None, area_tz)
         assert str(start.tzinfo) == area_tz
-        assert start.tz_convert("UTC") == pd.Timestamp("2024-01-01", tz="UTC")
-        assert end.tz_convert("UTC") == pd.Timestamp("2024-01-31 23:00", tz="UTC")
+        # Local delivery days 2024-01-01..31 (UTC+1)
+        assert start.tz_convert("UTC") == pd.Timestamp("2023-12-31 23:00", tz="UTC")
+        assert end.tz_convert("UTC") == pd.Timestamp("2024-01-31 22:00", tz="UTC")
         naive_start = pd.Timestamp("2024-03-01 00:00")
         naive_end = pd.Timestamp("2024-03-02 00:00")
         start2, end2 = _entsoe_query_bounds(naive_start, naive_end, area_tz)

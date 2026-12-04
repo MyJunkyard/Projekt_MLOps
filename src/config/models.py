@@ -117,7 +117,8 @@ class _Strict(BaseModel):
 class EntsoeConfig(_Strict):
     """``data.entsoe`` — ENTSO-E Transparency Platform download settings.
 
-    ``start_date`` and ``end_date`` are calendar days in UTC, both inclusive.
+    ``start_date`` and ``end_date`` are delivery dates in the bidding zone's
+    local time, both inclusive.
     They set the one window every ingested source covers (prices, load,
     generation, cross-border flows and weather; ``src/ingestion/window.py``).
     ``end_date: null`` means "up to now": the window moves on every run, so
@@ -193,9 +194,10 @@ class DataConfig(_Strict):
     # The timestamp column name is a fixed contract (raw CSV, superset,
     # splits, serving); kept as a field for backward-compatible YAML only.
     date_col: Literal["timestamp"] = "timestamp"
+    # Local delivery dates: a row belongs to the split of its delivery date.
     train_end: date
     val_end: date
-    # test set = everything after val_end
+    # test set = everything from val_end on
     max_gap_periods: PositiveInt = 2
     fill_method: FillMethod = "ffill"
     add_is_imputed_flag: bool = True

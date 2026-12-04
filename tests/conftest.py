@@ -308,12 +308,13 @@ def sample_config_stage2() -> PipelineConfig:
 def sample_df() -> pd.DataFrame:
     """Small hourly DataFrame spanning train/val/test boundaries.
 
-    Spans 2023-12-30 00:00 to 2024-01-02 23:00 (72 hours) so that with
-    train_end=2023-12-31 and val_end=2024-01-01 there is a non-empty
-    train (24h), val (24h), and test (24h) split.
+    Covers the local (Europe/Warsaw, UTC+1) delivery days 2023-12-30 ..
+    2024-01-01: 72 hours from 2023-12-29 23:00 UTC. With train_end=2023-12-31
+    and val_end=2024-01-01 the train, val and test splits hold one delivery
+    day (24h) each.
     """
     timestamps = pd.date_range(
-        start="2023-12-30 00:00:00", periods=72, freq="h", tz="UTC"
+        start="2023-12-29 23:00:00", periods=72, freq="h", tz="UTC"
     )
     prices = np.linspace(40.0, 60.0, num=72)
     return pd.DataFrame({"timestamp": timestamps, "price_eur_mwh": prices})

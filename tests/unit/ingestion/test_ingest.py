@@ -333,9 +333,9 @@ class TestDownloadEntsoeData:
         assert str(df["timestamp"].dt.tz) == "UTC"
         _, kwargs = mock_client.query_day_ahead_prices.call_args
         assert str(kwargs["start"].tzinfo) == "Europe/Warsaw"
-        # Same instant as the UTC default: 2024-01-01 00:00 UTC == 01:00 Warsaw.
+        # Delivery day 2024-01-01 starts at 00:00 Warsaw == 2023-12-31 23:00 UTC.
         assert kwargs["start"].tz_convert("UTC") == pd.Timestamp(
-            "2024-01-01", tz="UTC"
+            "2023-12-31 23:00", tz="UTC"
         )
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)

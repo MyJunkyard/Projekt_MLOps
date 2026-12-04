@@ -111,8 +111,9 @@ class TestTrainMain:
     def _materialise_superset(tmp_path, cfg):
         """Build the superset + reference that ``train.main()`` reads.
 
-        96 hours of history: the 24h lag warm-up NaNs eat the first day, so
-        the per-selection dropna leaves a 24-row train/val/test split each.
+        96 hours of history (local delivery days 2023-12-29 .. 2024-01-01):
+        the 24h lag warm-up NaNs eat the first day, so the per-selection
+        dropna leaves a 24-row train/val/test split each.
         Mutates ``cfg.data`` in place (superset_dir + reference_path under
         ``tmp_path``) and returns ``(paths, reference)``. Also pins
         ``evaluation.naive_period`` to 24: 96 hours hold no weekly-season
@@ -133,7 +134,7 @@ class TestTrainMain:
         raw = pd.DataFrame(
             {
                 "timestamp": pd.date_range(
-                    "2023-12-29 00:00:00", periods=96, freq="h", tz="UTC"
+                    "2023-12-28 23:00:00", periods=96, freq="h", tz="UTC"
                 ),
                 "price_eur_mwh": np.linspace(40, 60, 96),
             }
@@ -448,7 +449,7 @@ class TestEvaluateMain:
         sample_df_96 = pd.DataFrame(
             {
                 "timestamp": pd.date_range(
-                    "2023-12-29 00:00:00", periods=96, freq="h", tz="UTC"
+                    "2023-12-28 23:00:00", periods=96, freq="h", tz="UTC"
                 ),
                 "price_eur_mwh": np.linspace(40, 60, 96),
             }

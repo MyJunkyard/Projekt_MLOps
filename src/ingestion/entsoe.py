@@ -32,6 +32,7 @@ from entsoe import EntsoePandasClient as EntsoeClient
 from entsoe.exceptions import NoMatchingDataError
 from requests import RequestException
 
+from src.common.clock import market_tz
 from src.config.models import LOAD_COLUMN, EntsoeConfig, ExternalGenerationConfig
 from src.ingestion.cache import CsvCache
 from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC
@@ -184,9 +185,7 @@ def _resolve_bidding_zone(zone: str) -> str:
 
 def _resolve_area_tz(zone: str) -> str:
     """Return the IANA timezone of an ENTSO-E bidding zone (PL → Europe/Warsaw)."""
-    from entsoe.mappings import Area
-
-    return Area[zone.strip().upper()].tz
+    return market_tz(zone)
 
 
 def _entsoe_query_bounds(

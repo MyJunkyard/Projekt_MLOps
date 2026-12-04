@@ -1,8 +1,8 @@
 """Unit tests for the ingest window and the price/load cache.
 
 Covers ``ingestion/window.py`` (``data.entsoe.start_date`` / ``end_date`` →
-one UTC hour range), the ``end_date`` config validator, and
-``ingest_prices`` (download-or-cache-hit for prices and load).
+one UTC hour range covering whole local delivery days), the ``end_date``
+config validator, and ``ingest_prices`` (download-or-cache-hit for prices and load).
 """
 
 from unittest import mock
@@ -58,11 +58,29 @@ class TestEndDateConfig:
 
 class TestIngestWindow:
     def test_pinned_end_is_last_hour_of_end_date(self):
+        """Positive: local delivery days 2024-01-01..02 (winter, UTC+1)."""
         window = ingest_window(_entsoe(end_date="2024-01-02"), now=NOW)
-        assert window.start == pd.Timestamp("2024-01-01", tz="UTC")
-        assert window.end == pd.Timestamp("2024-01-02 23:00", tz="UTC")
+        assert window.start == pd.Timestamp("2023-12-31 23:00", tz="UTC")
+        assert window.end == pd.Timestamp("2024-01-02 22:00", tz="UTC")
         assert window.pinned
         assert window.hours == 48
+
+    def test_summer_window_follows_cest(self):
+        window = ingest_window(
+            _entsoe(start_date="2024-07-01", end_date="2024-07-01"), now=NOW
+        )
+        assert window.start == pd.Timestamp("2024-06-30 22:00", tz="UTC")
+        assert window.end == pd.Timestamp("2024-07-01 21:00", tz="UTC")
+
+    def test_dst_day_lengths(self):
+        """Positive: the spring day has 23 hours, the autumn day 25."""
+        spring = ingest_window(
+            _entsoe(start_date="2024-03-31", end_date="2024-03-31"), now=NOW
+        )
+        autumn = ingest_window(
+            _entsoe(start_date="2024-10-27", end_date="2024-10-27"), now=NOW
+        )
+        assert (spring.hours, autumn.hours) == (23, 25)
 
     def test_no_end_date_ends_at_current_hour(self):
         window = ingest_window(_entsoe(), now=NOW)
@@ -224,13 +242,15 @@ class TestIngestMainWindow:
                 "model": {"type": "sklearn.dummy.DummyRegressor"},
             }
         )
-        wider = pd.date_range("2024-01-01", periods=96, freq="h", tz="UTC")
+        # Local delivery days 2024-01-01..02 = 2023-12-31 23:00 .. 2024-01-02
+        # 22:00 UTC; the mocked sources return more than that.
+        wider = pd.date_range("2023-12-31 23:00", periods=96, freq="h", tz="UTC")
         generation = pd.DataFrame({"timestamp": wider, "wind_mw": 100.0})
         with (
             mock.patch("src.ingestion.main.load_config", return_value=cfg),
             mock.patch(
                 "src.ingestion.entsoe.download_entsoe_data",
-                return_value=_prices(periods=96),
+                return_value=_prices(start="2023-12-31 23:00", periods=96),
             ),
             mock.patch(
                 "src.ingestion.entsoe.download_generation_mix",
@@ -245,10 +265,10 @@ class TestIngestMainWindow:
         raw = pd.read_csv(tmp_path / "raw" / "entsoe_prices.csv")
         assert len(raw) == 48
         assert pd.Timestamp(raw["timestamp"].iloc[-1]) == pd.Timestamp(
-            "2024-01-02 23:00", tz="UTC"
+            "2024-01-02 22:00", tz="UTC"
         )
         args = weather.call_args.args
         assert args[2:] == (
-            pd.Timestamp("2024-01-01", tz="UTC"),
-            pd.Timestamp("2024-01-02 23:00", tz="UTC"),
+            pd.Timestamp("2023-12-31 23:00", tz="UTC"),
+            pd.Timestamp("2024-01-02 22:00", tz="UTC"),
         )

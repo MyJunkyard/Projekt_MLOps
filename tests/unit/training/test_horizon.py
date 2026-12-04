@@ -23,6 +23,11 @@ from src.training.horizon import (
 
 H1 = pd.Timedelta(hours=1)
 
+#: UTC starts of the local (UTC+1) delivery days 2024-01-01 and 2024-01-02,
+#: i.e. the split boundaries of ``_data()``.
+TRAIN_END_UTC = pd.Timestamp("2023-12-31 23:00", tz="UTC")
+VAL_END_UTC = pd.Timestamp("2024-01-01 23:00", tz="UTC")
+
 
 def _series(n=10, start="2024-01-01"):
     ts = pd.Series(pd.date_range(start, periods=n, freq="h", tz="UTC"))
@@ -74,21 +79,21 @@ class TestHorizonValidMask:
 
     @staticmethod
     def _mask(horizon, n=72):
-        ts, target = _series(n=n, start="2023-12-31")
+        ts, target = _series(n=n, start="2023-12-30 23:00")
         Y = build_horizon_targets(ts, target, H1, horizon)
         return ts, horizon_valid_mask(ts, Y, H1, horizon, _data())
 
     def test_train_tail_dropped(self):
         """Negative: the last H-1 train origins would reach into val."""
         ts, valid = self._mask(horizon=3)
-        train_last = ts[ts < pd.Timestamp("2024-01-01", tz="UTC")].index[-1]
+        train_last = ts[ts < TRAIN_END_UTC].index[-1]
         assert not valid[train_last] and not valid[train_last - 1]
         assert valid[train_last - 2]
 
     def test_val_tail_dropped(self):
         """Negative: the val tail is trimmed too, not only train's."""
         ts, valid = self._mask(horizon=3)
-        val_last = ts[ts < pd.Timestamp("2024-01-02", tz="UTC")].index[-1]
+        val_last = ts[ts < VAL_END_UTC].index[-1]
         assert not valid[val_last] and not valid[val_last - 1]
         assert valid[val_last - 2]
 

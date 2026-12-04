@@ -1,7 +1,9 @@
 """common/splits.py — Train/val/test split-mask logic.
 
 The chronological split policy has a single source of truth here, shared by
-featurisation, training, and evaluation.
+featurisation, training, and evaluation. ``data.train_end`` and
+``data.val_end`` are local delivery dates: a row belongs to the split of its
+delivery date, so a delivery day is never cut between two splits.
 
 Takes the ``DataConfig`` sub-model (the narrowest config it consumes).
 """
@@ -9,7 +11,25 @@ Takes the ``DataConfig`` sub-model (the narrowest config it consumes).
 import numpy as np
 import pandas as pd
 
+from src.common.clock import delivery_dates, market_tz
 from src.config.models import DataConfig
+
+
+def split_ids(timestamps: pd.Series | pd.DatetimeIndex, data: DataConfig) -> np.ndarray:
+    """Return the split id of every timestamp: 0 train, 1 val, 2 test.
+
+    Args:
+        timestamps: Tz-aware UTC period starts.
+        data: ``DataConfig`` with the ``train_end`` and ``val_end`` boundaries
+            (local delivery dates) and the bidding zone.
+
+    Returns:
+        Integer array aligned with ``timestamps``.
+    """
+    dates = delivery_dates(timestamps, market_tz(data.entsoe.bidding_zone))
+    train_end = pd.Timestamp(data.train_end)
+    val_end = pd.Timestamp(data.val_end)
+    return np.where(dates < train_end, 0, np.where(dates < val_end, 1, 2))
 
 
 def get_split_masks(
@@ -24,18 +44,12 @@ def get_split_masks(
     Args:
         df: DataFrame meeting the contract above.
         data: ``DataConfig`` with the ``train_end`` and ``val_end``
-            boundaries (tz-naive dates, interpreted as UTC).
+            boundaries (local delivery dates).
 
     Returns:
         A tuple ``(train_mask, val_mask, test_mask)`` of boolean numpy
         arrays, each of shape (n_samples,), mutually exclusive and
         collectively covering all rows of ``df``.
     """
-    # Boundaries are tz-naive dates in params.yaml; data is tz-aware (UTC)
-    train_end = pd.Timestamp(data.train_end, tz="UTC")
-    val_end = pd.Timestamp(data.val_end, tz="UTC")
-
-    train_mask = (df["timestamp"] < train_end).to_numpy()
-    val_mask = ((df["timestamp"] >= train_end) & (df["timestamp"] < val_end)).to_numpy()
-    test_mask = (df["timestamp"] >= val_end).to_numpy()
-    return train_mask, val_mask, test_mask
+    ids = split_ids(df["timestamp"], data)
+    return ids == 0, ids == 1, ids == 2

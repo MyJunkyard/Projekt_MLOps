@@ -8,6 +8,9 @@ import logging
 from pathlib import Path
 from uuid import uuid4
 
+import numpy as np
+import pandas as pd
+
 from src.common.logsetup import DEFAULT_LOG_FILE, setup_logging
 from src.common.splits import get_split_masks
 from src.config.models import LoggingConfig
@@ -29,14 +32,25 @@ class TestGetSplitMasks:
         """Positive: rows before train_end are train; val_end onward are test."""
         train, val, test = get_split_masks(sample_df, sample_config.data)
 
-        # sample_df starts 2023-12-30, train_end 2023-12-31
+        # sample_df covers delivery days 2023-12-30..2024-01-01; a winter
+        # delivery day starts at 23:00 UTC of the previous calendar day.
         assert bool(train[0])
-        # 24 rows before 2023-12-31 are train
         assert train.sum() == 24
-        # 24 rows between 2023-12-31 and 2024-01-01 are val
         assert val.sum() == 24
-        # 24 rows on/after 2024-01-01 are test
         assert test.sum() == 24
+        assert sample_df.loc[val, "timestamp"].iloc[0] == pd.Timestamp(
+            "2023-12-30 23:00", tz="UTC"
+        )
+
+    def test_delivery_day_never_split(self, sample_df, sample_config):
+        """Negative: no delivery date has rows in two splits."""
+        from src.common.clock import delivery_dates
+
+        train, val, test = get_split_masks(sample_df, sample_config.data)
+        split = np.select([train, val, test], [0, 1, 2])
+        dates = delivery_dates(sample_df["timestamp"], "Europe/Warsaw")
+        per_day = pd.Series(split).groupby(np.asarray(dates)).nunique()
+        assert (per_day == 1).all()
 
     def test_split_masks_returns_boolean_arrays(self, sample_df, sample_config):
         """Positive: returned masks are boolean numpy arrays."""
