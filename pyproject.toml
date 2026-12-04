@@ -141,6 +141,7 @@ markers = [
     "functional: functional / end-to-end tests",
     "deep: needs the [deep] extra (torch, lightning, pytorch-forecasting)",
     "models: needs the [models] extra (lightgbm, catboost)",
+    "local_data: needs git-ignored local files (configs/, data/); skipped in CI",
 ]
 
 # =============================================================================

@@ -48,12 +48,9 @@ from src.serving.validation import (
 MODULE_LOGGER_NAME = "src.serving.app"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
-# Global config (loaded at startup)
+# Global config (loaded at import; logging is configured in ``lifespan`` so
+# importing the module creates no files).
 cfg = load_config()
-# Configure the *package* logger by explicit name (never `__name__` — the
-# uvicorn runner may set it to "__main__"). Package scope so sibling module
-# loggers (schemas, future validation) inherit handlers and level.
-setup_logging(cfg.logging, logger_name="src.serving")
 
 # Per-model-type caches: model_type -> model / version / feature_schema
 
@@ -190,6 +187,10 @@ async def lifespan(app: FastAPI):
 
     Other model types are lazy-loaded on first /predict request.
     """
+    # Configure the *package* logger by explicit name (never `__name__` — the
+    # uvicorn runner may set it to "__main__"). Package scope so sibling module
+    # loggers (schemas, validation) inherit handlers and level.
+    setup_logging(cfg.logging, logger_name="src.serving")
     logger.info(
         "Loading default model type %s from MLflow registry",
         cfg.serving.default_model_type,

@@ -1,7 +1,7 @@
 """``CatBoostCategoricalRegressor`` — CatBoost with categoricals given by name.
 
-Needs the ``[models]`` extra (``pytest.importorskip``); the CI ``extras`` job
-runs these with ``-m models``.
+Needs the ``[models]`` extra (``pytest.importorskip``); CI installs every
+extra, so these run there.
 """
 
 import pickle
@@ -64,9 +64,11 @@ class TestFitPredict:
         np.testing.assert_array_equal(model.predict(X), restored.predict(X))
         assert restored.cat_feature_indices_ == [0, 1]
 
-    def test_no_training_files_written(self, tmp_path, monkeypatch):
-        """Positive: no catboost_info/ litter in the working directory."""
-        monkeypatch.chdir(tmp_path)
+    def test_no_training_files_written(self, tmp_path):
+        """Positive: no catboost_info/ litter in the working directory.
+
+        ``tmp_path`` is the working directory (autouse ``_isolated_cwd``).
+        """
         X, y = _data()
         _model().fit(X, y, feature_names=NAMES)
         assert not (tmp_path / "catboost_info").exists()

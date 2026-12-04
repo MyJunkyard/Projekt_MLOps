@@ -1,7 +1,10 @@
 """Shared pytest fixtures for the MLOps test suite.
 
 Fixtures provide small, deterministic, in-memory data and config so that
-tests do not rely on real configuration files or data artifacts.
+tests do not rely on real configuration files or data artifacts. Autouse
+fixtures make every test hermetic: it runs in an empty temporary working
+directory with the pipeline env vars removed, and the session fails if
+anything was written into the repository.
 
 Config fixtures return validated ``PipelineConfig`` models (the type the
 pipeline code consumes); tests may mutate attributes on them freely —
@@ -9,7 +12,9 @@ fixtures are function-scoped, so each test gets a fresh instance.
 """
 
 import logging
+import os
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -40,27 +45,118 @@ def pytest_collection_modifyitems(
             item.add_marker(getattr(pytest.mark, layer))
 
 
+#: Repository root. Tests run in a per-test temporary working directory
+#: (see ``_isolated_cwd``), so a test that means to read a tracked repo file
+#: must build its path from this constant.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 #: Folders that ML libraries write into the working directory by default.
 #: The pipeline switches these writes off; a test run must not create them.
 _TOOL_ARTIFACT_DIRS = ("catboost_info", "lightning_logs")
-_PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+#: Repo folders the pipeline writes to by default; watched recursively.
+_OUTPUT_DIRS = ("data", "logs", "models", "mlruns", "reports")
+
+#: Root entries that pytest and its plugins create themselves.
+_ALLOWED_ROOT_PREFIXES = ("__pycache__", ".pytest_cache", ".coverage")
+
+#: Environment variables that change pipeline behaviour. Removed for every
+#: test so the developer's shell (or docker-compose) cannot leak in.
+_PIPELINE_ENV_VARS = (
+    "ENERGY_FORECAST_CONFIG",
+    "ENTSOE_API_KEY",
+    "ENTSOE_API_TOKEN_FILE",
+    "MLFLOW_TRACKING_URI",
+)
+
+
+_saved_env: dict[str, str] = {}
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Remove the pipeline env vars before collection.
+
+    Some modules read config at import (``src.serving.app``), which happens
+    during collection, before any fixture runs.
+    """
+    for name in _PIPELINE_ENV_VARS:
+        if name in os.environ:
+            _saved_env[name] = os.environ.pop(name)
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    """Restore the env vars removed in ``pytest_configure``."""
+    os.environ.update(_saved_env)
+    _saved_env.clear()
+
+
+def _repo_snapshot() -> set[str]:
+    """Return the repo root entries plus every file under the output dirs."""
+    entries = {p.name for p in REPO_ROOT.iterdir()}
+    for name in _OUTPUT_DIRS:
+        folder = REPO_ROOT / name
+        if folder.is_dir():
+            entries.update(
+                p.relative_to(REPO_ROOT).as_posix() for p in folder.rglob("*")
+            )
+    return entries
 
 
 @pytest.fixture(scope="session", autouse=True)
-def _no_tool_artifacts_in_project_root():
-    """Fail the run if a library wrote its default artifact folder into the
-    project root (e.g. CatBoost's ``catboost_info/``)."""
-    before = {name for name in _TOOL_ARTIFACT_DIRS if (_PROJECT_ROOT / name).exists()}
+def _no_writes_into_repo():
+    """Fail the run if any test wrote into the repository.
+
+    Covers new root entries (e.g. CatBoost's ``catboost_info/``) and new
+    files under the pipeline's default output folders.
+    """
+    before = _repo_snapshot()
     yield
-    created = [
-        name
-        for name in _TOOL_ARTIFACT_DIRS
-        if name not in before and (_PROJECT_ROOT / name).exists()
-    ]
-    assert not created, (
-        f"Test run created {created} in the project root — switch the "
+    created = sorted(
+        entry
+        for entry in _repo_snapshot() - before
+        if not entry.startswith(_ALLOWED_ROOT_PREFIXES)
+    )
+    tool_dirs = [name for name in created if name in _TOOL_ARTIFACT_DIRS]
+    assert not tool_dirs, (
+        f"Test run created {tool_dirs} in the project root — switch the "
         "library's file writing off (see training.fitting) instead."
     )
+    assert not created, (
+        f"Test run wrote into the repository: {created[:20]} — point the "
+        "code under test at tmp_path instead."
+    )
+
+
+@pytest.fixture
+def repo_root() -> Path:
+    """Absolute repository root, for tests that read tracked repo files."""
+    return REPO_ROOT
+
+
+@pytest.fixture(autouse=True)
+def _isolated_cwd(tmp_path, monkeypatch):
+    """Run every test in its own empty working directory.
+
+    Config defaults are relative (``data/raw/``, ``params.yaml``,
+    ``reports/`` …). Without this, they resolve to the developer's
+    git-ignored local data, and a test can pass locally but fail in a clean
+    CI checkout.
+    """
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture(autouse=True)
+def _clean_env():
+    """Remove pipeline env vars and restore the whole environment afterwards.
+
+    ``patch.dict`` snapshots ``os.environ``, so variables set by the code
+    under test (e.g. ``--config`` exporting ``ENERGY_FORECAST_CONFIG``) are
+    undone too.
+    """
+    with mock.patch.dict(os.environ):
+        for name in _PIPELINE_ENV_VARS:
+            os.environ.pop(name, None)
+        yield
 
 
 @pytest.fixture(autouse=True)

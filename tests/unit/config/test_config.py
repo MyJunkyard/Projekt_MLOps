@@ -45,17 +45,16 @@ def _minimal_raw() -> dict:
 # load_config (loader)
 # ---------------------------------------------------------------------------
 class TestLoadConfig:
-    def test_loads_real_params_yaml(self):
-        """Positive: the project's params.yaml validates against the schema."""
-        cfg = load_config("params.yaml")
+    def test_loads_real_params_yaml(self, repo_root):
+        """Positive: the tracked params.yaml validates and keeps its invariants.
+
+        Only structural rules are checked; values that change between
+        experiments (dates, run IDs, metric lists) are not pinned.
+        """
+        cfg = load_config(str(repo_root / "params.yaml"))
         assert isinstance(cfg, PipelineConfig)
-        assert cfg.data.target_col == "price_eur_mwh"
-        assert cfg.data.train_end == date(2023, 12, 31)
-        assert cfg.data.val_end == date(2024, 6, 30)
-        assert cfg.model.type == "xgboost.XGBRegressor"
-        # Superset and metric-plumbing keys
         assert cfg.data.superset_dir == "data/processed/superset/"
-        assert cfg.temporal.strategy == "single_step"
+        # The base config materialises the whole superset; experiments narrow it.
         assert cfg.features.select is None
         # Materialise-all: every feature leaf is in the superset.
         features = cfg.features
@@ -74,26 +73,9 @@ class TestLoadConfig:
         assert all(leaf.enabled for leaf in leaves)
         # One reproducible ingest window.
         assert cfg.data.entsoe.end_date is not None
-        assert cfg.temporal.target_aggregation == "load_weighted"
-        assert cfg.evaluation.dm_mode == "one_step"
-        assert not {"lstm", "tft"} & set(cfg.mlflow.supported_model_types)
-        assert set(cfg.features.external.cross_border.neighbours) == {
-            "DE_LU",
-            "CZ",
-            "SK",
-            "LT",
-            "SE_4",
-        }
-        assert cfg.evaluation.sample_week == date(2024, 3, 4)
-        assert cfg.evaluation.naive_period is None
-        assert cfg.evaluation.dm_test is True
-        # The metric set from the real params.yaml
-        assert cfg.evaluation.primary_metric == "mae"
-        assert cfg.evaluation.metrics == ["mae", "rmse", "smape", "rmae", "r2"]
-        assert "mape" not in cfg.evaluation.metrics
-        assert cfg.evaluation.dm_reference_run_id == "94768b372201470c87da74cfa853ae1e"
-        assert cfg.model.params["early_stopping_rounds"] == 50
-        assert cfg.model.params["objective"] == "reg:squarederror"
+        # Sequence models are never served.
+        assert not SEQUENCE_MODEL_TYPES & set(cfg.mlflow.supported_model_types)
+        assert cfg.evaluation.primary_metric in cfg.evaluation.metrics
 
     def test_minimal_yaml_fills_defaults(self, tmp_path):
         """Positive: a minimal config validates; defaults fill the rest."""

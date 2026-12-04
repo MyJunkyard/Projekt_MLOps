@@ -14,7 +14,22 @@ from fastapi.testclient import TestClient
 import src.serving.app as serve
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 
-DEFAULT = serve.cfg.serving.default_model_type
+DEFAULT = "xgboost"
+
+
+@pytest.fixture(autouse=True)
+def serving_cfg(monkeypatch, sample_config):
+    """Fresh test config installed as the app's ``cfg``.
+
+    The app loads ``params.yaml`` at import; replacing it keeps the tests
+    independent of the values in that file. Tests may mutate it freely.
+    """
+    sample_config.serving.default_model_type = DEFAULT
+    sample_config.mlflow.supported_model_types = [DEFAULT]
+    sample_config.serving.validation.ranges = {}
+    sample_config.serving.validation.max_rows = 1000
+    monkeypatch.setattr(serve, "cfg", sample_config)
+    return sample_config
 
 
 @pytest.fixture
@@ -27,8 +42,6 @@ def client(monkeypatch):
     for name in ("_models", "_model_versions", "_feature_schemas", "_unsupported"):
         monkeypatch.setattr(serve, name, {})
     monkeypatch.setattr(serve, "_load_model_type", mock.MagicMock())
-    monkeypatch.setattr(serve.cfg.serving.validation, "ranges", {})
-    monkeypatch.setattr(serve.cfg.serving.validation, "max_rows", 1000)
     return TestClient(serve.app)
 
 

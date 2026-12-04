@@ -18,8 +18,8 @@ class TestGlobalConfigFlag:
         cfg_path.write_text("data: {}\n")
         with patch.dict(cli.COMMANDS, {"train": lambda: None}):
             cli.main(["--config", str(cfg_path), "train"])
+        # The autouse ``_clean_env`` fixture restores the environment.
         assert cli.os.environ[CONFIG_ENV_VAR] == str(cfg_path)
-        monkeypatch.delenv(CONFIG_ENV_VAR, raising=False)
 
     def test_missing_config_file_errors(self, monkeypatch, tmp_path):
         """Negative: a nonexistent --config path exits before any stage runs."""

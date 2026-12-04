@@ -322,12 +322,20 @@ class TestLogToMlflow:
         )
         mock_mlflow.set_tag.assert_any_call("params_hash", "abc123")
 
+    @mock.patch("src.training.registry.get_active_config_path")
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
     def test_logs_params_yaml_artifact(
-        self, mock_mlflow, mock_log_model, sample_config
+        self, mock_mlflow, mock_log_model, mock_config_path, sample_config, tmp_path
     ):
-        """Positive: params.yaml is logged as an artifact."""
+        """Positive: the active config is logged as config/params.yaml.
+
+        The file is named differently on purpose: whatever ``--config``
+        points at, the artifact name stays stable.
+        """
+        config_file = tmp_path / "experiment.yaml"
+        config_file.write_text("seed: 42\n", encoding="utf-8")
+        mock_config_path.return_value = str(config_file)
         mock_run = mock.MagicMock()
         mock_run.info.run_id = "run-3"
         mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
@@ -340,7 +348,7 @@ class TestLogToMlflow:
             sample_config,
             registered_model_name="xgboost",
         )
-        mock_mlflow.log_artifact.assert_any_call(mock.ANY, artifact_path="config")
+        mock_mlflow.log_text.assert_any_call("seed: 42\n", "config/params.yaml")
 
 
 class TestLogToMlflowPromotion:
@@ -543,7 +551,7 @@ class TestLogToMlflowProvenance:
     def test_omits_manifest_tag_when_absent(
         self, mock_mlflow, mock_log_model, sample_config, tmp_path
     ):
-        """Negative: no manifest on disk -> no manifest_sha256 tag, run still logs."""
+        """Negative: no manifest on disk -> no manifest artifact or tag."""
         self._wire_up(mock_mlflow, mock_log_model, sample_config, tmp_path)
 
         log_to_mlflow(
@@ -555,6 +563,12 @@ class TestLogToMlflowProvenance:
 
         set_tag_names = [call[0][0] for call in mock_mlflow.set_tag.call_args_list]
         assert "manifest_sha256" not in set_tag_names
+        config_artifacts = [
+            c
+            for c in mock_mlflow.log_artifact.call_args_list
+            if c.kwargs.get("artifact_path") == "config"
+        ]
+        assert not config_artifacts
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")

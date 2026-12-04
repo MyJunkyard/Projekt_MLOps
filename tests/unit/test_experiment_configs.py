@@ -20,7 +20,12 @@ ALL = sorted(CONFIG_DIR.glob("series_*/*.yaml"))
 RUNNABLE = [p for p in ALL if ".BLOCKED." not in p.name]
 BLOCKED = [p for p in ALL if ".BLOCKED." in p.name]
 
-pytestmark = pytest.mark.skipif(not ALL, reason="no experiment configs present")
+pytestmark = [
+    pytest.mark.local_data,
+    pytest.mark.skipif(
+        not ALL, reason="configs/ is git-ignored; local-only run-book check"
+    ),
+]
 
 
 def _id(path: Path) -> str:

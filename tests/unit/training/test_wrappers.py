@@ -2,8 +2,8 @@
 
 The wrappers need the optional ``[deep]`` extra (torch, lightning,
 pytorch-forecasting). Tests that train are marked ``deep`` and guarded with
-``pytest.importorskip``; the CI ``extras`` job runs them with
-``pytest -m "deep or models"``. Training runs are tiny (1-2 epochs, small
+``pytest.importorskip``; CI installs every extra, so they run there.
+Training runs are tiny (1-2 epochs, small
 hidden sizes) on the ``sample_superset_frame`` fixture.
 """
 
