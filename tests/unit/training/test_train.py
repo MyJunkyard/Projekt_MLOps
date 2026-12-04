@@ -86,14 +86,14 @@ class TestLoadModel:
 
 
 class TestResolveNaivePeriod:
-    """``resolve_naive_period``: resolution-aware seasonal-naive lag.
+    """``resolve_naive_period``: the seasonal-naive season in origin periods.
 
     Pinned in isolation: the resolution-aware default and its guards.
     """
 
     def test_hourly_default_is_one_week(self):
-        """Positive: hourly resolution defaults to 168 native steps (1 week)."""
-        assert resolve_naive_period("hourly") == 168
+        """Positive: hourly origins are days, so one week is 7."""
+        assert resolve_naive_period("hourly") == 7
 
     def test_daily_default_is_one_week(self):
         """Positive: daily resolution defaults to 7 native steps (1 week)."""

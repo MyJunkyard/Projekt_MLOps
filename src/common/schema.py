@@ -288,28 +288,50 @@ class FeatureSchema(BaseModel):
         return self.model_dump_json(indent=2)
 
 
+#: Identifier columns of a superset besides the timestamp.
+_KEY_COLUMNS: dict[str, str] = {"delivery_date": "datetime64[ns]", "slot": "int64"}
+
+#: Families whose values describe the target period (``alignment="target"``).
+_TARGET_ALIGNED_FAMILIES = frozenset(
+    {"calendar.basic", "calendar.holiday_adjacent", "horizon"}
+)
+
+
+def default_alignment(family: str) -> Alignment:
+    """The alignment a feature family has unless declared otherwise.
+
+    Calendar and the forecast step describe the target period; every other
+    family is a value known at the origin.
+    """
+    return "target" if family in _TARGET_ALIGNED_FAMILIES else "origin"
+
+
 def schema_from_dataframe(
     df: pd.DataFrame,
     *,
     target_col: str,
     families: Mapping[str, str],
     timestamp_col: str = "timestamp",
-    meta_cols: tuple[str, ...] = ("is_imputed",),
+    meta_cols: tuple[str, ...] = ("is_imputed", "is_dst_filled"),
+    alignments: Mapping[str, Alignment] | None = None,
 ) -> FeatureSchema:
     """Build a schema for a hand-made frame (tests, bootstrapping).
 
-    Declares the timestamp identifier, the target, known meta columns, and
-    every other column as a feature of the family given in ``families``.
-    Production frames are declared by the feature runners in
+    Declares the identifiers (``timestamp`` and, when present,
+    ``delivery_date`` / ``slot``), the target, known meta columns, and every
+    other column as a feature of the family given in ``families``. Production
+    frames are declared by the feature runners in
     ``features.main.build_features``.
 
     Args:
         df: The DataFrame to describe.
         target_col: Name of the target column.
         families: ``{feature column: registered feature family}`` for every
-            column that is not the identifier, target or a meta column.
-        timestamp_col: Name of the identifier column.
+            column that is not an identifier, the target or a meta column.
+        timestamp_col: Name of the timestamp identifier column.
         meta_cols: Column names to declare as ``META`` when present.
+        alignments: Optional ``{feature column: alignment}``; other features
+            get :func:`default_alignment` of their family.
 
     Returns:
         A :class:`FeatureSchema` covering exactly ``df.columns``.
@@ -325,6 +347,11 @@ def schema_from_dataframe(
         family="base",
         dtype="datetime64[ns, UTC]",
     )
+    for key, dtype in _KEY_COLUMNS.items():
+        if key in df.columns:
+            columns[key] = ColumnSpec(
+                name=key, role=ColumnRole.IDENTIFIER, family="base", dtype=dtype
+            )
     columns[target_col] = ColumnSpec(
         name=target_col, role=ColumnRole.TARGET, family="target", dtype="float64"
     )
@@ -339,10 +366,15 @@ def schema_from_dataframe(
             f"schema_from_dataframe: no family given for feature column(s) "
             f"{unmapped}"
         )
+    explicit = dict(alignments or {})
     for col in df.columns:
         if col not in columns:
+            family = families[col]
             columns[col] = ColumnSpec(
-                name=col, role=ColumnRole.FEATURE, family=families[col]
+                name=col,
+                role=ColumnRole.FEATURE,
+                family=family,
+                alignment=explicit.get(col, default_alignment(family)),
             )
     return FeatureSchema(columns=columns)
 

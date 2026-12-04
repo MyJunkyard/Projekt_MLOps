@@ -653,13 +653,17 @@ def _run_target(
         )
     for family, columns in blocks:
         logger.info("Adding %s", family)
+        weight_lag = weight_lag_hours if family == "target.seasonal" else None
         _add_columns(
             rows,
             declared,
             columns,
             family,
             f"price history known at the origin ({family})",
-            derived_from=[target_col],
+            derived_from=(
+                [target_col] if weight_lag is None else [target_col, LOAD_COLUMN]
+            ),
+            availability_lag_hours=0 if weight_lag is None else weight_lag,
         )
 
 

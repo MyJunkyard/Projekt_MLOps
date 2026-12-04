@@ -220,9 +220,12 @@ class DataConfig(_Strict):
 class TemporalConfig(_Strict):
     """``temporal`` — data resolution, forecast horizon, and strategy.
 
-    ``strategy`` selects how the horizon is trained. No
-    cross-field validator is needed: ``strategy != "single_step"``
-    requires ``horizon >= 1``, which ``PositiveInt`` already guarantees.
+    ``strategy`` selects how the horizon is trained. Every origin is a
+    delivery period (a day at hourly and daily resolution, a week at weekly),
+    so an hourly multi-step horizon covers whole delivery days: 24, 48, ...,
+    168 hours (the day-ahead auction and up to six days after it).
+    ``single_step`` forecasts each superset row from its own origin and
+    ignores ``horizon``.
 
     ``target_aggregation`` sets how the hourly target becomes a daily or
     weekly value: ``load_weighted`` (the default) weights each hour's price
@@ -237,6 +240,20 @@ class TemporalConfig(_Strict):
     horizon: PositiveInt = 24
     strategy: ForecastStrategy = "single_step"
     target_aggregation: TargetAggregation = "load_weighted"
+
+    @model_validator(mode="after")
+    def _hourly_horizon_whole_days(self) -> "TemporalConfig":
+        """An hourly multi-step horizon is 1..7 whole delivery days."""
+        if (
+            self.resolution == "hourly"
+            and self.strategy != "single_step"
+            and (self.horizon % 24 or self.horizon > 168)
+        ):
+            raise ValueError(
+                "temporal.horizon at hourly resolution covers whole delivery "
+                f"days: 24, 48, ..., 168 (got {self.horizon})"
+            )
+        return self
 
     @property
     def effective_target_aggregation(self) -> TargetAggregation:

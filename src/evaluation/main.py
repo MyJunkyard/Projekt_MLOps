@@ -10,8 +10,8 @@ that knows the run order.
 Multi-step runs are scored per step on the valid test origins (same
 ``HorizonBundle`` as training, so the no-leakage rule is identical), log
 ``{metric}_h{h}`` / ``{metric}_h_mean`` and a long-format
-``predictions_test.parquet``; the residual analysis runs on the step-1 view.
-Sequence models get the preceding rows as encoder history.
+``predictions_test.parquet``; the residual analysis runs on the origins' own
+periods (the lead-0 view: the 24 delivery hours at hourly resolution).
 """
 
 import logging
@@ -50,9 +50,10 @@ from src.training.horizon import (  # noqa: E402
 )
 from src.training.loader import (  # noqa: E402
     build_horizon_bundle,
+    lead0_view,
     resolve_naive_period,
+    row_naive_lag,
 )
-from src.training.sequence import predict_sequence, requires_context  # noqa: E402
 
 # Stable module name (not `__name__` — under `python -m` it is
 # `"__main__"` and would bypass the configured src logger).
@@ -64,17 +65,20 @@ def _score_multi_step(
     cfg: PipelineConfig,
     model: Any,
     frame: pd.DataFrame,
-    clean: pd.DataFrame,
     feature_cols: list[str],
     schema: FeatureSchema,
     strategy: str,
     horizon: int,
     naive_period: int,
-) -> tuple[dict[str, float], pd.DataFrame, pd.DataFrame, np.ndarray, np.ndarray]:
+) -> tuple[dict[str, float], pd.DataFrame, pd.DataFrame, np.ndarray]:
     """Score a multi-step run on the test split.
 
     Returns:
-        ``(metrics, predictions_long, df_step1, y_pred_step1, y_train)``.
+        ``(metrics, predictions_long, df_lead0, y_pred_lead0)``.
+
+    Raises:
+        NotImplementedError: For ``native`` runs (sequence models are not
+            wired to the day-ahead slot grid).
     """
     run_cfg = cfg.model_copy(
         update={
@@ -84,42 +88,36 @@ def _score_multi_step(
         }
     )
     base_cols = [c for c in feature_cols if c != HORIZON_STEP_COL]
-    bundle = build_horizon_bundle(
-        frame, clean, base_cols, schema.subset(base_cols), run_cfg
-    )
-    X_test, Y_test, ts_test = bundle.X[2], bundle.Y[2], bundle.origin_ts[2]
+    bundle = build_horizon_bundle(frame, base_cols, schema.subset(base_cols), run_cfg)
+    test = bundle.parts[2]
     if strategy == "direct":
-        Y_pred = np.asarray(model.predict(X_test), dtype=float)
+        Y_pred = np.asarray(model.predict_steps(test.X_steps), dtype=float)
     elif strategy == "shared":
-        X_stacked, _, _ = stack_shared(X_test, Y_test, ts_test)
+        X_stacked, _ = stack_shared(test.X_steps, test.Y)
         Y_pred = unstack_shared(
-            model.predict(X_stacked[feature_cols]), len(X_test), horizon
+            model.predict(X_stacked[feature_cols]), len(test), horizon
         )
     elif strategy == "native":
-        test_mask = bundle.split_masks[2]
-        Y_all = predict_sequence(
-            model, clean, test_mask, base_cols, cfg.data.target_col, mode="all"
+        raise NotImplementedError(
+            "native (sequence-model) runs cannot be scored on the day-ahead "
+            "slot grid"
         )
-        Y_pred = Y_all[bundle.valid[test_mask]]
     else:
         raise ValueError(f"not a multi-step strategy: {strategy!r}")
 
-    Y_true = Y_test.to_numpy(dtype=float)
-    y_train = bundle.Y[0]["y_h1"].to_numpy(dtype=float)
     metrics = score_steps(
-        Y_true,
+        test.Y.to_numpy(dtype=float),
         Y_pred,
         cfg.evaluation.metrics,
         naive_period=naive_period,
-        y_train=y_train,
+        y_train=bundle.parts[0].Y["y_h1"].to_numpy(dtype=float),
     )
-    df_step1 = clean.loc[bundle.split_masks[2] & bundle.valid].reset_index(drop=True)
+    df_lead0, y_pred_lead0 = lead0_view(bundle, 2, Y_pred)
     return (
         metrics,
-        long_predictions(ts_test, Y_true, Y_pred, bundle.step),
-        df_step1,
-        Y_pred[:, 0],
-        y_train,
+        long_predictions(test, bundle.layout, Y_pred),
+        df_lead0,
+        y_pred_lead0,
     )
 
 
@@ -165,33 +163,30 @@ def main(run_id: str | None = None) -> None:
     logger.info("Loading model from registry")
     model = load_model_from_registry(cfg, run_id=target_run)
 
-    # Resolution-aware seasonal-naive lag, resolved as at train time.
+    # Seasonal-naive season in origin periods, resolved as at train time; the
+    # analysis series are superset rows (24 per day at hourly).
     naive_period_resolved = resolve_naive_period(
         cfg.temporal.resolution, cfg.evaluation.naive_period
     )
 
-    analysis_kwargs: dict[str, Any] = {"naive_period": naive_period_resolved}
+    analysis_kwargs: dict[str, Any] = {
+        "naive_period": row_naive_lag(cfg.temporal.resolution, naive_period_resolved)
+    }
     step_metrics: dict[str, float] | None = None
     predictions_long: pd.DataFrame | None = None
     if strategy == "single_step":
         logger.info("Building the test frame")
         df_test = df_clean[test_mask].reset_index(drop=True)
-        if requires_context(model):
-            analysis_kwargs["y_pred"] = predict_sequence(
-                model, df_clean, test_mask, base_cols, cfg.data.target_col
-            )
     else:
         logger.info("Scoring %s run (H=%d) on the test split", strategy, horizon)
-        step_metrics, predictions_long, df_test, y_pred_step1, y_train = (
-            _score_multi_step(
-                cfg, model, df, df_clean, feature_cols, schema, strategy,
-                horizon, naive_period_resolved,
-            )
+        step_metrics, predictions_long, df_test, y_pred_lead0 = _score_multi_step(
+            cfg, model, df, feature_cols, schema, strategy, horizon,
+            naive_period_resolved,
         )
-        analysis_kwargs.update(y_pred=y_pred_step1, y_train=y_train)
+        analysis_kwargs["y_pred"] = y_pred_lead0
 
     # One call owns metrics + every residual artifact for the split
-    # (split-prefixed). Multi-step runs analyse their step-1 view.
+    # (split-prefixed). Multi-step runs analyse their lead-0 view.
     logger.info("Running test-split residual analysis")
     result = run_analysis(
         cfg,

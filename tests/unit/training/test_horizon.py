@@ -1,177 +1,217 @@
 """Unit tests for training/horizon.py.
 
-These tests pin the by-timestamp target lookup (never position-based, so
-gaps cannot shift a target), the ``y_h1 == y_t`` convention and the one
-split-boundary rule, applied to every split.
+These tests pin the step layout (lead and slot of every step), the
+alignment-driven feature assembly of each ``(origin, step)`` (origin-aligned
+values from the origin's day, target-aligned values from the target period,
+weekly values from the latest week known at the origin), key-based lookups
+(gaps drop an origin instead of shifting values) and the split-boundary rule.
 """
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.config.models import DataConfig
 from src.training.horizon import (
     HORIZON_STEP_COL,
-    build_horizon_targets,
-    horizon_valid_mask,
+    assemble_grid,
+    lead0_steps,
     long_predictions,
     score_steps,
+    source_offset,
+    split_grid,
     stack_shared,
+    step_layout,
     unstack_shared,
+    validate_horizon,
     with_horizon_step,
 )
 
-H1 = pd.Timedelta(hours=1)
-
-#: UTC starts of the local (UTC+1) delivery days 2024-01-01 and 2024-01-02,
-#: i.e. the split boundaries of ``_data()``.
-TRAIN_END_UTC = pd.Timestamp("2023-12-31 23:00", tz="UTC")
-VAL_END_UTC = pd.Timestamp("2024-01-01 23:00", tz="UTC")
+TARGET = "price_eur_mwh"
+TZ = "Europe/Warsaw"
 
 
-def _series(n=10, start="2024-01-01"):
-    ts = pd.Series(pd.date_range(start, periods=n, freq="h", tz="UTC"))
-    target = pd.Series(np.arange(n, dtype=float), index=ts)
-    return ts, target
-
-
-def _data(train_end="2024-01-01", val_end="2024-01-02"):
+def _data(train_end="2024-01-08", val_end="2024-01-12"):
     return DataConfig.model_validate(
-        {"target_col": "y", "train_end": train_end, "val_end": val_end}
+        {"target_col": TARGET, "train_end": train_end, "val_end": val_end}
     )
 
 
-class TestHorizonTargetsByTime:
-    """Targets are looked up by timestamp, ``y_h1 == y_t``."""
-
-    def test_y_h1_is_the_origin_target(self):
-        """Positive: step 1 is the origin's own target (single-step problem)."""
-        ts, target = _series()
-        Y = build_horizon_targets(ts, target, H1, horizon=3)
-        assert list(Y.columns) == ["y_h1", "y_h2", "y_h3"]
-        assert Y["y_h1"].tolist() == target.tolist()
-        assert Y.loc[0, "y_h3"] == 2.0
-
-    def test_gap_yields_nan_not_a_shifted_value(self):
-        """Negative: a missing hour gives NaN instead of the next row's value."""
-        ts, target = _series()
-        target = target.drop(ts[3])  # hour 3 missing from the series
-        Y = build_horizon_targets(ts, target, H1, horizon=2)
-        assert pd.isna(Y.loc[2, "y_h2"])  # 02:00 + 1h = 03:00 is missing
-        assert Y.loc[4, "y_h1"] == 4.0  # unaffected by the gap
-
-    def test_daily_step(self):
-        """Positive: the step follows the resolution."""
-        ts = pd.Series(pd.date_range("2024-01-01", periods=5, freq="D", tz="UTC"))
-        target = pd.Series([1.0, 2, 3, 4, 5], index=ts)
-        Y = build_horizon_targets(ts, target, pd.Timedelta(days=1), horizon=2)
-        assert Y["y_h2"].tolist()[:4] == [2.0, 3.0, 4.0, 5.0]
-
-    def test_horizon_must_be_positive(self):
-        """Negative: H < 1 is rejected."""
-        ts, target = _series()
-        with pytest.raises(ValueError, match="horizon must be >= 1"):
-            build_horizon_targets(ts, target, H1, horizon=0)
+def _spec(name, alignment, *, lag=0, derived=None, family="target.seasonal"):
+    return ColumnSpec(
+        name=name,
+        role=ColumnRole.FEATURE,
+        family=family,
+        alignment=alignment,
+        availability_lag_hours=lag,
+        derived_from=derived if derived is not None else [TARGET],
+    )
 
 
-class TestHorizonValidMask:
-    """Origins are kept only when all H targets exist inside their split."""
+def _frame(days=16, start="2024-01-01"):
+    """Hourly superset rows: target = 100*day + slot; features name their row."""
+    dates = pd.date_range(start, periods=days, freq="D")
+    rows = pd.DataFrame(
+        [(d, s) for d in dates for s in range(24)], columns=["delivery_date", "slot"]
+    )
+    day = (rows["delivery_date"] - dates[0]).dt.days
+    code = (100 * day + rows["slot"]).astype(float)
+    local = pd.DatetimeIndex(rows["delivery_date"]) + pd.to_timedelta(
+        rows["slot"].to_numpy(), unit="h"
+    )
+    rows["timestamp"] = (local - pd.Timedelta(hours=1)).tz_localize("UTC")
+    rows[TARGET] = code
+    for name in ("f_origin", "f_target", "f_week", "f_week_actual"):
+        rows[name] = code
+    return rows
 
-    @staticmethod
-    def _mask(horizon, n=72):
-        ts, target = _series(n=n, start="2023-12-30 23:00")
-        Y = build_horizon_targets(ts, target, H1, horizon)
-        return ts, horizon_valid_mask(ts, Y, H1, horizon, _data())
 
-    def test_train_tail_dropped(self):
-        """Negative: the last H-1 train origins would reach into val."""
-        ts, valid = self._mask(horizon=3)
-        train_last = ts[ts < TRAIN_END_UTC].index[-1]
-        assert not valid[train_last] and not valid[train_last - 1]
-        assert valid[train_last - 2]
+def _schema():
+    return FeatureSchema(
+        columns={
+            "f_origin": _spec("f_origin", "origin"),
+            "f_target": _spec("f_target", "target", family="calendar.basic"),
+            "f_week": _spec("f_week", "weekly"),
+            "f_week_actual": _spec(
+                "f_week_actual", "weekly", lag=1, derived=["load_mw"],
+                family="external.load",
+            ),
+        }
+    )
 
-    def test_val_tail_dropped(self):
-        """Negative: the val tail is trimmed too, not only train's."""
-        ts, valid = self._mask(horizon=3)
-        val_last = ts[ts < VAL_END_UTC].index[-1]
-        assert not valid[val_last] and not valid[val_last - 1]
-        assert valid[val_last - 2]
 
-    def test_test_tail_dropped(self):
-        """Negative: targets past the end of data are missing -> dropped."""
-        ts, valid = self._mask(horizon=3)
-        assert not valid[len(ts) - 1] and not valid[len(ts) - 2]
+FEATURES = ["f_origin", "f_target", "f_week", "f_week_actual"]
 
-    def test_counts_per_split(self):
-        """Positive: each 24-row split loses exactly H-1 origins."""
-        ts, valid = self._mask(horizon=4)
-        assert int(valid.sum()) == 72 - 3 * 3
 
-    def test_horizon_one_keeps_everything(self):
-        """Positive: H=1 (step 1 = origin) drops nothing."""
-        _, valid = self._mask(horizon=1)
-        assert valid.all()
+class TestStepLayout:
+    def test_hourly_two_days(self):
+        layout = step_layout("hourly", 48)
+        assert layout.lead.tolist() == [0] * 24 + [1] * 24
+        assert layout.slot.tolist() == list(range(24)) * 2
+        assert lead0_steps(layout).tolist() == list(range(24))
+
+    def test_daily_and_weekly(self):
+        assert step_layout("daily", 3).lead.tolist() == [0, 1, 2]
+        weekly = step_layout("weekly", 2)
+        assert weekly.slot.tolist() == [0, 0]
+        assert weekly.period == pd.Timedelta(days=7)
+
+    @pytest.mark.parametrize("horizon", [0, 6, 25, 192])
+    def test_invalid_hourly_horizons(self, horizon):
+        """Negative: hourly horizons are 1..7 whole delivery days."""
+        with pytest.raises(ValueError):
+            validate_horizon("hourly", horizon)
+
+
+class TestSourceOffset:
+    def test_origin_and_target(self):
+        layout = step_layout("hourly", 48)
+        assert source_offset(_spec("a", "origin"), layout, 30, TARGET) == 1
+        assert source_offset(_spec("a", "target"), layout, 30, TARGET) == 0
+
+    def test_weekly_price_keeps_the_weekday_up_to_six_days(self):
+        layout = step_layout("hourly", 168)
+        spec = _spec("w", "weekly")
+        offsets = [source_offset(spec, layout, 24 * j, TARGET) for j in range(7)]
+        assert offsets == [0] * 7
+
+    def test_weekly_actual_after_cutoff_slot_needs_an_older_week(self):
+        """Positive: lead 6, slot 11: T-7 = O-1 slot 11 is after the cutoff."""
+        layout = step_layout("hourly", 168)
+        spec = _spec("w", "weekly", lag=1, derived=["load_mw"], family="external.load")
+        assert source_offset(spec, layout, 6 * 24 + 10, TARGET) == 0
+        assert source_offset(spec, layout, 6 * 24 + 11, TARGET) == 7
+
+    def test_missing_alignment_raises(self):
+        spec = ColumnSpec(name="x", role=ColumnRole.FEATURE, family="target.recent")
+        with pytest.raises(ValueError, match="alignment"):
+            source_offset(spec, step_layout("hourly", 24), 0, TARGET)
+
+
+class TestAssembleGrid:
+    def test_features_come_from_their_aligned_rows(self):
+        layout = step_layout("hourly", 48)
+        grid = assemble_grid(_frame(), FEATURES, _schema(), TARGET, layout, _data())
+        origin = 9  # 2024-01-10
+        step = 24 + 5  # lead 1, slot 5 -> T = day 10
+        X = grid.X_steps[step]
+        assert grid.Y[origin, step] == 1005.0
+        assert X.loc[origin, "f_target"] == 1005.0
+        assert X.loc[origin, "f_origin"] == 905.0  # (O, slot)
+        assert X.loc[origin, "f_week"] == 1005.0  # T's own lead-0 value
+        assert grid.target_dates[origin, step] == np.datetime64("2024-01-11")
+
+    def test_missing_period_drops_the_origin(self):
+        """Negative: a gap gives NaN by key, never a neighbour's value."""
+        frame = _frame().drop(index=[24 * 9 + 3])  # day 9 slot 3
+        grid = assemble_grid(
+            frame, FEATURES, _schema(), TARGET, step_layout("hourly", 24), _data()
+        )
+        assert not grid.valid[9]
+        assert grid.valid[10]
+        assert np.isnan(grid.Y[9, 3])
+
+    def test_origins_crossing_a_split_are_dropped(self):
+        """Negative: the last train origin's day-2 target lies in val."""
+        grid = assemble_grid(
+            _frame(), FEATURES, _schema(), TARGET, step_layout("hourly", 48), _data()
+        )
+        dates = pd.DatetimeIndex(grid.origin_dates)
+        assert not grid.valid[dates.get_loc(pd.Timestamp("2024-01-07"))]
+        assert grid.valid[dates.get_loc(pd.Timestamp("2024-01-06"))]
+        assert not grid.valid[-1]  # its day-2 targets are beyond the data
+
+    def test_split_grid_keeps_valid_origins(self):
+        grid = assemble_grid(
+            _frame(), FEATURES, _schema(), TARGET, step_layout("hourly", 24), _data()
+        )
+        val = split_grid(grid, 1, TZ)
+        assert len(val) == 4  # 2024-01-08 .. 11
+        assert val.origin_ts.iloc[0] == pd.Timestamp("2024-01-07 11:00", tz="UTC")
+        assert val.Y.shape == (4, 24)
+        assert len(val.X_steps) == 24 and len(val.X_steps[0]) == 4
 
 
 class TestStackShared:
-    """Per-split stacking for the ``shared`` strategy."""
-
     def test_shapes_and_round_trip(self):
-        """Positive: n*H rows, horizon_step 1..H, unstack inverts predict order."""
-        ts, target = _series(n=6)
-        X = pd.DataFrame({"f": np.arange(6.0)})
-        Y = build_horizon_targets(ts, target, H1, horizon=2).iloc[:5]
-        X, ts = X.iloc[:5], ts.iloc[:5]
-        X_s, y_s, ts_s = stack_shared(X, Y, ts)
-        assert len(X_s) == 10 and len(y_s) == 10 and len(ts_s) == 10
-        assert sorted(X_s[HORIZON_STEP_COL].unique()) == [1, 2]
-        back = unstack_shared(y_s.to_numpy(), n_origins=5, horizon=2)
-        np.testing.assert_array_equal(back, Y.to_numpy())
+        X_steps = [pd.DataFrame({"f": [1.0, 2.0]}), pd.DataFrame({"f": [3.0, 4.0]})]
+        Y = pd.DataFrame({"y_h1": [10.0, 20.0], "y_h2": [30.0, 40.0]})
+        X_s, y_s = stack_shared(X_steps, Y)
+        assert X_s[HORIZON_STEP_COL].tolist() == [1, 1, 2, 2]
+        assert X_s["f"].tolist() == [1.0, 2.0, 3.0, 4.0]
+        assert y_s.tolist() == [10.0, 20.0, 30.0, 40.0]
+        np.testing.assert_array_equal(unstack_shared(y_s.to_numpy(), 2, 2), Y)
 
     def test_schema_gains_horizon_step(self):
-        """Positive: the logged schema declares the extra feature."""
-        from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
-
-        schema = FeatureSchema(
-            columns={
-                "f": ColumnSpec(
-                    name="f", role=ColumnRole.FEATURE, family="target.recent"
-                )
-            }
-        )
-        extended = with_horizon_step(schema)
-        assert extended.feature_names() == ["f", HORIZON_STEP_COL]
-        assert extended.columns[HORIZON_STEP_COL].family == "horizon"
-        assert extended.columns[HORIZON_STEP_COL].availability == "known_future"
-        assert schema.feature_names() == ["f"]  # input untouched
+        schema = FeatureSchema(columns={"f": _spec("f", "origin")})
+        out = with_horizon_step(schema)
+        assert out.feature_names() == ["f", HORIZON_STEP_COL]
+        assert out.columns[HORIZON_STEP_COL].family == "horizon"
 
 
 class TestScoreSteps:
-    """Per-step metrics + their mean."""
-
     def test_keys_and_mean(self):
-        """Positive: {m}_h{h} for each step and {m}_h_mean."""
-        Y_true = np.array([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
-        Y_pred = Y_true + np.array([[1.0, 3.0]])
-        out = score_steps(Y_true, Y_pred, ["mae"])
+        Y = np.array([[1.0, 2.0], [3.0, 4.0]])
+        out = score_steps(Y, Y + np.array([[1.0, 3.0], [1.0, 3.0]]), ["mae"])
         assert out == {"mae_h1": 1.0, "mae_h2": 3.0, "mae_h_mean": 2.0}
 
     def test_shape_mismatch_raises(self):
-        """Negative: misaligned matrices are refused."""
         with pytest.raises(ValueError, match="shapes differ"):
-            score_steps(np.zeros((3, 2)), np.zeros((3, 3)), ["mae"])
+            score_steps(np.zeros((2, 2)), np.zeros((2, 3)), ["mae"])
 
 
 class TestLongPredictions:
-    """Long-format predictions artifact."""
-
-    def test_columns_and_target_timestamps(self):
-        """Positive: one row per (origin, step), target time = origin+(h-1)."""
-        ts = pd.Series(pd.date_range("2024-01-01", periods=2, freq="h", tz="UTC"))
-        out = long_predictions(ts, np.ones((2, 3)), np.zeros((2, 3)), H1)
-        assert list(out.columns) == [
-            "origin_timestamp", "horizon_step", "timestamp", "y_true", "y_pred"
-        ]
-        assert len(out) == 6
-        row = out[(out.origin_timestamp == ts[0]) & (out.horizon_step == 3)].iloc[0]
-        assert row.timestamp == ts[0] + 2 * H1
+    def test_columns_and_target_keys(self):
+        layout = step_layout("hourly", 48)
+        grid = assemble_grid(_frame(), FEATURES, _schema(), TARGET, layout, _data())
+        val = split_grid(grid, 1, TZ)
+        Y_pred = val.Y.to_numpy() + 1.0
+        out = long_predictions(val, layout, Y_pred)
+        assert len(out) == 48 * len(val)
+        first = out.iloc[24 + 5]
+        assert first["horizon_step"] == 30
+        assert first["lead"] == 1 and first["slot"] == 5
+        assert first["delivery_date"] == pd.Timestamp("2024-01-09")
+        assert str(out["timestamp"].dt.tz) == "UTC"
+        assert (out["y_pred"] - out["y_true"]).eq(1.0).all()

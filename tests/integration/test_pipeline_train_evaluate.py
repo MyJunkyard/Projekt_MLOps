@@ -20,6 +20,7 @@ from src.training.baselines import (
     PersistenceModel,
     SeasonalNaiveModel,
     score_baseline,
+    target_lookup,
 )
 from src.training.loader import (
     load_model,
@@ -62,16 +63,21 @@ def _score_baselines(cfg):
     """Score both baselines on the val origins of the single-step split.
 
     The 72-hour fixture has less than a week of history, so the seasonal
-    baseline uses a daily season here.
+    baseline uses a one-day season here.
     """
     X_splits, y_splits, _, _, clean = load_superset_features(cfg)
     _, val_mask, _ = get_split_masks(clean, cfg.data)
-    origin_ts = clean.loc[val_mask, "timestamp"]
-    target_by_ts = clean.set_index("timestamp")[cfg.data.target_col]
+    val = clean.loc[val_mask]
+    history = target_lookup(clean, cfg.data.target_col)
     results = []
-    for model in (PersistenceModel(), SeasonalNaiveModel(season_length=24)):
+    for model in (PersistenceModel(), SeasonalNaiveModel(season_length=1)):
         _, metrics = score_baseline(
-            model, origin_ts, target_by_ts, np.asarray(y_splits[1], dtype=float)
+            model,
+            val["delivery_date"].to_numpy()[:, None],
+            val["slot"].to_numpy()[:, None],
+            np.zeros((len(val), 1), dtype=int),
+            history,
+            np.asarray(y_splits[1], dtype=float),
         )
         results.append(metrics)
     return tuple(results)
@@ -184,7 +190,7 @@ class TestXGBoostVsBaselines:
     def test_baselines_produce_reasonable_metrics(
         self, superset_dir, sample_config_stage2
     ):
-        """Positive: persistence MAE equals mean |y_t - y_{t-1}| over val."""
+        """Positive: persistence MAE equals mean |y(D, h) - y(D-1, h)| over val."""
         sample_config_stage2.data.superset_dir = superset_dir
         sample_config_stage2.features.select = FeatureSelection(
             columns=CALENDAR_COLUMNS
@@ -195,7 +201,8 @@ class TestXGBoostVsBaselines:
         _, val_mask, _ = get_split_masks(clean, sample_config_stage2.data)
         y = clean[sample_config_stage2.data.target_col].to_numpy(dtype=float)
         val_pos = np.flatnonzero(val_mask)
-        expected = np.mean(np.abs(y[val_pos] - y[val_pos - 1]))
+        # One delivery day = 24 rows: the same hour of the day before.
+        expected = np.mean(np.abs(y[val_pos] - y[val_pos - 24]))
         assert persistence_metrics["mae"] == pytest.approx(expected)
         assert np.isfinite(seasonal_metrics["rmse"])
 
@@ -243,7 +250,7 @@ class TestXGBoostVsBaselines:
 class TestOnlyPrimaryModelPromoted:
     @pytest.mark.parametrize(
         ("strategy", "horizon"),
-        [("single_step", 24), ("direct", 4), ("shared", 4)],
+        [("single_step", 24), ("direct", 24), ("shared", 24)],
     )
     @mock.patch("src.training.main.load_config")
     @mock.patch("src.training.registry.log_model")
@@ -280,7 +287,7 @@ class TestOnlyPrimaryModelPromoted:
         sample_config_stage2.temporal.strategy = strategy
         sample_config_stage2.temporal.horizon = horizon
         # 72-hour fixture: a weekly season has no history for the baseline.
-        sample_config_stage2.evaluation.naive_period = 24
+        sample_config_stage2.evaluation.naive_period = 1
         mock_load_config.return_value = sample_config_stage2
         assert train_main() == "integration-run-promote"
 

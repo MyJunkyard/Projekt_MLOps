@@ -42,9 +42,36 @@ class DirectEnsemble:
         return len(self.models)
 
     def predict(self, X: npt.ArrayLike) -> np.ndarray:
-        """All steps: ``(n_samples, H)``; column ``h - 1`` is step ``h``."""
+        """All steps from one feature matrix: ``(n_samples, H)``.
+
+        Column ``h - 1`` is step ``h``. Use :meth:`predict_steps` when each
+        step has its own features (the day-ahead ``(origin, step)`` rows).
+        """
         return np.column_stack(
             [np.asarray(m.predict(X), dtype=float) for m in self.models]
+        )
+
+    def predict_steps(self, X_steps: Sequence[npt.ArrayLike]) -> np.ndarray:
+        """All steps, model ``h`` on its own features ``X_steps[h - 1]``.
+
+        Args:
+            X_steps: H feature matrices with the same number of rows.
+
+        Returns:
+            ``(n_samples, H)`` predictions.
+
+        Raises:
+            ValueError: If the number of matrices differs from H.
+        """
+        if len(X_steps) != self.horizon:
+            raise ValueError(
+                f"expected {self.horizon} step matrices, got {len(X_steps)}"
+            )
+        return np.column_stack(
+            [
+                np.asarray(m.predict(X), dtype=float)
+                for m, X in zip(self.models, X_steps, strict=True)
+            ]
         )
 
     def predict_step(self, X: npt.ArrayLike, h: int) -> np.ndarray:

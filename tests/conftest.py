@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
+from src.common.schema import FeatureSchema
 from src.config.models import PipelineConfig
 
 _TESTS_ROOT = Path(__file__).parent
@@ -371,9 +371,13 @@ SAMPLE_FEATURE_FAMILIES: dict[str, str] = {
 
 @pytest.fixture
 def sample_df_with_features(sample_df: pd.DataFrame) -> pd.DataFrame:
-    """sample_df augmented with calendar and lag features."""
+    """sample_df with its delivery keys plus calendar and lag-style features."""
+    from src.common.clock import delivery_dates, slots
+
     df = sample_df.copy()
     ts = df["timestamp"]
+    df.insert(1, "delivery_date", delivery_dates(ts, "Europe/Warsaw"))
+    df.insert(2, "slot", slots(ts, "Europe/Warsaw"))
     df["hour"] = ts.dt.hour
     df["day_of_week"] = ts.dt.dayofweek
     df["month"] = ts.dt.month
@@ -450,79 +454,74 @@ def superset_path(superset_dir: str, sample_config) -> str:
     return str(superset_paths(sample_config).parquet)
 
 
-# Column groups of the ``sample_superset_frame`` fixture, by schema group.
-_SUPERSET_FIXTURE_FAMILIES: dict[str, list[str]] = {
-    "calendar.basic": ["hour", "day_of_week", "month"],
-    "weather.level": ["warsaw__temperature_2m"],
-    "external.load": ["load_mw_lag1h"],
-    "target.recent": ["lag_1h", "lag_24h"],
-    "target.rolling": ["rolling_mean_24h"],
-}
-
-
 @pytest.fixture
 def sample_superset_frame() -> tuple[pd.DataFrame, FeatureSchema]:
-    """Realistic hourly superset frame plus its schema.
+    """Realistic hourly day-ahead superset plus its schema.
 
-    ~600 hourly UTC rows from 2024-01-01 with a daily-seasonal price, one
-    feature per main schema group (calendar, weather, availability lag, target
-    lags, rolling) and one deliberate 3-hour gap (rows removed, as
-    ``drop_selected_nan_rows`` / ``drop_long_gaps`` would leave them). Warm-up
-    NaNs from lags/rolling are kept, as in a materialised superset.
+    25 local delivery days (2024-01-01..25) of a daily-seasonal price, load and
+    temperature, featurised by the real ``build_features``: calendar of the
+    target hour, ``warsaw__temperature_2m_recent_0h`` and
+    ``load_mw_recent_0h`` (known at the 10:00 cutoff), and the price features
+    ``price_eur_mwh_rolling_mean_24h`` / ``_seasonal_fresh`` (origin-aligned)
+    and ``_seasonal_week`` (weekly-aligned). Three rows of one day are removed
+    (a deliberate gap) and warm-up NaNs are kept, as in a materialised
+    superset.
 
-    Used by sequence-model, horizon and strategy tests that need real time
-    structure (gaps, known-future vs observed groups).
+    Used by the horizon, strategy and evaluation tests that need real
+    delivery-day structure.
 
     Returns:
-        ``(frame, schema)`` — the frame (``timestamp`` column, RangeIndex) and
-        a ``FeatureSchema`` whose families match ``_SUPERSET_FIXTURE_FAMILIES``.
+        ``(frame, schema)`` — the superset frame (RangeIndex) and its schema.
     """
+    from src.config.models import FeaturesConfig
+    from src.features.main import build_features
+
     rng = np.random.default_rng(7)
-    n_rows = 600
-    timestamps = pd.date_range("2024-01-01", periods=n_rows, freq="h", tz="UTC")
-    hours = timestamps.hour.to_numpy()
-    price = (
-        80.0
-        + 20.0 * np.sin(2 * np.pi * hours / 24)
-        + rng.normal(0.0, 3.0, n_rows)
+    n_rows = 25 * 24
+    timestamps = pd.date_range(
+        "2023-12-31 23:00", periods=n_rows, freq="h", tz="UTC"
     )
-    load = 15000.0 + 2000.0 * np.sin(2 * np.pi * (hours - 6) / 24)
-    frame = pd.DataFrame(
+    hours = timestamps.hour.to_numpy()
+    raw = pd.DataFrame(
         {
             "timestamp": timestamps,
-            "price_eur_mwh": price,
-            "hour": hours,
-            "day_of_week": timestamps.dayofweek.to_numpy(),
-            "month": timestamps.month.to_numpy(),
-            "warsaw__temperature_2m": 2.0
-            + 5.0 * np.sin(2 * np.pi * (hours - 14) / 24)
-            + rng.normal(0.0, 0.5, n_rows),
-            "load_mw_lag1h": pd.Series(load).shift(1).to_numpy(),
+            "price_eur_mwh": 80.0
+            + 20.0 * np.sin(2 * np.pi * hours / 24)
+            + rng.normal(0.0, 3.0, n_rows),
+            "load_mw": 15000.0 + 2000.0 * np.sin(2 * np.pi * (hours - 6) / 24),
         }
     )
-    target = frame["price_eur_mwh"]
-    frame["lag_1h"] = target.shift(1)
-    frame["lag_24h"] = target.shift(24)
-    frame["rolling_mean_24h"] = target.shift(1).rolling(24).mean()
-
-    # Deliberate gap: 3 consecutive hours missing in the middle of the frame.
-    frame = frame.drop(index=[300, 301, 302]).reset_index(drop=True)
-
-    columns: dict[str, ColumnSpec] = {
-        "timestamp": ColumnSpec(
-            name="timestamp", role=ColumnRole.IDENTIFIER, dtype="datetime64[ns, UTC]"
-        ),
-        "price_eur_mwh": ColumnSpec(
-            name="price_eur_mwh", role=ColumnRole.TARGET, family="target"
-        ),
+    weather = {
+        "warsaw": pd.DataFrame(
+            {
+                "timestamp": timestamps,
+                "temperature_2m": 2.0
+                + 5.0 * np.sin(2 * np.pi * (hours - 14) / 24)
+                + rng.normal(0.0, 0.5, n_rows),
+            }
+        )
     }
-    for family, names in _SUPERSET_FIXTURE_FAMILIES.items():
-        for name in names:
-            columns[name] = ColumnSpec(
-                name=name,
-                role=ColumnRole.FEATURE,
-                family=family,
-                dtype=str(frame[name].dtype),
-                availability_lag_hours=1 if family == "external.load" else 0,
-            )
-    return frame, FeatureSchema(columns=columns)
+    observed = {"recent_hours": [0], "rolling_windows": [], "seasonal": {
+        "fresh": False, "weekly": False}}
+    features = FeaturesConfig.model_validate(
+        {
+            "calendar": {"basic": {"enabled": True}},
+            "weather": {
+                "variables": ["temperature_2m"],
+                "locations": ["warsaw"],
+                "level": {"enabled": True, **observed},
+            },
+            "target": {
+                "rolling": {"enabled": True, "windows": [24]},
+                "seasonal": {"enabled": True},
+            },
+            "external": {"load": {"enabled": True, **observed}},
+        }
+    )
+    frame, schema = build_features(
+        raw, features, "price_eur_mwh", weather=weather, drop_na=False
+    )
+    # Deliberate gap: 3 consecutive hours of delivery day 2024-01-05 missing
+    # (inside the 7-day warm-up of the weekly feature).
+    frame = frame.drop(index=[96, 97, 98]).reset_index(drop=True)
+    return frame, schema

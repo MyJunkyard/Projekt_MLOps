@@ -4,8 +4,8 @@ data:
   reference_path: data/reference/reference.parquet
   target_col: price_eur_mwh
   date_col: timestamp
-  train_end: "2023-12-31"       # everything up to this day is training data
-  val_end:   "2024-06-30"       # validation window ends here
+  train_end: "2023-12-31"       # first delivery day (local) that is not training data
+  val_end:   "2024-06-30"       # first delivery day (local) of the test set
   # test set = everything after val_end, up to data.entsoe.end_date
   max_gap_periods: 2            # longest run of missing hours to impute (longer gaps stay NaN)
   fill_method: ffill            # imputation method: ffill | interpolate
@@ -16,9 +16,11 @@ data:
     # ENTSO-E served PL day-ahead prices in PLN (not EUR) for delivery days
     # up to 2019-11-19 and in EUR from 2019-11-20. entsoe-py does no FX
     # conversion, so earlier rows would put PLN values into price_eur_mwh;
-    # the data therefore starts at the switch date.
-    start_date: "2019-11-20"
-    # Last day of data (inclusive, UTC). Every ingested source — prices,
+    # the data therefore starts after the switch. Dates are local delivery
+    # days: 2019-11-20 would begin at 2019-11-19 23:00 UTC, an hour not
+    # verified as EUR, so the first full delivery day is 2019-11-21.
+    start_date: "2019-11-21"
+    # Last delivery day (inclusive, local time). Every ingested source — prices,
     # load, generation, cross-border flows, weather — covers exactly
     # start_date..end_date. Pinned so ingest is reproducible and its caches
     # are reused; null = up to the current hour (moves on every run).
@@ -49,6 +51,15 @@ features:
   # every features.<area>.<leaf> produces exactly the family <area>.<leaf>.
   # `enabled` = what the materialised superset contains (here: everything);
   # `select` = what THIS run trains on.
+  #
+  # Every row is one target period (hourly: local delivery day x slot) and
+  # every feature is what is known at its origin, 12:00 local on the day
+  # before (day-ahead gate closure). Observed series get two kinds:
+  #   recent_hours / rolling_windows - values up to the series' last known
+  #     hour (prices: 23:00 of the day before; actuals: the publication
+  #     cutoff, availability_lag_hours after the hour ends -> 10:00 local)
+  #   seasonal - same-slot values of earlier periods: fresh (freshest known),
+  #     weekly (one week earlier), extra_periods (further lags, >= 2)
   calendar:
     basic:            {enabled: true}   # hour, day_of_week, month, week_of_year, is_holiday, is_workday
     holiday_adjacent: {enabled: true}   # days_to_next_holiday, days_since_last_holiday, is_long_weekend
@@ -59,44 +70,62 @@ features:
     locations: [warsaw, krakow, gdansk, wroclaw]
     allow_synthetic: false      # explicit opt-in: synthetic weather on download failure
                                 # (mixed real+synthetic runs are rejected at ingest)
-    level: {enabled: true}      # {location}__{variable}
-    derivative:                 # {location}__{variable}_diff_{order}_w{window}
+    availability_lag_hours: 1   # archive values up to the cutoff stand in for observations
+    level:                      # {location}__{variable}_{recent|rolling|seasonal}...
+      enabled: true
+      recent_hours: [0, 1, 2]
+      rolling_windows: [24]
+      seasonal: {fresh: true, weekly: true}
+    derivative:                 # {location}__{variable}_diff_{order}_w{window} at the cutoff
       enabled: true
       variables: [wind_speed_100m, shortwave_radiation, temperature_2m]  # subset of weather.variables
       order: [1]
       smooth_windows: [3]
   target:
-    lag:
+    recent:
       enabled: true
-      periods: [1, 2, 3, 24, 48, 168]   # native steps (hours at hourly resolution)
+      hours: [0, 1, 2, 3, 6, 12, 23]    # hours before the last known price (23:00 of D-1)
     rolling:
       enabled: true
-      windows: [24, 168]                # trailing mean/std windows
+      windows: [24, 168]                # mean/std of the hours ending at the last known price
     derivative:
       enabled: true
-      order: [1, 2]                     # first and second derivative
+      order: [1, 2]                     # first and second derivative at the last known price
       smooth_windows: [3, 6, 12]        # one column per window; runs pick via select.columns
-  # External actuals. Each leaf is also the ingest acquisition switch, and its
-  # raw columns are replaced by {col}_lag{L}h — the value known at prediction
-  # time (real-time publication lag) — so training matches deployment.
+    seasonal:
+      enabled: true
+      fresh: true                       # same slot of D-1
+      weekly: true                      # same slot of D-7
+      extra_periods: [2]                # same slot of D-2
+  # External actuals. Each leaf is also the ingest acquisition switch; its raw
+  # columns never reach the superset, only what is known at the cutoff.
   external:
     load:
       enabled: true
       availability_lag_hours: 1
+      recent_hours: [0, 1, 2]
+      rolling_windows: [24]
+      seasonal: {fresh: true, weekly: true}
     generation:
       enabled: true
       # No 'nuclear': Poland has no operating nuclear plants, so the column
       # would be all-NaN and drop_long_gaps would delete every row at ingest.
       sources: [wind, solar, coal, gas, hydro]
       availability_lag_hours: 1
+      recent_hours: [0, 1, 2]
+      rolling_windows: [24]
+      seasonal: {fresh: true, weekly: true}
     cross_border:
       # Physical net import per neighbour (flow_{zone}_mw, positive = import).
       enabled: true
       neighbours: [DE_LU, CZ, SK, LT, SE_4]   # ENTSO-E Area codes (checked at load)
       availability_lag_hours: 1
+      recent_hours: [0, 1, 2]
+      rolling_windows: [24]
+      seasonal: {fresh: true, weekly: true}
   # The columns THIS run trains on: {families: [...], columns: [...]}.
   # Families are exact leaf names from src/common/families.py (e.g.
-  # calendar.basic, target.lag, weather.level, external.generation);
+  # calendar.basic, target.seasonal, weather.level, external.generation);
   # columns adds or narrows to single columns.
   # null = every feature column in the materialised superset.
   select: null
@@ -131,8 +160,7 @@ evaluation:
   dm_test: true                 # Diebold-Mariano comparison against the reference run
   dm_mode: one_step             # one_step | trajectory (report --dm-mode overrides)
   # DM reference run for `make report-dm`.
-  # TODO: replace with the reference retrained on the final superset.
-  dm_reference_run_id: "94768b372201470c87da74cfa853ae1e"
+  dm_reference_run_id: "a37062daa7a34131a0810fac259a43e8"   # xgboost-single_step
 
 mlflow:
   tracking_uri: http://localhost:5000

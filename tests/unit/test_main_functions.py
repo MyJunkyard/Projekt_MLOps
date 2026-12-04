@@ -116,10 +116,10 @@ class TestTrainMain:
         dropna leaves a 24-row train/val/test split each.
         Mutates ``cfg.data`` in place (superset_dir + reference_path under
         ``tmp_path``) and returns ``(paths, reference)``. Also pins
-        ``evaluation.naive_period`` to 24: 96 hours hold no weekly-season
+        ``evaluation.naive_period`` to 1 day: 96 hours hold no weekly-season
         history for the seasonal-naive baseline.
         """
-        cfg.evaluation.naive_period = 24
+        cfg.evaluation.naive_period = 1
         from src.common.superset import (
             build_manifest,
             superset_paths,
@@ -228,8 +228,9 @@ class TestTrainMain:
         """Positive: the resolved naive_period reaches metrics and baselines.
 
         resolve_naive_period is invoked with temporal resolution +
-        evaluation.naive_period, and the resolved lag + config metrics are
-        threaded to compute_metrics and both baselines.
+        evaluation.naive_period; the resolved season (in days) becomes the
+        seasonal baseline's season, and its row lag (24 rows per day at
+        hourly) reaches compute_metrics and both baselines' metrics.
         """
         cfg = sample_config
         cfg.evaluation.run_analysis_after_train = False
@@ -251,6 +252,9 @@ class TestTrainMain:
                     "timestamp": pd.date_range(
                         "2023-12-30", periods=28, freq="h", tz="UTC"
                     ),
+                    "delivery_date": pd.Timestamp("2023-12-30")
+                    + pd.to_timedelta(np.arange(28) // 24, unit="D"),
+                    "slot": np.arange(28) % 24,
                     cfg.data.target_col: np.arange(28, dtype=float),
                 }
             ),
@@ -289,7 +293,7 @@ class TestTrainMain:
         # XGBoost validation metrics: resolved lag + config metrics.
         _, compute_kwargs = mock_compute_metrics.call_args
         assert mock_compute_metrics.call_args[0][2] == cfg.evaluation.metrics
-        assert compute_kwargs["naive_period"] == 999
+        assert compute_kwargs["naive_period"] == 999 * 24
         assert "y_train" in compute_kwargs  # mase needs it
 
         # Both baselines: metrics_list + naive_period threaded in; the
@@ -299,8 +303,8 @@ class TestTrainMain:
         assert models[1].season_length == 999
         for call in mock_score_baseline.call_args_list:
             assert call.kwargs["metrics_list"] == cfg.evaluation.metrics
-            assert call.kwargs["naive_period"] == 999
-            assert len(call.args[1]) == n_val  # the val origins
+            assert call.kwargs["naive_period"] == 999 * 24
+            assert len(call.args[1]) == n_val  # the val target periods
 
         # Baseline runs log their val predictions (DM reference candidates).
         baseline_logs = [
@@ -309,7 +313,13 @@ class TestTrainMain:
         assert len(baseline_logs) == 2
         for call in baseline_logs:
             preds = call.kwargs["predictions"]
-            assert list(preds.columns) == ["timestamp", "y_true", "y_pred"]
+            assert list(preds.columns) == [
+                "timestamp",
+                "delivery_date",
+                "slot",
+                "y_true",
+                "y_pred",
+            ]
             assert len(preds) == n_val
 
     @mock.patch("src.training.main.log_evaluation_results")
@@ -351,7 +361,7 @@ class TestTrainMain:
         assert isinstance(args[2], pd.DataFrame) and len(args[2]) == 24
         assert args[3] == "val"  # split prefix drives the artifact names
         assert args[4] == mock_log.call_args_list[0][1]["feature_names"]
-        # The resolved naive_period (pinned to 24 by the fixture helper).
+        # The row lag of the season (1 day pinned by the fixture helper).
         assert kwargs == {"naive_period": 24}
         # Artifacts-only attach (empty metrics) to the PRIMARY run id.
         mock_log_eval_results.assert_called_once_with(

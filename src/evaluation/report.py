@@ -423,13 +423,15 @@ def build_dm_report(
 #: Footnote per DM mode: what is paired and which lag rule applies.
 _DM_MODE_NOTES: dict[str, str] = {
     "one_step": (
-        "\n\n_Mode one_step: one-step-ahead errors paired on the target time "
-        "(multi-step runs contribute step 1); HLN with h=1; HAC lags = "
-        "floor(4·(n/100)^(2/9)) (Newey–West)._"
+        "\n\n_Mode one_step: errors of each origin's own period(s) (the "
+        "day-ahead hours; multi-step runs contribute lead 0) paired on the "
+        "target time; HLN with h=1; HAC lags = floor(4·(n/100)^(2/9)) "
+        "(Newey–West)._"
     ),
     "trajectory": (
         "\n\n_Mode trajectory: per forecast origin, the mean loss over steps "
-        "1..H, paired on the origin; HLN with h=H; HAC lags = max(H−1, "
+        "1..H, paired on the origin; HLN with h = origin periods spanned "
+        "(1 for the day-ahead day); HAC lags = max(h−1, "
         "floor(4·(n/100)^(2/9)))._"
     ),
 }

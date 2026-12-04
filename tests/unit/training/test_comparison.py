@@ -21,6 +21,7 @@ from src.training.comparison import (
     log_dm_result,
     loss_from_errors,
     newey_west_lags,
+    periods_spanned,
     trajectory_losses,
 )
 
@@ -179,6 +180,56 @@ class TestLoadPredictionsHappyPath:
         assert len(result) == 2
         assert (result["horizon_step"] == 1).all()
         assert list(result["y_pred"]) == [1.1, 2.1]
+
+
+    @mock.patch("src.training.comparison.mlflow.artifacts.download_artifacts")
+    def test_day_ahead_artifact_keeps_lead_zero(self, mock_download, tmp_path):
+        """Positive: a day-ahead run contributes every hour of its own day."""
+        local = tmp_path / "preds.parquet"
+        _day_ahead(n_days=2, days_ahead=2).to_parquet(local, index=False)
+        mock_download.return_value = str(local)
+        result = load_predictions(_make_cfg(tmp_path), "run-123", "val")
+        assert len(result) == 2 * 24
+        assert (result["lead"] == 0).all()
+
+
+def _day_ahead(n_days=30, days_ahead=1, seed=0):
+    """Long-format day-ahead predictions: one origin per day, 24 slots/day."""
+    rng = np.random.default_rng(seed)
+    rows = []
+    for d in range(n_days):
+        day = pd.Timestamp("2024-01-01") + pd.Timedelta(days=d)
+        origin = pd.Timestamp(day - pd.Timedelta(hours=13), tz="UTC")
+        for step in range(24 * days_ahead):
+            lead, slot = divmod(step, 24)
+            y = float(rng.normal(50, 5))
+            rows.append(
+                {
+                    "origin_timestamp": origin,
+                    "horizon_step": step + 1,
+                    "lead": lead,
+                    "timestamp": pd.Timestamp(
+                        day + pd.Timedelta(days=lead, hours=slot - 1), tz="UTC"
+                    ),
+                    "delivery_date": day + pd.Timedelta(days=lead),
+                    "slot": slot,
+                    "y_true": y,
+                    "y_pred": y + 1.0,
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+class TestPeriodsSpanned:
+    def test_day_ahead_spans_one_day(self):
+        assert periods_spanned(_day_ahead(days_ahead=1, n_days=3)) == 1
+
+    def test_three_days_ahead(self):
+        assert periods_spanned(_day_ahead(days_ahead=3, n_days=3)) == 3
+
+    def test_falls_back_to_steps_without_delivery_dates(self):
+        df = _day_ahead(n_days=2).drop(columns=["delivery_date"])
+        assert periods_spanned(df) == 24
 
 
 # ---------------------------------------------------------------------------
@@ -518,6 +569,23 @@ class TestCompareRunsTrajectory:
         assert row.n_pairs == 40
         assert row.lags == max(3 - 1, newey_west_lags(40))
         assert "worse" in row.verdict
+
+    def test_day_ahead_lags_follow_days_not_hours(self, tmp_path):
+        """Positive: 24 steps within one delivery day -> HLN h = 1, NW lags."""
+        ref = _day_ahead(n_days=60)
+        noise = np.random.default_rng(4).normal(0, 0.3, len(ref))
+        cand = ref.assign(y_pred=ref["y_pred"] + 0.5 + noise)
+        (row,) = self._compare(tmp_path, {"ref": ref, "cand": cand}, ["cand"])
+        assert row.n_pairs == 60
+        assert row.lags == newey_west_lags(60)
+
+    def test_multi_day_trajectories_overlap(self, tmp_path):
+        """Positive: 3-day trajectories from daily origins -> at least 2 lags."""
+        ref = _day_ahead(n_days=10, days_ahead=3)
+        noise = np.random.default_rng(5).normal(0, 0.3, len(ref))
+        cand = ref.assign(y_pred=ref["y_pred"] + 0.5 + noise)
+        (row,) = self._compare(tmp_path, {"ref": ref, "cand": cand}, ["cand"])
+        assert row.lags == max(2, newey_west_lags(10))
 
     def test_single_step_candidate_not_applicable(self, tmp_path):
         frames = {"ref": _long(), "flat": _single()}

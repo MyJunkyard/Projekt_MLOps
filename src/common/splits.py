@@ -15,6 +15,25 @@ from src.common.clock import delivery_dates, market_tz
 from src.config.models import DataConfig
 
 
+def split_ids_for_dates(
+    dates: pd.Series | pd.DatetimeIndex | np.ndarray, data: DataConfig
+) -> np.ndarray:
+    """Return the split id of every local delivery date: 0 train, 1 val, 2 test.
+
+    Args:
+        dates: Tz-naive local delivery dates.
+        data: ``DataConfig`` with the ``train_end`` and ``val_end`` boundaries.
+
+    Returns:
+        Integer array aligned with ``dates``.
+    """
+    values = pd.DatetimeIndex(np.asarray(dates).ravel())
+    train_end = pd.Timestamp(data.train_end)
+    val_end = pd.Timestamp(data.val_end)
+    ids = np.where(values < train_end, 0, np.where(values < val_end, 1, 2))
+    return ids.reshape(np.shape(dates))
+
+
 def split_ids(timestamps: pd.Series | pd.DatetimeIndex, data: DataConfig) -> np.ndarray:
     """Return the split id of every timestamp: 0 train, 1 val, 2 test.
 
@@ -27,9 +46,7 @@ def split_ids(timestamps: pd.Series | pd.DatetimeIndex, data: DataConfig) -> np.
         Integer array aligned with ``timestamps``.
     """
     dates = delivery_dates(timestamps, market_tz(data.entsoe.bidding_zone))
-    train_end = pd.Timestamp(data.train_end)
-    val_end = pd.Timestamp(data.val_end)
-    return np.where(dates < train_end, 0, np.where(dates < val_end, 1, 2))
+    return split_ids_for_dates(dates, data)
 
 
 def get_split_masks(

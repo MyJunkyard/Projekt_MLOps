@@ -5,18 +5,20 @@ No imports from training/evaluation orchestration (like common.metrics).
 
 Two comparison modes (``evaluation.dm_mode`` / ``report --dm-mode``):
 
-- ``one_step`` (default): the one-step-ahead errors of both runs (multi-step
-  runs contribute their ``horizon_step == 1`` rows), paired on the target
+- ``one_step``: the forecasts of each origin's own period(s) — the 24
+  day-ahead hours at hourly resolution (multi-step runs contribute their
+  ``lead == 0`` rows, single-step runs every row), paired on the target
   timestamp. Works for every strategy, so it is the common yardstick across
   series. HLN uses ``h = 1``; the long-run variance uses the automatic
-  Newey–West lag count, because hourly errors stay autocorrelated (one bad
-  evening spike gives several bad hours) whatever the horizon.
+  Newey–West lag count, because the hours of one auction share their errors.
 - ``trajectory``: "is the whole H-step forecast better?". Both runs must be
   multi-step with the same steps 1..H; each forecast origin's loss is the
-  mean loss over its H steps, paired on the origin. HLN uses ``h = H``; the
-  lag count is at least ``H - 1``, because forecasts from origins less than
-  H steps apart share target hours. A ``single_step`` run (no trajectory)
-  or one with a different horizon gets a "not applicable" row.
+  mean loss over its H steps (one loss per delivery day for the day-ahead
+  run), paired on the origin. HLN uses ``h`` = the number of origin periods
+  a trajectory spans; the lag count is at least ``h - 1``, because forecasts
+  from origins less than ``h`` periods apart share target periods. A
+  ``single_step`` run (no trajectory) or one with a different horizon gets a
+  "not applicable" row.
 
 Results are logged per mode, so one run can carry both.
 """
@@ -48,6 +50,7 @@ __all__ = [
     "log_dm_result",
     "loss_from_errors",
     "newey_west_lags",
+    "periods_spanned",
     "trajectory_losses",
 ]
 
@@ -56,6 +59,8 @@ _ALPHA = 0.05
 
 _ORIGIN_COL = "origin_timestamp"
 _STEP_COL = "horizon_step"
+_LEAD_COL = "lead"
+_DATE_COL = "delivery_date"
 
 
 class NoTrajectoryError(ValueError):
@@ -296,15 +301,17 @@ def load_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFra
 
     Returns:
         DataFrame with columns ``timestamp``, ``y_true``, ``y_pred`` (extra
-        columns are kept). Multi-step runs log long-format predictions with a
-        ``horizon_step`` column; only step 1 is returned.
+        columns are kept). Multi-step runs log long-format predictions; only
+        the rows of each origin's own period(s) (``lead == 0``) are returned.
 
     Raises:
         ValueError: If the artifact is missing (actionable error naming
             ``make evaluate RUN_ID=``).
     """
     df = _read_predictions(cfg, run_id, split)
-    if _STEP_COL in df.columns:
+    if _LEAD_COL in df.columns:
+        df = df[df[_LEAD_COL] == 0].reset_index(drop=True)
+    elif _STEP_COL in df.columns:
         df = df[df[_STEP_COL] == 1].reset_index(drop=True)
     return df
 
@@ -387,9 +394,10 @@ def _row(
 
 
 #: Minimum share of each run's observations that must find a partner. A
-#: ``direct`` run lacks its last H - 1 origins and selections can drop a few
-#: NaN rows, so exact equality is too strict; a different split or
-#: resolution (daily vs hourly overlaps in 1 of 24 timestamps) must still fail.
+#: multi-day run lacks the origins whose later days cross a split boundary
+#: and selections can drop a few NaN rows, so exact equality is too strict; a
+#: different split or resolution (daily vs hourly overlaps in 1 of 24
+#: timestamps) must still fail.
 _MIN_PAIRED_SHARE = 0.9
 
 
@@ -435,6 +443,17 @@ def _one_step_losses(df: pd.DataFrame, loss: str) -> pd.Series:
     if losses.index.has_duplicates:
         raise ValueError("One-step predictions hold duplicate timestamps")
     return losses
+
+
+def periods_spanned(df: pd.DataFrame) -> int:
+    """Origin periods one trajectory spans (delivery dates per origin).
+
+    Falls back to the number of steps for artifacts without
+    ``delivery_date``.
+    """
+    if _DATE_COL not in df.columns:
+        return int(df[_STEP_COL].nunique())
+    return int(df.groupby(_ORIGIN_COL)[_DATE_COL].nunique().max())
 
 
 def _steps(df: pd.DataFrame) -> tuple[int, ...]:
@@ -488,7 +507,7 @@ def compare_runs(
             ) from exc
         reference_steps = _steps(reference_df)
         reference_losses = trajectory_losses(reference_df, loss)
-        h = len(reference_steps)
+        h = periods_spanned(reference_df)
     else:
         reference_losses = _one_step_losses(
             load_predictions(cfg, reference_id, split), loss

@@ -71,13 +71,18 @@ class TestFeatureAvailability:
         """Positive: availability comes from the schema; only calendar is known."""
         _, schema = sample_superset_frame
         availability = feature_availability(
-            schema, ["hour", "lag_1h", "warsaw__temperature_2m"]
+            schema,
+            [
+                "hour",
+                "price_eur_mwh_seasonal_fresh",
+                "warsaw__temperature_2m_recent_0h",
+            ],
         )
         assert availability == {
             "hour": "known_future",
-            "lag_1h": "observed",
-            "warsaw__temperature_2m": "observed",
+            "price_eur_mwh_seasonal_fresh": "observed",
+            "warsaw__temperature_2m_recent_0h": "observed",
         }
         assert is_known_future(availability["hour"])
-        assert not is_known_future(availability["warsaw__temperature_2m"])
-        assert not is_known_future(availability["lag_1h"])
+        assert not is_known_future(availability["warsaw__temperature_2m_recent_0h"])
+        assert not is_known_future(availability["price_eur_mwh_seasonal_fresh"])

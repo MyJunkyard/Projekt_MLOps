@@ -1,18 +1,22 @@
-"""training/baselines.py — Rolling-origin naive baselines.
+"""training/baselines.py — Naive day-ahead baselines.
 
-Both baselines follow the forecast-origin convention of
-:mod:`src.training.horizon`: an origin ``t`` knows the target up to ``t - 1``
-and step ``h`` forecasts the target at ``τ = t + (h - 1) * step``.
+Both baselines forecast a target period ``(T, slot)`` from the period target
+known at its origin ``O = T - lead`` (``training.horizon``), the standard
+naive benchmarks of electricity price forecasting:
 
-- **Persistence:** ``ŷ(t, h) = y(t - 1)`` for every step ``h``.
-- **Seasonal naive** (season ``s`` native steps):
-  ``ŷ(t, h) = y(τ - s * ceil(h / s) * step)`` — ``y(t - s)`` at ``h = 1``; the
-  reference time is always ``≤ t - 1``, also when ``H > s``.
+- **Persistence:** the freshest same-slot value known at the origin,
+  ``ŷ(T, slot) = y(O - m, slot)``, where ``m`` is the freshest known lag
+  (``common.clock.fresh_lag``: 1 for prices, which are all known for the day
+  before; 2 for a load-weighted daily/weekly target, whose load of the day
+  before is not yet published). At hourly resolution and lead 0 that is
+  ``y(D-1, h)``.
+- **Seasonal naive** (season ``s`` origin periods, 7 days by default): the
+  same slot ``s * ceil((lead + m) / s)`` periods before ``T`` — ``y(D-7, h)``
+  for the day-ahead hours.
 
-History is looked up **by timestamp** in the target series with
-``Series.asof`` (last observed value at or before the reference time), so
-gaps and rows dropped by the NaN policy never shift a value onto the wrong
-period. The baselines need that history at predict time
+Values are looked up **by key** ``(delivery_date, slot)`` in the period
+target, never by position, so a missing period yields NaN instead of a value
+from the wrong day. The baselines need that history at predict time
 (``requires_context``); ``predict(X)`` therefore raises.
 
 **Cloudpickle caveat:** these classes are cloudpickled *by reference*
@@ -27,91 +31,43 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
+from src.common.clock import DAYS_PER_PERIOD, DELIVERY_DATE_COL, SLOT_COL, fresh_lag
 from src.common.metrics import compute_metrics
 from src.training.horizon import score_steps
 
-#: Default native period (hourly).
-_HOURLY = pd.Timedelta(hours=1)
 
-
-def _lookup_asof(target_by_ts: pd.Series, ref_ts: pd.Series) -> np.ndarray:
-    """Last observed target at or before each reference time (NaN if none)."""
-    series = target_by_ts.dropna()
-    series = series[~series.index.duplicated(keep="last")].sort_index()
-    ref = pd.DatetimeIndex(pd.Series(ref_ts).to_numpy())
-    if series.empty:
-        return np.full(len(ref), np.nan)
-    positions = series.index.searchsorted(ref, side="right") - 1
-    values = series.to_numpy(dtype=float)
-    out = np.where(positions >= 0, values[np.clip(positions, 0, None)], np.nan)
-    return np.asarray(out, dtype=float)
-
-
-def persistence_forecast(
-    origin_ts: pd.Series,
-    target_by_ts: pd.Series,
-    step: pd.Timedelta,
-    horizon: int,
-) -> np.ndarray:
-    """``(n, H)`` persistence forecasts: ``y(t - 1)`` repeated over the steps.
+def target_lookup(frame: pd.DataFrame, target_col: str) -> pd.Series:
+    """The period target indexed by ``(delivery_date, slot)`` (NaN dropped).
 
     Args:
-        origin_ts: Origin timestamps (tz-aware UTC).
-        target_by_ts: Target values indexed by timestamp.
-        step: One native period.
-        horizon: Number of steps H (≥ 1).
+        frame: A superset frame (``delivery_date``, ``slot``, the target).
+        target_col: The target column.
 
     Returns:
-        Float array of shape ``(len(origin_ts), horizon)``; NaN where an
-        origin has no history.
+        The target series with a ``(delivery_date, slot)`` MultiIndex.
     """
-    origin = pd.Series(origin_ts).reset_index(drop=True)
-    last = _lookup_asof(target_by_ts, origin - step)
-    return np.repeat(last[:, None], horizon, axis=1)
-
-
-def seasonal_naive_forecast(
-    origin_ts: pd.Series,
-    target_by_ts: pd.Series,
-    step: pd.Timedelta,
-    horizon: int,
-    season_length: int,
-) -> np.ndarray:
-    """``(n, H)`` seasonal-naive forecasts (see the module docstring).
-
-    Args:
-        origin_ts: Origin timestamps (tz-aware UTC).
-        target_by_ts: Target values indexed by timestamp.
-        step: One native period.
-        horizon: Number of steps H (≥ 1).
-        season_length: Season ``s`` in native steps (≥ 1).
-
-    Returns:
-        Float array of shape ``(len(origin_ts), horizon)``; NaN where an
-        origin has no history.
-
-    Raises:
-        ValueError: If ``season_length`` < 1.
-    """
-    if season_length < 1:
-        raise ValueError(f"season_length must be >= 1, got {season_length}")
-    origin = pd.Series(origin_ts).reset_index(drop=True)
-    columns = []
-    for h in range(1, horizon + 1):
-        seasons_back = -(-h // season_length)  # ceil(h / s)
-        offset = (h - 1) - season_length * seasons_back  # always <= -1
-        columns.append(_lookup_asof(target_by_ts, origin + offset * step))
-    return np.column_stack(columns) if columns else np.empty((len(origin), 0))
+    series = frame.set_index([DELIVERY_DATE_COL, SLOT_COL])[target_col].dropna()
+    return series[~series.index.duplicated(keep="last")].sort_index()
 
 
 class _NaiveBaseline:
-    """Shared behaviour: no features, history-driven predictions."""
+    """Shared behaviour: no features, history-driven predictions.
+
+    Args:
+        resolution: Temporal resolution (the period length and fresh lag).
+        publication_lag_hours: ``None`` when the target is known up to the
+            day before the origin (prices); the load's publication delay for a
+            load-weighted daily/weekly target.
+    """
 
     #: Predictions need the target history (``training.sequence`` probe).
     requires_context = True
 
-    def __init__(self, step: pd.Timedelta = _HOURLY) -> None:
-        self.step = pd.Timedelta(step)
+    def __init__(
+        self, resolution: str = "hourly", publication_lag_hours: int | None = None
+    ) -> None:
+        self.resolution = resolution
+        self.publication_lag_hours = publication_lag_hours
 
     def fit(
         self, X: npt.ArrayLike | None = None, y: npt.ArrayLike | None = None
@@ -120,21 +76,54 @@ class _NaiveBaseline:
         return self
 
     def predict(self, X: npt.ArrayLike) -> np.ndarray:
-        """Not supported — the baselines need timestamps and history.
+        """Not supported — the baselines need the target grid and history.
 
         Raises:
-            TypeError: Always; use ``predict_origins``.
+            TypeError: Always; use ``predict_grid``.
         """
         raise TypeError(
             f"{type(self).__name__} forecasts from the target history: call "
-            "predict_origins(origin_ts, target_by_ts, horizon)."
+            "predict_grid(target_dates, slots, lead, history)."
         )
 
-    def predict_origins(
-        self, origin_ts: pd.Series, target_by_ts: pd.Series, horizon: int = 1
-    ) -> np.ndarray:
-        """``(n, H)`` forecasts for the given origins."""
+    def offsets(self, slots: np.ndarray, lead: np.ndarray) -> np.ndarray:
+        """Periods between each target period and the value it is forecast with."""
         raise NotImplementedError
+
+    def _fresh(self, slots: np.ndarray) -> np.ndarray:
+        return fresh_lag(self.resolution, slots, self.publication_lag_hours)
+
+    def predict_grid(
+        self,
+        target_dates: npt.ArrayLike,
+        slots: npt.ArrayLike,
+        lead: npt.ArrayLike,
+        history: pd.Series,
+    ) -> np.ndarray:
+        """Forecast every target period of a grid.
+
+        Args:
+            target_dates: ``(n, H)`` delivery dates of the target periods.
+            slots: Their slots (broadcastable to ``(n, H)``).
+            lead: Their leads in origin periods (broadcastable to ``(n, H)``).
+            history: The period target (:func:`target_lookup`).
+
+        Returns:
+            ``(n, H)`` forecasts; NaN where the reference period is missing.
+        """
+        dates = np.asarray(target_dates, dtype="datetime64[ns]")
+        if dates.ndim == 1:
+            dates = dates[:, None]
+        slots_arr = np.broadcast_to(np.asarray(slots, dtype=np.int64), dates.shape)
+        lead_arr = np.broadcast_to(np.asarray(lead, dtype=np.int64), dates.shape)
+        offsets = self.offsets(slots_arr, lead_arr)
+        period = np.timedelta64(DAYS_PER_PERIOD[self.resolution], "D")
+        sources = dates - offsets * period
+        keys = pd.MultiIndex.from_arrays(
+            [pd.DatetimeIndex(sources.ravel()), slots_arr.ravel()]
+        )
+        values = history.reindex(keys).to_numpy(dtype=float)
+        return values.reshape(dates.shape)
 
     @property
     def feature_importances_(self) -> np.ndarray:
@@ -143,58 +132,64 @@ class _NaiveBaseline:
 
 
 class PersistenceModel(_NaiveBaseline):
-    """Persistence baseline: every step forecasts the last observed value."""
+    """Persistence: the freshest same-slot value known at the origin."""
 
-    def predict_origins(
-        self, origin_ts: pd.Series, target_by_ts: pd.Series, horizon: int = 1
-    ) -> np.ndarray:
-        """``(n, H)`` persistence forecasts (see :func:`persistence_forecast`)."""
-        return persistence_forecast(origin_ts, target_by_ts, self.step, horizon)
+    def offsets(self, slots: np.ndarray, lead: np.ndarray) -> np.ndarray:
+        """``lead + m`` periods back (``y(O - m, slot)``)."""
+        return lead + self._fresh(slots)
 
 
 class SeasonalNaiveModel(_NaiveBaseline):
-    """Seasonal-naive baseline: the same period one (or more) seasons back.
+    """Seasonal naive: the same slot in the latest season known at the origin.
 
     Args:
-        season_length: The resolved ``naive_period`` in native steps (168
-            hourly / 7 daily / 1 weekly).
-        step: Duration of one native step.
+        season_length: Season in origin periods (the resolved ``naive_period``:
+            7 days at hourly/daily, 1 week at weekly).
+        resolution: Temporal resolution.
+        publication_lag_hours: See :class:`_NaiveBaseline`.
     """
 
     def __init__(
-        self, season_length: int = 168, step: pd.Timedelta = _HOURLY
+        self,
+        season_length: int = 7,
+        resolution: str = "hourly",
+        publication_lag_hours: int | None = None,
     ) -> None:
-        super().__init__(step)
+        if season_length < 1:
+            raise ValueError(f"season_length must be >= 1, got {season_length}")
+        super().__init__(resolution, publication_lag_hours)
         self.season_length = season_length
 
-    def predict_origins(
-        self, origin_ts: pd.Series, target_by_ts: pd.Series, horizon: int = 1
-    ) -> np.ndarray:
-        """``(n, H)`` forecasts (see :func:`seasonal_naive_forecast`)."""
-        return seasonal_naive_forecast(
-            origin_ts, target_by_ts, self.step, horizon, self.season_length
-        )
+    def offsets(self, slots: np.ndarray, lead: np.ndarray) -> np.ndarray:
+        """``s * ceil((lead + m) / s)`` periods back."""
+        season = self.season_length
+        return season * -(-(lead + self._fresh(slots)) // season)
 
 
 def score_baseline(
     model: _NaiveBaseline,
-    origin_ts: pd.Series,
-    target_by_ts: pd.Series,
+    target_dates: npt.ArrayLike,
+    slots: npt.ArrayLike,
+    lead: npt.ArrayLike,
+    history: pd.Series,
     Y_true: npt.ArrayLike,
     *,
     metrics_list: Sequence[str] = ("rmse", "mae"),
     naive_period: int | None = None,
     y_train: npt.ArrayLike | None = None,
 ) -> tuple[np.ndarray, dict[str, float]]:
-    """Forecast the origins with a baseline and score them.
+    """Forecast a target grid with a baseline and score it.
 
     Args:
         model: A :class:`PersistenceModel` or :class:`SeasonalNaiveModel`.
-        origin_ts: Origin timestamps of the scored split.
-        target_by_ts: Target history indexed by timestamp.
+        target_dates: ``(n, H)`` delivery dates of the scored target periods.
+        slots: Their slots.
+        lead: Their leads in origin periods.
+        history: The period target (:func:`target_lookup`).
         Y_true: ``(n, H)`` true targets (or a 1-D array for H = 1).
         metrics_list: Metric names for ``compute_metrics``.
-        naive_period: Seasonal-naive lag for ``rmae`` / ``mase``.
+        naive_period: Seasonal-naive lag of the scored series (``rmae`` /
+            ``mase``).
         y_train: Training target (``mase``).
 
     Returns:
@@ -203,21 +198,20 @@ def score_baseline(
         same keys as the primary model).
 
     Raises:
-        ValueError: If an origin has no history to forecast from.
+        ValueError: If a target period has no reference value.
     """
     Y = np.asarray(Y_true, dtype=float)
     if Y.ndim == 1:
         Y = Y[:, None]
-    horizon = Y.shape[1]
-    Y_pred = model.predict_origins(origin_ts, target_by_ts, horizon)
+    Y_pred = model.predict_grid(target_dates, slots, lead, history)
     missing = ~np.isfinite(Y_pred)
     if missing.any():
         raise ValueError(
-            f"{type(model).__name__}: {int(missing.any(axis=1).sum())} origin(s) "
-            "have no target history at the reference time"
+            f"{type(model).__name__}: {int(missing.any(axis=1).sum())} target "
+            "row(s) have no known reference value"
         )
     y_tr = None if y_train is None else np.asarray(y_train, dtype=float)
-    if horizon == 1:
+    if Y.shape[1] == 1:
         metrics = compute_metrics(
             Y[:, 0], Y_pred[:, 0], metrics_list, naive_period=naive_period, y_train=y_tr
         )

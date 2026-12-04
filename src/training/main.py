@@ -8,12 +8,14 @@ package that knows the run order.
 
 One runner per ``temporal.strategy``:
 
-- ``single_step`` — fit ``X_t -> y_t``.
+- ``single_step`` — one model over every superset row: each target period
+  forecast from its own origin (at hourly resolution a pooled model over the
+  24 delivery hours of each day).
 - ``direct``      — one model per step, wrapped in a ``DirectEnsemble``.
-- ``shared``      — one model on the stacked ``(t, h)`` dataset with a
-  ``horizon_step`` feature.
-- ``native``      — a natively multi-horizon sequence model (TFT) decodes
-  all H steps itself.
+- ``shared``      — one model on the stacked ``(origin, step)`` dataset with
+  a ``horizon_step`` feature.
+- ``native``      — a natively multi-horizon sequence model decodes all H
+  steps itself.
 
 Multi-step runs log ``{metric}_h{h}`` and ``{metric}_h_mean`` and a
 long-format ``predictions_val.parquet`` (see ``training.horizon``).
@@ -29,6 +31,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from src.common.clock import DELIVERY_DATE_COL, SLOT_COL
 from src.common.logsetup import setup_logging
 from src.common.metrics import compute_metrics
 from src.common.schema import FeatureSchema
@@ -41,12 +44,12 @@ from src.training.baselines import (
     PersistenceModel,
     SeasonalNaiveModel,
     score_baseline,
+    target_lookup,
 )
 from src.training.ensemble import DirectEnsemble
-from src.training.fitting import FitResult, SequenceInputs, fit_model
+from src.training.fitting import FitResult, fit_model
 from src.training.horizon import (
     HORIZON_STEP_COL,
-    STEP_BY_RESOLUTION,
     long_predictions,
     score_steps,
     stack_shared,
@@ -55,17 +58,15 @@ from src.training.horizon import (
 )
 from src.training.loader import (
     HorizonBundle,
+    lead0_view,
     load_model,
     load_superset_features,
     resolve_naive_period,
+    row_naive_lag,
+    target_publication_lag,
 )
 from src.training.registry import log_to_mlflow
-from src.training.sequence import (
-    feature_availability,
-    is_native_horizon,
-    predict_sequence,
-    requires_context,
-)
+from src.training.sequence import requires_context
 
 # Stable module logger name (not __name__ — `python -m` sets __name__ to
 # "__main__", which would bypass the configured src handlers).
@@ -75,25 +76,31 @@ logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 @dataclass
 class BaselineInputs:
-    """What the baselines forecast and score on (the val origins).
+    """What the baselines forecast and score on (the primary model's val rows).
 
     Attributes:
-        origin_ts: Val origin timestamps (the primary model's scored rows).
-        target_by_ts: Target history indexed by timestamp.
+        target_dates: ``(n, H)`` delivery dates of the scored target periods.
+        slots: Their slots (broadcastable to ``(n, H)``).
+        lead: Their leads in origin periods (broadcastable to ``(n, H)``).
+        history: The period target by ``(delivery_date, slot)``.
+        target_lag: Publication delay of the period target (``None``: prices).
         Y_val: ``(n, H)`` val targets (``H = 1`` for single_step).
-        y_train: Training target (step 1; ``mase`` denominator).
-        step: One native period.
-        multi_step: Whether the run is multi-step (metric keys, artifact shape).
+        y_train: Training target (``mase`` denominator).
+        metric_naive_period: Seasonal-naive lag of the scored series.
         row_counts: Rows per split, logged as ``n_rows_*``.
+        predictions: Builds the predictions artifact from ``(n, H)`` forecasts.
     """
 
-    origin_ts: pd.Series
-    target_by_ts: pd.Series
+    target_dates: np.ndarray
+    slots: np.ndarray
+    lead: np.ndarray
+    history: pd.Series
+    target_lag: int | None
     Y_val: np.ndarray
     y_train: np.ndarray
-    step: pd.Timedelta
-    multi_step: bool
+    metric_naive_period: int
     row_counts: dict[str, int]
+    predictions: Callable[[np.ndarray], pd.DataFrame]
 
 
 @dataclass
@@ -130,30 +137,6 @@ def _model_tags(model: Any, output_horizon: int | None = None) -> dict[str, str]
     if output_horizon is not None and output_horizon > 1:
         tags["output_horizon"] = str(output_horizon)
     return tags or None
-
-
-def _configure_sequence_model(model: Any, cfg: PipelineConfig) -> None:
-    """Native-horizon models decode ``temporal.horizon`` steps by default."""
-    if is_native_horizon(model) and getattr(model, "max_prediction_length", 0) is None:
-        model.max_prediction_length = cfg.temporal.horizon
-
-
-def _sequence_inputs(
-    model: Any,
-    clean: pd.DataFrame,
-    train_mask: np.ndarray,
-    val_mask: np.ndarray,
-    schema: FeatureSchema,
-    feature_cols: list[str],
-) -> SequenceInputs | None:
-    """Timestamps + feature availability for a context-requiring model, else None."""
-    if not requires_context(model):
-        return None
-    return SequenceInputs(
-        timestamps=clean.loc[train_mask, "timestamp"],
-        val_timestamps=clean.loc[val_mask, "timestamp"],
-        feature_availability=feature_availability(schema, feature_cols),
-    )
 
 
 def _attach_val_analysis(
@@ -194,13 +177,12 @@ def _require_bundle(loaded: Any, strategy: str) -> HorizonBundle:
 
 
 def _refuse_sequence_model(model: Any, cfg: PipelineConfig) -> None:
-    """Direct / shared fit tabular rows — sequence models must use native."""
+    """Tabular strategies fit independent rows — sequence models must use native."""
     if requires_context(model):
         raise ValueError(
             f"{cfg.model.model_type} is a sequence model; temporal.strategy "
             f"{cfg.temporal.strategy!r} fits independent tabular rows. Use "
-            "'native' (natively multi-horizon models, e.g. the TFT) or "
-            "'single_step'."
+            "'native' (natively multi-horizon models, e.g. the TFT)."
         )
 
 
@@ -212,7 +194,7 @@ def _refuse_sequence_model(model: Any, cfg: PipelineConfig) -> None:
 def _run_single_step(
     cfg: PipelineConfig, loaded: Any, naive_period: int
 ) -> TrainOutcome:
-    """Fit ``X_t -> y_t`` and score it on the val split."""
+    """Fit one model over every target period and score it on the val split."""
     if isinstance(loaded, HorizonBundle):
         raise TypeError("single_step expects the 5-tuple from load_superset_features")
     X_splits, y_splits, feature_names, subset_schema, clean_frame = loaded
@@ -224,11 +206,12 @@ def _run_single_step(
         name: int(len(split))
         for name, split in zip(("train", "val", "test"), X_splits, strict=True)
     }
-    train_mask, val_mask, _ = get_split_masks(clean_frame, cfg.data)
+    _, val_mask, _ = get_split_masks(clean_frame, cfg.data)
+    row_lag = row_naive_lag(cfg.temporal.resolution, naive_period)
 
     logger.info("Loading model: %s", cfg.model.type)
     model, fit_options = load_model(cfg.model)
-    _configure_sequence_model(model, cfg)
+    _refuse_sequence_model(model, cfg)
     logger.info("Training %s (single_step)", cfg.model.model_type)
     fit: FitResult = fit_model(
         model,
@@ -238,24 +221,16 @@ def _run_single_step(
         y_val,
         fit_options,
         feature_names=feature_names,
-        sequence_inputs=_sequence_inputs(
-            model, clean_frame, train_mask, val_mask, subset_schema, feature_names
-        ),
     )
     logger.info("Training complete")
 
     logger.info("Evaluating on validation set")
-    if requires_context(model):
-        y_pred = predict_sequence(
-            model, clean_frame, val_mask, feature_names, cfg.data.target_col
-        )
-    else:
-        y_pred = np.asarray(model.predict(X_val))
+    y_pred = np.asarray(model.predict(X_val))
     metrics = compute_metrics(
         y_val,
         y_pred,
         cfg.evaluation.metrics,
-        naive_period=naive_period,
+        naive_period=row_lag,
         y_train=np.asarray(y_train, dtype=float),
     )
     for name, value in metrics.items():
@@ -264,12 +239,8 @@ def _run_single_step(
     # Val-split predictions frame: positional (np.asarray) to avoid index
     # alignment between the clean frame and y_val.
     df_val = clean_frame[val_mask].reset_index(drop=True)
-    predictions_val = pd.DataFrame(
-        {
-            "timestamp": np.asarray(df_val["timestamp"]),
-            "y_true": np.asarray(y_val, dtype=float),
-            "y_pred": np.asarray(y_pred, dtype=float),
-        }
+    predictions_val = _single_step_predictions(
+        df_val, np.asarray(y_val, dtype=float), y_pred
     )
 
     logger.info("Logging %s to MLflow", cfg.model.model_type)
@@ -292,28 +263,44 @@ def _run_single_step(
         model_tags=_model_tags(model),
     )
 
-    analysis_kwargs: dict[str, Any] = {"naive_period": naive_period}
-    if requires_context(model):
-        analysis_kwargs["y_pred"] = y_pred
     _attach_val_analysis(
-        cfg, model, df_val, feature_names, primary_run_id, **analysis_kwargs
+        cfg, model, df_val, feature_names, primary_run_id, naive_period=row_lag
     )
 
     return TrainOutcome(
         run_id=primary_run_id,
         metrics=metrics,
         summary_metric=cfg.evaluation.primary_metric,
-        # The 5-tuple carries no full frame, so the history is the clean frame:
-        # rows dropped for NaN features fall back to the last observed value.
+        # Each row is its own origin: lead 0, its own date and slot.
         baseline=BaselineInputs(
-            origin_ts=df_val["timestamp"],
-            target_by_ts=clean_frame.set_index("timestamp")[cfg.data.target_col],
+            target_dates=df_val[DELIVERY_DATE_COL].to_numpy()[:, None],
+            slots=df_val[SLOT_COL].to_numpy()[:, None],
+            lead=np.zeros((len(df_val), 1), dtype=np.int64),
+            history=target_lookup(clean_frame, cfg.data.target_col),
+            target_lag=target_publication_lag(cfg),
             Y_val=np.asarray(y_val, dtype=float)[:, None],
             y_train=np.asarray(y_train, dtype=float),
-            step=STEP_BY_RESOLUTION[cfg.temporal.resolution],
-            multi_step=False,
+            metric_naive_period=row_lag,
             row_counts=row_counts,
+            predictions=lambda Y_pred: _single_step_predictions(
+                df_val, np.asarray(y_val, dtype=float), Y_pred[:, 0]
+            ),
         ),
+    )
+
+
+def _single_step_predictions(
+    df: pd.DataFrame, y_true: np.ndarray, y_pred: np.ndarray
+) -> pd.DataFrame:
+    """Single-step predictions artifact: target period keys, truth, forecast."""
+    return pd.DataFrame(
+        {
+            "timestamp": np.asarray(df["timestamp"]),
+            DELIVERY_DATE_COL: np.asarray(df[DELIVERY_DATE_COL]),
+            SLOT_COL: np.asarray(df[SLOT_COL]),
+            "y_true": np.asarray(y_true, dtype=float),
+            "y_pred": np.asarray(y_pred, dtype=float),
+        }
     )
 
 
@@ -336,8 +323,9 @@ def _finish_multi_step(
     values per input row: direct, native). A shared model emits one value
     per row (the step is an input feature) and stays servable.
     """
-    Y_val = bundle.Y[1].to_numpy(dtype=float)
-    y_train = bundle.Y[0]["y_h1"].to_numpy(dtype=float)
+    val = bundle.parts[1]
+    Y_val = val.Y.to_numpy(dtype=float)
+    y_train = bundle.parts[0].Y["y_h1"].to_numpy(dtype=float)
     Y_pred_val = np.asarray(Y_pred_val, dtype=float)
     if not np.isfinite(Y_pred_val).all():
         raise ValueError(
@@ -374,9 +362,7 @@ def _finish_multi_step(
         best_iteration=fit.best_iteration,
         best_score=fit.best_score,
         naive_period_resolved=naive_period,
-        predictions=long_predictions(
-            bundle.origin_ts[1], Y_val, Y_pred_val, bundle.step
-        ),
+        predictions=long_predictions(val, bundle.layout, Y_pred_val),
         learning_curve=learning_curve if learning_curve is not None
         else fit.learning_curve,
         training_history=fit.training_history,
@@ -385,31 +371,33 @@ def _finish_multi_step(
         ),
     )
 
-    # Step-1 view of the val split: y_h1 == y_t, so the target column of the
-    # valid val origins is exactly the step-1 truth.
-    df_val = bundle.clean_frame.loc[bundle.split_masks[1] & bundle.valid]
+    # The origins' own periods: superset rows the analysis can break down.
+    df_val, y_pred_rows = lead0_view(bundle, 1, Y_pred_val)
     _attach_val_analysis(
         cfg,
         model,
-        df_val.reset_index(drop=True),
+        df_val,
         bundle.feature_cols,
         primary_run_id,
-        naive_period=naive_period,
-        y_pred=Y_pred_val[:, 0],
-        y_train=y_train,
+        naive_period=row_naive_lag(cfg.temporal.resolution, naive_period),
+        y_pred=y_pred_rows,
     )
+    layout = bundle.layout
     return TrainOutcome(
         run_id=primary_run_id,
         metrics=metrics,
         summary_metric=f"{primary}_h_mean",
         baseline=BaselineInputs(
-            origin_ts=bundle.origin_ts[1],
-            target_by_ts=bundle.target_by_ts,
+            target_dates=val.target_dates,
+            slots=layout.slot,
+            lead=layout.lead,
+            history=bundle.history,
+            target_lag=bundle.target_lag,
             Y_val=Y_val,
             y_train=y_train,
-            step=bundle.step,
-            multi_step=True,
+            metric_naive_period=naive_period,
             row_counts=bundle.row_counts,
+            predictions=lambda Y_pred: long_predictions(val, layout, Y_pred),
         ),
     )
 
@@ -425,13 +413,14 @@ def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
         logger.info(
             "Training %s for step h=%d/%d", cfg.model.model_type, h, bundle.horizon
         )
+        train, val = bundle.parts[0], bundle.parts[1]
         fits.append(
             fit_model(
                 model,
-                bundle.X[0],
-                bundle.Y[0][f"y_h{h}"],
-                bundle.X[1],
-                bundle.Y[1][f"y_h{h}"],
+                train.X_steps[h - 1],
+                train.Y[f"y_h{h}"],
+                val.X_steps[h - 1],
+                val.Y[f"y_h{h}"],
                 fit_options,
                 feature_names=bundle.feature_cols,
             )
@@ -447,7 +436,7 @@ def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
         cfg,
         bundle,
         ensemble,
-        ensemble.predict(bundle.X[1]),
+        ensemble.predict_steps(bundle.parts[1].X_steps),
         naive_period,
         feature_names=bundle.feature_cols,
         schema=bundle.subset_schema,
@@ -458,10 +447,11 @@ def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
 
 
 def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOutcome:
-    """One model on the stacked ``(t, h)`` dataset (``horizon_step`` feature)."""
+    """One model on the stacked ``(origin, step)`` dataset (``horizon_step``)."""
     bundle = _require_bundle(loaded, "shared")
-    X_tr, y_tr, _ = stack_shared(bundle.X[0], bundle.Y[0], bundle.origin_ts[0])
-    X_va, y_va, _ = stack_shared(bundle.X[1], bundle.Y[1], bundle.origin_ts[1])
+    train, val = bundle.parts[0], bundle.parts[1]
+    X_tr, y_tr = stack_shared(train.X_steps, train.Y)
+    X_va, y_va = stack_shared(val.X_steps, val.Y)
     feature_names = [*bundle.feature_cols, HORIZON_STEP_COL]
 
     model, fit_options = load_model(cfg.model)
@@ -475,7 +465,7 @@ def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     fit = fit_model(
         model, X_tr, y_tr, X_va, y_va, fit_options, feature_names=feature_names
     )
-    Y_pred = unstack_shared(model.predict(X_va), len(bundle.X[1]), bundle.horizon)
+    Y_pred = unstack_shared(model.predict(X_va), len(val), bundle.horizon)
     return _finish_multi_step(
         cfg,
         bundle,
@@ -490,45 +480,17 @@ def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
 
 
 def _run_native(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOutcome:
-    """A natively multi-horizon sequence model decodes all H steps itself."""
-    bundle = _require_bundle(loaded, "native")
-    model, fit_options = load_model(cfg.model)
-    if not is_native_horizon(model):
-        raise ValueError(
-            f"temporal.strategy 'native' needs a natively multi-horizon model "
-            f"(e.g. src.training.wrappers.tft.TFTRegressor); {cfg.model.type} "
-            "is not — use 'direct' or 'shared' for tabular models."
-        )
-    _configure_sequence_model(model, cfg)
-    clean = bundle.clean_frame
-    train_mask, val_mask, _ = bundle.split_masks
-    feats = bundle.feature_cols
-    target = cfg.data.target_col
-    logger.info("Training %s (native, H=%d)", cfg.model.model_type, bundle.horizon)
-    fit = fit_model(
-        model,
-        clean.loc[train_mask, feats],
-        clean.loc[train_mask, target],
-        clean.loc[val_mask, feats],
-        clean.loc[val_mask, target],
-        fit_options,
-        feature_names=feats,
-        sequence_inputs=_sequence_inputs(
-            model, clean, train_mask, val_mask, bundle.subset_schema, feats
-        ),
-    )
-    # (n_val_rows, H) for every val row, then keep the valid origins.
-    Y_all = predict_sequence(model, clean, val_mask, feats, target, mode="all")
-    Y_pred = Y_all[bundle.valid[val_mask]]
-    return _finish_multi_step(
-        cfg,
-        bundle,
-        model,
-        Y_pred,
-        naive_period,
-        feature_names=feats,
-        schema=bundle.subset_schema,
-        fit=fit,
+    """A natively multi-horizon sequence model decodes all H steps itself.
+
+    Raises:
+        NotImplementedError: Sequence models are not wired to the day-ahead
+            slot grid.
+    """
+    _require_bundle(loaded, "native")
+    raise NotImplementedError(
+        "temporal.strategy 'native' (sequence models) is not available for the "
+        "day-ahead origin: the encoder must end at the origin's known history "
+        "on the 24-slot grid. Use 'direct' or 'shared' with a tabular model."
     )
 
 
@@ -550,22 +512,23 @@ def _train_baselines(
 ) -> dict[str, dict[str, float]]:
     """Forecast, score and log both baselines (registered, never promoted).
 
-    The baselines forecast the primary model's val origins from the target
-    history (rolling origin, every step from the origin's own past) and are
-    scored with the same metric keys. Their val predictions are logged as
-    ``predictions_val.parquet`` so a baseline run can be the DM reference.
+    The baselines forecast exactly the primary model's val target periods from
+    the target known at each origin and are scored with the same metric keys.
+    Their val predictions are logged as ``predictions_val.parquet`` so a
+    baseline run can be the DM reference.
     """
+    resolution = cfg.temporal.resolution
     results: dict[str, dict[str, float]] = {}
     for label, baseline_model, registered, run_name in (
         (
             "persistence",
-            PersistenceModel(step=inputs.step),
+            PersistenceModel(resolution, inputs.target_lag),
             "baseline_persistence",
             "baseline-persistence",
         ),
         (
             "seasonal_naive",
-            SeasonalNaiveModel(season_length=naive_period, step=inputs.step),
+            SeasonalNaiveModel(naive_period, resolution, inputs.target_lag),
             "baseline_seasonal_naive",
             "baseline-seasonal-naive",
         ),
@@ -573,25 +536,15 @@ def _train_baselines(
         logger.info("Scoring baseline: %s", label)
         Y_pred, metrics = score_baseline(
             baseline_model,
-            inputs.origin_ts,
-            inputs.target_by_ts,
+            inputs.target_dates,
+            inputs.slots,
+            inputs.lead,
+            inputs.history,
             inputs.Y_val,
             metrics_list=cfg.evaluation.metrics,
-            naive_period=naive_period,
+            naive_period=inputs.metric_naive_period,
             y_train=inputs.y_train,
         )
-        if inputs.multi_step:
-            predictions = long_predictions(
-                inputs.origin_ts, inputs.Y_val, Y_pred, inputs.step
-            )
-        else:
-            predictions = pd.DataFrame(
-                {
-                    "timestamp": np.asarray(inputs.origin_ts),
-                    "y_true": inputs.Y_val[:, 0],
-                    "y_pred": Y_pred[:, 0],
-                }
-            )
         for name, value in metrics.items():
             logger.debug("%s baseline validation %s: %.4f", label, name, value)
         log_to_mlflow(
@@ -603,7 +556,7 @@ def _train_baselines(
             row_counts=inputs.row_counts,
             is_baseline=True,
             naive_period_resolved=naive_period,
-            predictions=predictions,
+            predictions=inputs.predictions(Y_pred),
         )
         results[label] = metrics
     return results
@@ -625,8 +578,8 @@ def main() -> str:
     # `python -m` it is "__main__" and would bypass the configured handlers).
     setup_logging(cfg.logging, logger_name="src.training")
     logger.info("Stage: training")
-    # Resolution-aware seasonal-naive lag, resolved once and threaded to the
-    # model's validation metrics and both baselines.
+    # Seasonal-naive season in origin periods, resolved once and threaded to
+    # the model's validation metrics and both baselines.
     naive_period = resolve_naive_period(
         cfg.temporal.resolution, cfg.evaluation.naive_period
     )

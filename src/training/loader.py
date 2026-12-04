@@ -22,6 +22,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from src.common.clock import DELIVERY_DATE_COL, SLOT_COL, SLOTS_PER_DAY, market_tz
 from src.common.hashing import get_git_commit_hash
 from src.common.schema import FeatureSchema
 from src.common.selection import (
@@ -32,10 +33,15 @@ from src.common.selection import (
 from src.common.splits import get_split_masks
 from src.common.superset import selection_summary
 from src.config.models import ModelConfig, PipelineConfig
+from src.training.baselines import target_lookup
 from src.training.horizon import (
-    STEP_BY_RESOLUTION,
-    build_horizon_targets,
-    horizon_valid_mask,
+    HorizonGrid,
+    HorizonSplit,
+    StepLayout,
+    assemble_grid,
+    lead0_steps,
+    split_grid,
+    step_layout,
 )
 
 MODULE_LOGGER_NAME = "src.training.loader"
@@ -46,43 +52,40 @@ __all__ = [
     "HorizonBundle",
     "build_horizon_bundle",
     "get_git_commit_hash",
+    "lead0_view",
     "load_model",
     "load_superset_features",
     "resolve_naive_period",
+    "row_naive_lag",
+    "target_publication_lag",
 ]
 
 
-#: Default seasonal-naive lag (one weekly season) in native steps per temporal
-#: resolution. One week expressed in the run's native step: 168 hours (hourly),
-#: 7 days (daily), 1 week (weekly). Used by :func:`resolve_naive_period` when
-#: no explicit ``evaluation.naive_period`` is supplied.
+#: Default seasonal-naive season (one week) in origin periods per resolution:
+#: 7 days at hourly and daily resolution, 1 week at weekly. Used by
+#: :func:`resolve_naive_period` when no explicit ``evaluation.naive_period``
+#: is supplied.
 _NAIVE_PERIOD_DEFAULT_BY_RESOLUTION: dict[str, int] = {
-    "hourly": 168,  # 7 days x 24 h
-    "daily": 7,  # 7 days
-    "weekly": 1,  # 1 week
+    "hourly": 7,
+    "daily": 7,
+    "weekly": 1,
 }
 
 
 def resolve_naive_period(resolution: str, naive_period: int | None = None) -> int:
-    """Resolve the seasonal-naive lag in native time steps.
+    """Resolve the seasonal-naive season in origin periods.
 
-    ``naive_period`` is the seasonal-naive lag expressed in native steps for
-    the run's ``temporal.resolution``. When it is not supplied, a default of
-    one weekly season is chosen per resolution (168 h / 7 d / 1 wk).
-
-    Guards: a zero/negative lag would make the rMAE/mASE denominator empty,
-    so non-positive values raise instead of silently yielding NaN
-    downstream. An unknown resolution raises unless an explicit period is
-    given.
+    The season is counted on the origin grid — days at hourly and daily
+    resolution, weeks at weekly — which is also the grid of every per-step
+    series of a multi-step run. When it is not supplied, one week is used.
 
     Args:
         resolution: ``temporal.resolution`` (``hourly``, ``daily``,
             ``weekly``).
-        naive_period: Optional explicit seasonal-naive lag in native steps.
-            Defaults to the per-resolution weekly-season default.
+        naive_period: Optional explicit season in origin periods.
 
     Returns:
-        The seasonal-naive lag in native steps (>= 1).
+        The season in origin periods (>= 1).
 
     Raises:
         ValueError: If the resolved period is not positive, or the resolution
@@ -104,6 +107,27 @@ def resolve_naive_period(resolution: str, naive_period: int | None = None) -> in
             "the seasonal-naive denominator would be empty."
         )
     return naive_period
+
+
+def row_naive_lag(resolution: str, naive_period: int) -> int:
+    """The seasonal-naive lag in superset rows (24 slots per day at hourly).
+
+    Metrics on a series of superset rows (``single_step`` runs, the lead-0
+    analysis view) compare each row with the row ``naive_period`` origin
+    periods earlier; at hourly resolution that is ``24 * naive_period`` rows.
+    """
+    return naive_period * SLOTS_PER_DAY if resolution == "hourly" else naive_period
+
+
+def target_publication_lag(cfg: PipelineConfig) -> int | None:
+    """When the period target of the day before the origin is known.
+
+    ``None`` when every value is known (prices); the load's publication delay
+    when a daily/weekly target is load-weighted (``common.clock.fresh_lag``).
+    """
+    if cfg.temporal.effective_target_aggregation == "load_weighted":
+        return cfg.features.external.load.availability_lag_hours
+    return None
 
 
 @dataclass(frozen=True)
@@ -137,104 +161,116 @@ class HorizonBundle:
     :func:`build_horizon_bundle`, which evaluation reuses for the test split.
 
     Attributes:
-        X: Per split ``[train, val, test]``: features of the **valid**
-            origins (see ``training.horizon.horizon_valid_mask``), original
-            index kept.
-        Y: Per split: ``y_h1 … y_hH`` targets of those origins.
-        origin_ts: Per split: the origin timestamps.
+        parts: ``[train, val, test]`` valid origins (``training.horizon``).
+        grid: Every origin before splitting (sequence models read it).
+        layout: Lead and slot of each step.
         feature_cols: Selected feature columns (no ``horizon_step``).
         subset_schema: Superset schema narrowed to the selection.
-        clean_frame: The per-selection NaN-dropped frame (all rows).
-        split_masks: ``(train, val, test)`` boolean masks over ``clean_frame``.
-        valid: Boolean mask over ``clean_frame`` of valid origins.
+        frame: The full superset.
         strategy: ``"direct"``, ``"shared"`` or ``"native"``.
-        horizon: Number of steps H.
-        step: One native period.
-        target_by_ts: The full superset target indexed by timestamp (NaN
-            dropped) — the history the naive baselines forecast from.
+        tz: Market timezone.
+        history: The period target by ``(delivery_date, slot)`` — what the
+            naive baselines forecast from.
+        target_lag: Publication delay of the period target
+            (:func:`target_publication_lag`).
     """
 
-    X: list[pd.DataFrame]
-    Y: list[pd.DataFrame]
-    origin_ts: list[pd.Series]
+    parts: list[HorizonSplit]
+    grid: HorizonGrid
+    layout: StepLayout
     feature_cols: list[str]
     subset_schema: FeatureSchema
-    clean_frame: pd.DataFrame
-    split_masks: tuple[np.ndarray, np.ndarray, np.ndarray]
-    valid: np.ndarray
+    frame: pd.DataFrame
     strategy: str
-    horizon: int
-    step: pd.Timedelta
-    target_by_ts: pd.Series
+    tz: str
+    history: pd.Series
+    target_lag: int | None
+
+    @property
+    def horizon(self) -> int:
+        """Number of steps H."""
+        return self.layout.horizon
 
     @property
     def row_counts(self) -> dict[str, int]:
         """Valid origins per split (logged as ``n_rows_*``)."""
         return {
-            name: int(len(part))
-            for name, part in zip(("train", "val", "test"), self.X, strict=True)
+            name: len(part)
+            for name, part in zip(("train", "val", "test"), self.parts, strict=True)
         }
 
 
 def build_horizon_bundle(
     frame: pd.DataFrame,
-    clean: pd.DataFrame,
     feature_cols: list[str],
     subset_schema: FeatureSchema,
     cfg: PipelineConfig,
 ) -> HorizonBundle:
-    """Build the multi-step bundle from a (clean) superset frame.
+    """Build the multi-step bundle from the superset.
 
     Args:
-        frame: The full superset (targets are looked up here, by timestamp,
-            so a future target exists even when that row's features are NaN).
-        clean: ``frame`` after the per-selection NaN drop (the origins).
+        frame: The full superset (NaN rows kept; an origin with a NaN in any
+            selected feature of any step, or in any target, is dropped).
         feature_cols: Selected feature columns.
-        subset_schema: Schema of the selection.
+        subset_schema: Schema of the selection (alignments).
         cfg: Pipeline config (target, splits, resolution, horizon, strategy).
 
     Returns:
         The :class:`HorizonBundle`.
     """
-    horizon = cfg.temporal.horizon
-    step = STEP_BY_RESOLUTION[cfg.temporal.resolution]
+    layout = step_layout(cfg.temporal.resolution, cfg.temporal.horizon)
+    tz = market_tz(cfg.data.entsoe.bidding_zone)
     target_col = cfg.data.target_col
-    target_by_ts = frame.set_index("timestamp")[target_col].dropna()
-
-    origin_ts_all = clean["timestamp"]
-    targets = build_horizon_targets(origin_ts_all, target_by_ts, step, horizon)
-    valid = horizon_valid_mask(origin_ts_all, targets, step, horizon, cfg.data)
-    split_masks = get_split_masks(clean, cfg.data)
-
-    X_parts, Y_parts, ts_parts = [], [], []
-    for mask in split_masks:
-        keep = mask & valid
-        X_parts.append(clean.loc[keep, feature_cols])
-        Y_parts.append(targets.loc[keep])
-        ts_parts.append(origin_ts_all[keep])
-    dropped = int((~valid).sum())
+    grid = assemble_grid(
+        frame, feature_cols, subset_schema, target_col, layout, cfg.data
+    )
+    parts = [split_grid(grid, split, tz) for split in (0, 1, 2)]
     logger.info(
-        "Horizon bundle (%s, H=%d): %d valid origins, %d dropped (targets "
-        "missing or crossing a split boundary)",
+        "Horizon bundle (%s, H=%d): %d valid origins, %d dropped (missing values "
+        "or crossing a split boundary)",
         cfg.temporal.strategy,
-        horizon,
-        int(valid.sum()),
-        dropped,
+        layout.horizon,
+        int(grid.valid.sum()),
+        int((~grid.valid).sum()),
     )
     return HorizonBundle(
-        X=X_parts,
-        Y=Y_parts,
-        origin_ts=ts_parts,
+        parts=parts,
+        grid=grid,
+        layout=layout,
         feature_cols=list(feature_cols),
         subset_schema=subset_schema,
-        clean_frame=clean,
-        split_masks=split_masks,
-        valid=valid,
+        frame=frame,
         strategy=cfg.temporal.strategy,
-        horizon=horizon,
-        step=step,
-        target_by_ts=target_by_ts,
+        tz=tz,
+        history=target_lookup(frame, target_col),
+        target_lag=target_publication_lag(cfg),
     )
+
+
+def lead0_view(
+    bundle: HorizonBundle, split: int, Y_pred: np.ndarray
+) -> tuple[pd.DataFrame, np.ndarray]:
+    """The superset rows of the origins' own periods, with their forecasts.
+
+    The steps with lead 0 target the origin's own period(s) — the 24 hours of
+    the delivery day at hourly resolution. Their features are exactly the
+    superset rows ``(O, slot)``, which is what the residual analysis needs.
+
+    Args:
+        bundle: The horizon bundle.
+        split: 0 train, 1 val, 2 test.
+        Y_pred: ``(n, H)`` forecasts of that split.
+
+    Returns:
+        ``(rows, y_pred)`` ordered by origin, then step.
+    """
+    part = bundle.parts[split]
+    steps = lead0_steps(bundle.layout)
+    keyed = bundle.frame.set_index([DELIVERY_DATE_COL, SLOT_COL])
+    dates = np.repeat(pd.DatetimeIndex(part.origin_dates).to_numpy(), len(steps))
+    slots = np.tile(bundle.layout.slot[steps], len(part))
+    rows = keyed.loc[pd.MultiIndex.from_arrays([dates, slots])].reset_index()
+    return rows, np.asarray(Y_pred, dtype=float)[:, steps].ravel()
 
 
 def load_model(model_cfg: ModelConfig) -> tuple[Any, FitOptions]:
@@ -323,4 +359,4 @@ def load_superset_features(
         return X_splits, y_splits, feature_cols, subset_schema, clean
 
     # Multi-step strategies (direct / shared / native): one bundle shape.
-    return build_horizon_bundle(frame, clean, feature_cols, subset_schema, cfg)
+    return build_horizon_bundle(frame, feature_cols, subset_schema, cfg)
