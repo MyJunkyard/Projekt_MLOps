@@ -4,95 +4,95 @@
 > EXPERIMENTS.md`) and fill it in run by run. `EXPERIMENTS.md` is gitignored
 > (regenerated research output); this `.example` file is committed and stable.
 
-This notebook records the Stage-4 experiments: what was tried, what the
-numbers were, and what was learned. One entry per experiment, grouped by
-series.
+This notebook records the Stage-4 experiments on the **day-ahead** problem:
+one forecast origin per delivery day D at 12:00 Europe/Warsaw on D−1, and the
+24 local hourly slots of D as the target (`docs/day_ahead_problem.md`). One
+entry per experiment, grouped by series.
+
+## Setup
+
+- **Supersets.** One per resolution: hourly (REF, Series A, B, D, E and
+  EXP-014/015), daily (EXP-012) and weekly (EXP-013). Materialise once per
+  resolution and after any featurisation code change:
+  `python -m src --config <config> featurise`. The staleness check compares
+  config hashes only, so check that `git_commit` in
+  `data/processed/superset/features_<resolution>_manifest.json` is current.
+- **DM reference.** The `REF` run (`configs/ref.yaml`: xgboost, `shared`,
+  H = 24) is the reference for every DM comparison. Its run id goes into
+  `evaluation.dm_reference_run_id` of the local `params.yaml`.
 
 ## Workflow
 
-1. Edit `params.yaml` for the experiment. Most diffs are a
-   `features.select.families` edit over one frozen superset (families are the
-   exact leaf names of `src/common/families.py`, mirrored by the
-   `features.<area>.<leaf>` config tree) — no re-featurise needed.
-2. `make train` — logs a run whose params echo the config by dotted path
-   (`temporal.strategy`, `features.target.derivative.smooth_windows`,
-   `features.select.families`, `model.params.*`, …) plus run facts
-   (`superset_families`, `feature_families`, `n_features_known`, …).
-3. `make evaluate` — scores the champion on the test split; or
-   `make evaluate RUN_ID=<id>` to score a specific run (e.g. one arm of a
-   multi-arm experiment).
+1. Run the experiment config(s) without touching `params.yaml`:
+   `python scripts/run_experiment.py configs/series_a/exp_001_calendar.yaml
+   --evaluate`. This validates the config, trains the model plus both
+   baselines (val metrics), and scores the model on the test split. Most
+   configs differ only in `features.select.families` over the shared
+   superset (family names are the leaves of `src/common/families.py`).
+2. `make report SERIES=A` (or `EXP_ID=EXP-001`) prints the comparison table
+   from the `exp_id` / `series` / `arm` run tags.
+3. `make report-dm SERIES=A` compares each run with the DM reference on the
+   test split, in `evaluation.dm_mode` (`trajectory` by default; `DM_MODE=`
+   overrides, `REFERENCE=` overrides the run id). The DM test is a
+   suggestion, not an auto-promote.
 4. Fill the entry below: hypothesis, config diff, result, finding, and the
    MLflow run id(s).
 
-5. **(Optional) Candidate-vs-reference DM test.** Run
-   `make report-dm` (CLI: `--reference <run_id> --split test --dm-mode
-   one_step`) to compare one or more candidate runs against a DM reference run
-   using their `predictions_{split}.parquet` artifacts. Each row shows the
-   mode, paired observations (`n_pairs`), HAC lags, statistic, p-value and
-   verdict; a candidate missing the predictions artifact renders "artifact
-   missing" instead of failing the whole command. Use `--reference` to
-   override `evaluation.dm_reference_run_id` and `--dm-mode` (`DM_MODE=` in
-   make) to override `evaluation.dm_mode`. The DM test is a suggestion, not
-   an auto-promote — promotion stays `evaluate`-champion-alias only.
-
-**Run ↔ entry traceability.** Set `mlflow.run_tags` in `params.yaml` to link a
-run to its entry — `exp_id` matches the heading (e.g. `EXP-010`), `series` is
-the series letter. Then `make report EXP_ID=EXP-010` (or `SERIES=B`) prints the
-comparison table for those runs. The pipeline-written tags (`stage`,
-`params_hash`, `git_commit`, `manifest_sha256`, `superset_path`,
-`superset_materialisation_hash`) are reserved and rejected at config load.
+**Traceability.** Each config sets `mlflow.run_tags` (`exp_id` matching the
+heading, `series`, and `arm` for multi-arm experiments). The pipeline-written
+tags (`stage`, `params_hash`, `git_commit`, `manifest_sha256`,
+`superset_path`, `superset_materialisation_hash`) are reserved and rejected at
+config load.
 
 ## Standing caveats
 
 These apply across the notebook — read them before quoting any number.
 
-- **EXP-005** — generation mix uses *actual* generation. Deployment would need
-  *forecasts*. This is a leakage risk in production, not in the experiment.
-- **EXP-006** — cross-border flows are *physical* net imports
-  (`flow_{zone}_mw`, positive = import), known only after the hour and
-  aligned to their publication lag (`external.cross_border`). A deployed
-  model would use the day-ahead *scheduled* exchanges instead; record the
-  gap between the two when reading the result.
-- **EXP-002 / EXP-011** — weather features are historical *actuals*; the same
-  forecast-vs-actual caveat applies. EXP-011's derivatives
-  (`{location}__{variable}_diff_{n}_w{w}`, family `weather.derivative`) use
-  the current hour's actual, so at serving time they also need a forecast.
-- **Time anchor** — a row with timestamp `t` predicts `y_t` and its target
-  features know the target only up to `t − 1`: `lag_{p}` (p ≥ 1), rolling
-  statistics over `t − w … t − 1`, target derivatives on the target shifted
-  by one step. Every superset materialised before this rule
-  (`FEATURE_SEMANTICS_VERSION` < 2) leaked `y_t` through `target.rolling`
-  and `target.derivative`; no number from such a run is quotable.
-- **Series B** — target derivatives are exact linear combinations of lags
-  1 … w + n (e.g. `price_eur_mwh_diff_1_w3` = `(lag_1 − lag_4) / 3`). They
-  add no information beyond the recent lags, only a representation that
-  tree models cannot easily build from separate lag columns; read the
-  result in that light.
-- **Metrics are the Stage-4 set** (`mae`, `rmse`, `smape`, `rmae`, `r2`);
-  `mape` is removed. Once WS7's early stopping is active, **validation**
-  metrics stop being an unbiased accuracy estimate — only **test** (via
-  `make evaluate`) may be quoted as one.
+- **Information set.** Every feature is cut at what is known at the origin:
+  external series (load, generation, flows, weather archive) at the
+  publication cutoff (≈ D−1 10:00), prices up to D−1 23:00. Each series has
+  origin-relative features (recent values and rolling statistics before the
+  cutoff) and target-relative ones (freshest same slot, D−7 same slot).
+- **Actuals, not forecasts.** Generation, flows, load and weather are
+  observed values available by the cutoff, not forecasts of day D. The
+  official day-ahead load/RES forecasts and archived weather forecasts are a
+  later phase; until then, Series A measures what *past* fundamentals add.
+- **Cross-border flows (EXP-006)** are *physical* net imports
+  (`flow_{zone}_mw`, positive = import). A deployed model could use the
+  scheduled exchanges instead (`TODO: Stage 5`).
+- **Daily/weekly targets** are load-weighted. The same-period value of D−1
+  needs D−1's unpublished load, so their same-period lags start two periods
+  back.
+- **Baselines.** Persistence = same slot on D−1; seasonal naive = same slot on
+  D−7. REF anchor on the test split: persistence MAE 31.92, seasonal naive
+  37.56. The baseline runs log val metrics only (`evaluate` needs a feature
+  schema, which baselines lack).
+- **Metrics.** Multi-step runs log `{metric}_h{h}` per step and
+  `{metric}_h_mean`; the primary yardstick is test `mae_h_mean`. Validation
+  metrics are used for early stopping, so only **test** metrics may be quoted
+  as an accuracy estimate.
+- **Splits** are fixed on delivery days: train ≤ 2023-12-31, val ≤ 2024-06-30,
+  test after that up to 2026-11-30. No recalibration (a later phase).
+- **Series B.** Target derivatives are linear combinations of recent target
+  values; they add a representation, not new information.
 - **Neural-net runs (Series D)** are non-deterministic without fixed seeds and
   are indicative only.
-- **Stage boundary** — Stage-2/3 runs contain `mape`; Stage-4 runs will not.
-  The UI shows a gap, which is useful (it flags methodologically different
-  runs). A Stage-2/3 artifact is **not a valid Diebold–Mariano reference** (D14).
+- **Earlier runs.** Runs from the hour-ahead (nowcast) setup were deleted on
+  2026-12-04 and are not comparable with anything here.
 - **DM glossary** (`make report-dm`) — `dm_pvalue_<mode>` is the
   Diebold–Mariano p-value of the loss-differential mean-vs-zero test
-  (candidate vs reference); `dm_verdict_<mode>` is the two-sided significance
-  call at `alpha=0.05`; `dm_lags_<mode>` is the HAC lag count used. Modes:
-  - `one_step` (default, every series) — one-step-ahead errors paired on the
-    target time (multi-step runs contribute step 1); HLN with h=1; lags =
-    floor(4·(n/100)^(2/9)) (Newey–West).
-  - `trajectory` (Series C, multi-step runs with the same horizon H) — per
-    forecast origin, the mean loss over steps 1..H; HLN with h=H; lags =
-    max(H−1, Newey–West). A `single_step` run or a different H renders
-    "not applicable".
+  (candidate vs reference); `dm_verdict_<mode>` is the two-sided call at
+  `alpha = 0.05`; `dm_lags_<mode>` is the HAC lag count. Modes:
+  - `trajectory` (default) — per origin (delivery day), the mean loss over
+    steps 1..H, paired on the origin. Both runs must be multi-step with the
+    same H; anything else renders "not applicable".
+  - `one_step` — each origin's own period(s) (the 24 slots of D; multi-step
+    runs contribute their `lead == 0` rows), paired on the target timestamp.
+    Works for every strategy and horizon, so use it for EXP-012..015 and for
+    single-step runs.
 
   `dm_pvalue_<mode>` is empty when the candidate lacks
-  `predictions_{split}.parquet` (renders "artifact missing"). The DM test is a
-  *suggestion*, not an auto-promote; promotion remains
-  `evaluate`-champion-alias only.
+  `predictions_test.parquet` (renders "artifact missing").
 
 ---
 
@@ -264,7 +264,7 @@ These apply across the notebook — read them before quoting any number.
 
 **MLflow runs:** <!-- run ids / `mlflow.run_tags.exp_id` -->
 
-### EXP-014: 48 h horizon
+### EXP-014: two delivery days (D..D+1, H = 48)
 
 **Hypothesis:**
 
@@ -276,7 +276,7 @@ These apply across the notebook — read them before quoting any number.
 
 **MLflow runs:** <!-- run ids / `mlflow.run_tags.exp_id` -->
 
-### EXP-015: 168 h horizon
+### EXP-015: seven delivery days (D..D+6, H = 168)
 
 **Hypothesis:**
 
@@ -390,7 +390,7 @@ These apply across the notebook — read them before quoting any number.
 ### EXP-010: smoothing window (example)
 
 **Hypothesis:** A wider smoothing window before differencing denoises the
-target derivative and improves test RMSE, up to a point where over-smoothing
+target derivative and improves test MAE, up to a point where over-smoothing
 removes signal.
 
 **Config diff:** `features.target.derivative.smooth_windows: [3, 6, 12]`
@@ -398,10 +398,10 @@ removes signal.
 (`price_eur_mwh_diff_1_w3` / `_w6` / `_w12`). One frozen superset, three arms.
 
 **Result:** *(illustrative — not measured)*
-`price_diff_1_w3`: test RMSE 0.000 · `_w6`: 0.000 · `_w12`: 0.000.
+`price_diff_1_w3`: test mae_h_mean 0.000 · `_w6`: 0.000 · `_w12`: 0.000.
 
 **Finding:** *(to be filled after the arms are scored with
-`make evaluate RUN_ID=`)*
+`run_experiment.py --evaluate`)*
 
 **MLflow runs:** <!-- e.g. abc123 (w3), def456 (w6), ghi789 (w12); tags exp_id=EXP-010, series=B -->
 

@@ -39,6 +39,8 @@ services:
     # clients (host or api container) upload/download through this server
     # and everything lands in the mlartifacts volume. A plain-path root
     # would make each client write to its own local /mlartifacts.
+    # MLFLOW_SERVER_ALLOWED_HOSTS: MLflow 3 rejects unknown Host headers (403),
+    # so the api container's "mlflow:5000" must be listed next to localhost.
     command: >
       sh -c '
         PGPASS=$(cat /run/secrets/postgres_password) &&
@@ -46,6 +48,7 @@ services:
         export _MLFLOW_SERVER_ARTIFACT_ROOT=mlflow-artifacts:/ &&
         export _MLFLOW_SERVER_SERVE_ARTIFACTS=true &&
         export _MLFLOW_SERVER_ARTIFACT_DESTINATION=/mlartifacts &&
+        export MLFLOW_SERVER_ALLOWED_HOSTS=mlflow,mlflow:5000,localhost,localhost:5000,127.0.0.1,127.0.0.1:5000 &&
         gunicorn -b 0.0.0.0:5000 -w 4 mlflow.server:app
       '
     volumes:
