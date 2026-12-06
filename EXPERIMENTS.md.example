@@ -35,7 +35,11 @@ entry per experiment, grouped by series.
    test split, in `evaluation.dm_mode` (`trajectory` by default; `DM_MODE=`
    overrides, `REFERENCE=` overrides the run id). The DM test is a
    suggestion, not an auto-promote.
-4. Fill the entry below: hypothesis, config diff, result, finding, and the
+4. Optional: `python scripts/drift_by_distance.py --series A --pair EXP-004
+   EXP-005` shows skill vs persistence by distance from `train_end`, a
+   same-season table, gap trends between runs, and input drift per feature
+   family (`--plot PATH` for a PNG).
+5. Fill the entry below: hypothesis, config diff, result, finding, and the
    MLflow run id(s).
 
 **Traceability.** Each config sets `mlflow.run_tags` (`exp_id` matching the
