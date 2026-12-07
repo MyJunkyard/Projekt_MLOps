@@ -271,9 +271,17 @@ per feature family):
 python scripts/drift_by_distance.py --series A F --pair EXP-004 EXP-029 --plot reports/drift.png
 ```
 
+Diagnostics beyond the metric set (bias, error quantiles, skill and days won
+vs the naive baselines, spike / negative-price regimes, day shape, MAE by hour)
+are logged on every train (val) and evaluate (test) as `diag_{split}_*`;
+`make report SERIES=F DIAG=1` shows them, and
+`python scripts/diagnose_runs.py --series A F` adds them to existing runs.
+
 `model.target_transform` (with the `target.scale` family selected) fits on
 `asinh((price − median) / MAD)` of the last 28 days and maps predictions back
-to €/MWh; the scale-free external families are `external.relative` and
+to €/MWh. It works with every strategy; for the LSTM/TFT (`native`) each
+history day is scaled by its own median/MAD and the forecast day by the
+origin's, which also stay model inputs. The scale-free external families are `external.relative` and
 `external.residual_relative` (see `params.example.yaml`).
 
 ### Run Tests

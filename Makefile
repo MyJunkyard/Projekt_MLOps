@@ -83,7 +83,8 @@ evaluate: check-config
 
 report: check-config
 	python -m src --config $(CONFIG) report $(if $(RUN_ID),--run-id $(RUN_ID)) \
-		$(if $(SERIES),--series $(SERIES)) $(if $(EXP_ID),--exp-id $(EXP_ID))
+		$(if $(SERIES),--series $(SERIES)) $(if $(EXP_ID),--exp-id $(EXP_ID)) \
+		$(if $(DIAG),--diagnostics)
 
 # --- Cross-run DM comparison (WS7): candidate vs reference runs ---
 report-dm: check-config

@@ -39,6 +39,7 @@ from src.common.splits import get_split_masks
 from src.config import load_config
 from src.config.models import PipelineConfig
 from src.evaluation.analysis import run_analysis
+from src.evaluation.diagnose import diagnose_split
 from src.evaluation.reporting import log_evaluation_results
 from src.training.baselines import (
     PersistenceModel,
@@ -73,6 +74,7 @@ from src.training.sequence import (
 )
 from src.training.target_transform import (
     PriceScaler,
+    SequenceTargetTransformedModel,
     TargetTransformedModel,
     build_price_scaler,
 )
@@ -121,12 +123,16 @@ class TrainOutcome:
         metrics: The primary model's validation metrics.
         summary_metric: Metric key used in the final comparison log.
         baseline: Inputs for the baselines.
+        val_predictions: The primary model's val predictions frame (period
+            keys, ``y_true``, ``y_pred``; ``lead`` for multi-step runs), the
+            input of the val diagnostics.
     """
 
     run_id: str
     metrics: dict[str, float]
     summary_metric: str
     baseline: BaselineInputs
+    val_predictions: pd.DataFrame | None = None
 
 
 def _run_name(cfg: PipelineConfig) -> str:
@@ -196,6 +202,30 @@ def _fit_inputs(
 def _wrap_transformed(model: Any, scaler: PriceScaler | None) -> Any:
     """The model that predicts raw prices (wrapped when a scaler is used)."""
     return model if scaler is None else TargetTransformedModel(model, scaler)
+
+
+def _attach_val_diagnostics(cfg: PipelineConfig, outcome: TrainOutcome) -> None:
+    """Val-split diagnostics (``diag_val_*``) on the primary run.
+
+    Gated like the val residual analysis (``run_analysis_after_train``); a
+    failure is a WARNING, never a failed training run.
+    """
+    if not cfg.evaluation.run_analysis_after_train or outcome.val_predictions is None:
+        return
+    diagnostics = diagnose_split(
+        cfg, outcome.val_predictions, outcome.baseline.history, "val"
+    )
+    if diagnostics is None:
+        return
+    try:
+        log_evaluation_results(
+            cfg,
+            diagnostics.metrics,
+            diagnostics.artifact_paths,
+            run_id=outcome.run_id,
+        )
+    except Exception as exc:
+        logger.warning("Could not attach val diagnostics: %s", exc)
 
 
 def _require_bundle(loaded: Any, strategy: str) -> HorizonBundle:
@@ -302,6 +332,7 @@ def _run_single_step(
         run_id=primary_run_id,
         metrics=metrics,
         summary_metric=cfg.evaluation.primary_metric,
+        val_predictions=predictions_val,
         # Each row is its own origin: lead 0, its own date and slot.
         baseline=BaselineInputs(
             target_dates=df_val[DELIVERY_DATE_COL].to_numpy()[:, None],
@@ -380,6 +411,7 @@ def _finish_multi_step(
         metrics[f"{primary}_h_mean"],
     )
 
+    predictions_val = long_predictions(val, bundle.layout, Y_pred_val)
     primary_run_id = log_to_mlflow(
         model,
         metrics,
@@ -393,7 +425,7 @@ def _finish_multi_step(
         best_iteration=fit.best_iteration,
         best_score=fit.best_score,
         naive_period_resolved=naive_period,
-        predictions=long_predictions(val, bundle.layout, Y_pred_val),
+        predictions=predictions_val,
         learning_curve=learning_curve if learning_curve is not None
         else fit.learning_curve,
         training_history=fit.training_history,
@@ -418,6 +450,7 @@ def _finish_multi_step(
         run_id=primary_run_id,
         metrics=metrics,
         summary_metric=f"{primary}_h_mean",
+        val_predictions=predictions_val,
         baseline=BaselineInputs(
             target_dates=val.target_dates,
             slots=layout.slot,
@@ -434,8 +467,13 @@ def _finish_multi_step(
 
 
 def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOutcome:
-    """One model per step h (fit on ``y_h``), wrapped in a DirectEnsemble."""
+    """One model per step h (fit on ``y_h``), wrapped in a DirectEnsemble.
+
+    With ``model.target_transform`` every step model is fitted on the
+    normalised step target and wrapped to predict raw prices.
+    """
     bundle = _require_bundle(loaded, "direct")
+    scaler = build_price_scaler(cfg, bundle.feature_cols, bundle.subset_schema)
     members: list[Any] = []
     fits: list[FitResult] = []
     for h in range(1, bundle.horizon + 1):
@@ -448,15 +486,20 @@ def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
         fits.append(
             fit_model(
                 model,
-                train.X_steps[h - 1],
-                train.Y[f"y_h{h}"],
-                val.X_steps[h - 1],
-                val.Y[f"y_h{h}"],
+                *_fit_inputs(
+                    scaler,
+                    train.X_steps[h - 1],
+                    train.Y[f"y_h{h}"],
+                    val.X_steps[h - 1],
+                    val.Y[f"y_h{h}"],
+                ),
                 fit_options,
                 feature_names=bundle.feature_cols,
             )
         )
-        members.append(model)
+        # Each step model predicts raw prices; the step features carry the
+        # origin's target.scale statistics, so one scaler serves every step.
+        members.append(_wrap_transformed(model, scaler))
     ensemble = DirectEnsemble(members, [f.best_iteration for f in fits])
     curves = {
         f"val_h{h}": f.learning_curve["val_0"]
@@ -532,6 +575,9 @@ def _run_native(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
             f"(e.g. src.training.wrappers.tft.TFTRegressor); {cfg.model.type} "
             "is not — use 'direct' or 'shared' for tabular models."
         )
+    scaler = build_price_scaler(cfg, bundle.feature_cols, bundle.subset_schema)
+    if scaler is not None:
+        model = SequenceTargetTransformedModel(model, scaler)
     target = cfg.data.target_col
     length = int(model.encoder_length)
     train = build_sequence_samples(bundle, 0, length, target)
@@ -670,6 +716,7 @@ def main() -> str:
     outcome = runner(cfg, load_superset_features(cfg), naive_period)
 
     baselines = _train_baselines(cfg, outcome.baseline, naive_period)
+    _attach_val_diagnostics(cfg, outcome)
 
     key = outcome.summary_metric
     logger.info(

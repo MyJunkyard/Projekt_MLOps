@@ -10,8 +10,10 @@ from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.config.models import PipelineConfig
 from src.training import main as train_mod
 from src.training.loader import build_horizon_bundle
+from src.training.sequence import SequenceSamples
 from src.training.target_transform import (
     PriceScaler,
+    SequenceTargetTransformedModel,
     TargetTransformedModel,
     build_price_scaler,
     classify_price_columns,
@@ -154,7 +156,7 @@ class TestTargetTransformedModel:
         np.testing.assert_array_equal(model.feature_importances_, [1.0])
 
 
-def _cfg(transform=True, window=24):
+def _cfg(transform=True, window=24, strategy="shared"):
     model = {"type": "sklearn.linear_model.Ridge", "model_type": "ridge"}
     if transform:
         model["target_transform"] = {"window_hours": window}
@@ -165,7 +167,7 @@ def _cfg(transform=True, window=24):
                 "train_end": "2024-01-14",
                 "val_end": "2024-01-20",
             },
-            "temporal": {"strategy": "shared", "horizon": 24},
+            "temporal": {"strategy": strategy, "horizon": 24},
             "features": {
                 "target": {"scale": {"enabled": True, "window_hours": window}}
             },
@@ -186,31 +188,38 @@ class TestBuildPriceScaler:
             build_price_scaler(_cfg(), ["hour"], SCHEMA)
 
 
-class TestSharedRunWithTransform:
+def _bundle_with_scale(sample_superset_frame, cfg):
+    frame, schema = sample_superset_frame
+    frame = frame.copy()
+    frame[MEDIAN] = 80.0
+    frame[MAD] = 15.0
+    schema = FeatureSchema(
+        columns={
+            **schema.columns,
+            MEDIAN: _spec(MEDIAN, "target.scale"),
+            MAD: _spec(MAD, "target.scale"),
+        }
+    )
+    features = [
+        "hour",
+        "price_eur_mwh_seasonal_fresh",
+        "price_eur_mwh_seasonal_week",
+        MEDIAN,
+        MAD,
+    ]
+    return build_horizon_bundle(frame, features, schema.subset(features), cfg)
+
+
+class TestRunsWithTransform:
     @mock.patch("src.training.main.log_to_mlflow", return_value="run-t")
-    def test_trains_and_logs_wrapped_model(self, mock_log, sample_superset_frame):
+    def test_shared_trains_and_logs_wrapped_model(
+        self, mock_log, sample_superset_frame
+    ):
         """Positive: fits on normalised data, logs the wrapper, scores in EUR."""
-        frame, schema = sample_superset_frame
-        frame = frame.copy()
-        frame[MEDIAN] = 80.0
-        frame[MAD] = 15.0
-        schema = FeatureSchema(
-            columns={
-                **schema.columns,
-                MEDIAN: _spec(MEDIAN, "target.scale"),
-                MAD: _spec(MAD, "target.scale"),
-            }
-        )
-        features = [
-            "hour",
-            "price_eur_mwh_seasonal_fresh",
-            "price_eur_mwh_seasonal_week",
-            MEDIAN,
-            MAD,
-        ]
         cfg = _cfg()
-        bundle = build_horizon_bundle(frame, features, schema.subset(features), cfg)
-        outcome = train_mod._run_shared(cfg, bundle, 7)
+        outcome = train_mod._run_shared(
+            cfg, _bundle_with_scale(sample_superset_frame, cfg), 7
+        )
         model = mock_log.call_args.args[0]
         assert isinstance(model, TargetTransformedModel)
         preds = mock_log.call_args.kwargs["predictions"]
@@ -218,3 +227,280 @@ class TestSharedRunWithTransform:
         # Raw EUR scale, not asinh units.
         assert 40.0 < preds["y_pred"].mean() < 120.0
         assert outcome.metrics["mae_h_mean"] < 30.0
+
+    @mock.patch("src.training.main.log_to_mlflow", return_value="run-d")
+    def test_direct_wraps_every_step_model(self, mock_log, sample_superset_frame):
+        """Positive: each DirectEnsemble member predicts raw prices."""
+        from src.training.ensemble import DirectEnsemble
+
+        cfg = _cfg(strategy="direct")
+        outcome = train_mod._run_direct(
+            cfg, _bundle_with_scale(sample_superset_frame, cfg), 7
+        )
+        model = mock_log.call_args.args[0]
+        assert isinstance(model, DirectEnsemble) and model.horizon == 24
+        assert all(isinstance(m, TargetTransformedModel) for m in model.models)
+        preds = mock_log.call_args.kwargs["predictions"]
+        assert 40.0 < preds["y_pred"].mean() < 120.0
+        assert outcome.metrics["mae_h_mean"] < 30.0
+
+
+# -- sequence models (native) --------------------------------------------------
+
+SEQ_NAMES = [
+    "hour",
+    "price_eur_mwh_recent_0h",
+    "price_eur_mwh_rolling_std_24h",
+    MEDIAN,
+    MAD,
+]
+
+
+def _samples(enc_level, enc_scale, dec_level=100.0, dec_scale=10.0):
+    """One sample: L = len(enc_level) encoder rows, H = 2 decoder rows."""
+    L = len(enc_level)
+    encoder = np.zeros((1, L, len(SEQ_NAMES)))
+    encoder[0, :, 1] = 120.0
+    encoder[0, :, 2] = 20.0
+    encoder[0, :, 3] = enc_level
+    encoder[0, :, 4] = enc_scale
+    decoder = np.zeros((1, 2, len(SEQ_NAMES)))
+    decoder[0, :, 1] = 130.0
+    decoder[0, :, 2] = 20.0
+    decoder[0, :, 3] = dec_level
+    decoder[0, :, 4] = dec_scale
+    return SequenceSamples(
+        encoder=encoder,
+        encoder_y=np.full((1, L), 120.0),
+        decoder=decoder,
+        y=np.array([[110.0, 90.0]]),
+        feature_names=list(SEQ_NAMES),
+    )
+
+
+def _seq_scaler(floor=1.0):
+    return PriceScaler(
+        MEDIAN,
+        MAD,
+        ("price_eur_mwh_recent_0h",),
+        ("price_eur_mwh_rolling_std_24h",),
+        floor,
+    )
+
+
+class TestSequenceSamples:
+    def test_encoder_rows_use_their_own_day(self):
+        """Positive: each history row is normalised by its own day's m/s."""
+        raw = _samples([80.0, 120.0], [20.0, 10.0])
+        z, _, _ = _seq_scaler().transform_sequence_samples(raw)
+        np.testing.assert_allclose(
+            z.encoder_y[0], np.arcsinh([(120 - 80) / 20, (120 - 120) / 10])
+        )
+        np.testing.assert_allclose(
+            z.encoder[0, :, 1], np.arcsinh([(120 - 80) / 20, 0.0])
+        )
+        np.testing.assert_allclose(z.encoder[0, :, 2], [20 / 20, 20 / 10])
+
+    def test_decoder_and_target_use_the_origin(self):
+        """Positive: decoder inputs, targets and inverse use m_D / s_D."""
+        raw = _samples([80.0, 120.0], [20.0, 10.0])
+        z, level, scale = _seq_scaler().transform_sequence_samples(raw)
+        np.testing.assert_allclose(z.y[0], np.arcsinh([1.0, -1.0]))
+        np.testing.assert_allclose(z.decoder[0, :, 1], np.arcsinh(3.0))
+        np.testing.assert_allclose(level + scale * np.sinh(z.y), raw.y)
+
+    def test_scale_columns_stay_raw(self):
+        """Positive: m and s remain absolute covariates."""
+        raw = _samples([80.0, 120.0], [20.0, 10.0])
+        z, _, _ = _seq_scaler().transform_sequence_samples(raw)
+        np.testing.assert_array_equal(z.encoder[..., 3:], raw.encoder[..., 3:])
+        np.testing.assert_array_equal(z.decoder[..., 3:], raw.decoder[..., 3:])
+
+    def test_input_is_not_mutated(self):
+        """Edge: the raw samples are left alone."""
+        raw = _samples([80.0, 120.0], [20.0, 10.0])
+        before = raw.encoder.copy()
+        _seq_scaler().transform_sequence_samples(raw)
+        np.testing.assert_array_equal(raw.encoder, before)
+
+    def test_missing_encoder_stats_fall_back_to_origin(self):
+        """Edge: rows before the statistics exist use the origin's m/s."""
+        raw = _samples([np.nan, 120.0], [np.nan, 10.0])
+        z, _, _ = _seq_scaler().transform_sequence_samples(raw)
+        np.testing.assert_allclose(z.encoder_y[0, 0], np.arcsinh((120 - 100) / 10))
+        assert np.isfinite(z.encoder).all()
+
+    def test_floor_bounds_the_scale(self):
+        """Edge: a flat window (MAD 0) is floored."""
+        raw = _samples([120.0, 120.0], [0.0, 0.0], dec_scale=0.0)
+        z, _, scale = _seq_scaler(floor=5.0).transform_sequence_samples(raw)
+        np.testing.assert_allclose(scale, 5.0)
+        np.testing.assert_allclose(z.y[0], np.arcsinh([10 / 5, -10 / 5]))
+
+    def test_missing_scale_column(self):
+        """Negative: the statistics must be sequence features."""
+        raw = _samples([80.0, 120.0], [20.0, 10.0])
+        bad = SequenceSamples(
+            encoder=raw.encoder[..., :3],
+            encoder_y=raw.encoder_y,
+            decoder=raw.decoder[..., :3],
+            y=raw.y,
+            feature_names=SEQ_NAMES[:3],
+        )
+        with pytest.raises(KeyError, match="normalisation columns"):
+            _seq_scaler().transform_sequence_samples(bad)
+
+
+class _MemorySequence:
+    """Sequence model that forecasts the normalised targets it was fitted on."""
+
+    requires_context = True
+    native_horizon = True
+    encoder_length = 2
+    feature_importances_ = np.array([0.5])
+
+    def fit(self, train, val=None):
+        self.train, self.val = train, val
+        self.training_history_ = [{"iteration": 1, "loss": 0.1}]
+        return self
+
+    def predict(self, samples):
+        return self.train.y
+
+
+class TestSequenceTargetTransformedModel:
+    def test_round_trip_to_raw_prices(self):
+        """Positive: the inner model sees z; the wrapper returns EUR/MWh."""
+        raw = _samples([80.0, 120.0], [20.0, 10.0])
+        inner = _MemorySequence()
+        model = SequenceTargetTransformedModel(inner, _seq_scaler()).fit(raw, raw)
+        assert np.abs(inner.train.y).max() < 1.0  # asinh units
+        assert inner.val is not None
+        np.testing.assert_allclose(model.predict(raw), raw.y)
+
+    def test_capabilities_and_delegation(self):
+        """Positive: probes, encoder length, history and importances pass through."""
+        from src.training.sequence import is_native_horizon, requires_context
+
+        model = SequenceTargetTransformedModel(_MemorySequence(), _seq_scaler())
+        assert requires_context(model) and is_native_horizon(model)
+        assert model.encoder_length == 2
+        assert model.training_history_ is None
+        model.fit(_samples([80.0, 120.0], [20.0, 10.0]))
+        assert model.training_history_[0]["loss"] == 0.1
+        np.testing.assert_array_equal(model.feature_importances_, [0.5])
+
+    def test_pickles(self):
+        """Edge: the wrapper survives a pickle round trip (MLflow logging)."""
+        import pickle
+
+        raw = _samples([80.0, 120.0], [20.0, 10.0])
+        model = SequenceTargetTransformedModel(_MemorySequence(), _seq_scaler())
+        restored = pickle.loads(pickle.dumps(model.fit(raw)))
+        np.testing.assert_allclose(restored.predict(raw), raw.y)
+
+
+class _LastPriceSequence:
+    """Native model forecasting the last (normalised) encoder price."""
+
+    requires_context = True
+    native_horizon = True
+    encoder_length = 24
+
+    def fit(self, train, val=None):
+        self.train = train
+        return self
+
+    def predict(self, samples):
+        last = samples.encoder_y[:, -1]
+        return np.repeat(last[:, None], samples.horizon, axis=1)
+
+
+class TestNativeWithTransform:
+    @mock.patch("src.training.main.log_to_mlflow", return_value="run-n")
+    @mock.patch("src.training.main.load_model")
+    def test_native_wraps_and_scores_in_eur(
+        self, mock_load_model, mock_log, sample_superset_frame
+    ):
+        """Positive: native fits on normalised samples, logs the wrapper."""
+        from src.training.loader import FitOptions
+
+        cfg = _cfg(strategy="native")
+        inner = _LastPriceSequence()
+        mock_load_model.return_value = (inner, FitOptions())
+        outcome = train_mod._run_native(
+            cfg, _bundle_with_scale(sample_superset_frame, cfg), 7
+        )
+        model = mock_log.call_args.args[0]
+        assert isinstance(model, SequenceTargetTransformedModel)
+        assert model.model is inner
+        # The inner model saw asinh units, not EUR/MWh.
+        assert np.nanmax(np.abs(inner.train.y)) < 10.0
+        preds = mock_log.call_args.kwargs["predictions"]
+        assert 40.0 < preds["y_pred"].mean() < 120.0
+        assert mock_log.call_args.kwargs["model_tags"]["requires_context"] == "true"
+        assert outcome.metrics["mae_h_mean"] < 60.0
+
+    @mock.patch("src.training.main.log_to_mlflow", return_value="run-n")
+    @mock.patch("src.training.main.load_model")
+    def test_native_without_transform_is_unwrapped(
+        self, mock_load_model, mock_log, sample_superset_frame
+    ):
+        """Negative: no target_transform -> the raw sequence model is logged."""
+        from src.training.loader import FitOptions
+
+        cfg = _cfg(transform=False, strategy="native")
+        inner = _LastPriceSequence()
+        mock_load_model.return_value = (inner, FitOptions())
+        train_mod._run_native(cfg, _bundle_with_scale(sample_superset_frame, cfg), 7)
+        assert mock_log.call_args.args[0] is inner
+
+
+def _real_sequence_model(kind):
+    pytest.importorskip("torch")
+    if kind == "lstm":
+        from src.training.wrappers.lstm import LSTMRegressor
+
+        return LSTMRegressor(
+            hidden_size=4, num_layers=1, sequence_length=48, max_epochs=1
+        )
+    pytest.importorskip("pytorch_forecasting")
+    from src.training.wrappers.tft import TFTRegressor
+
+    return TFTRegressor(
+        max_encoder_length=48,
+        hidden_size=4,
+        attention_head_size=1,
+        hidden_continuous_size=4,
+        max_epochs=1,
+        limit_train_batches=2,
+    )
+
+
+class TestNativeWithRealWrappers:
+    """The real LSTM/TFT wrappers on normalised samples (needs ``[deep]``)."""
+
+    @pytest.mark.parametrize("kind", ["lstm", "tft"])
+    @mock.patch("src.training.main.log_to_mlflow", return_value="run-r")
+    @mock.patch("src.training.main.load_model")
+    def test_fits_and_predicts_raw_prices(
+        self, mock_load_model, mock_log, kind, sample_superset_frame
+    ):
+        """Positive: finite EUR/MWh forecasts and a picklable wrapper."""
+        import pickle
+
+        from src.training.loader import FitOptions
+
+        cfg = _cfg(strategy="native")
+        mock_load_model.return_value = (_real_sequence_model(kind), FitOptions())
+        outcome = train_mod._run_native(
+            cfg, _bundle_with_scale(sample_superset_frame, cfg), 7
+        )
+        model = mock_log.call_args.args[0]
+        assert isinstance(model, SequenceTargetTransformedModel)
+        preds = mock_log.call_args.kwargs["predictions"]["y_pred"]
+        assert np.isfinite(preds).all() and 0.0 < preds.mean() < 200.0
+        assert np.isfinite(outcome.metrics["mae_h_mean"])
+        assert isinstance(
+            pickle.loads(pickle.dumps(model)), SequenceTargetTransformedModel
+        )

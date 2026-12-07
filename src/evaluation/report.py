@@ -61,6 +61,19 @@ REPORT_PARAM_COLUMNS: tuple[str, ...] = (
     "n_rows_test",
 )
 
+#: Diagnostic columns of ``--diagnostics`` (``evaluation.diagnostics``; test
+#: split), shown next to the primary metric.
+DIAGNOSTIC_REPORT_COLUMNS: tuple[str, ...] = (
+    "diag_test_bias",
+    "diag_test_p90_ae",
+    "diag_test_skill_persistence",
+    "diag_test_day_win_persistence",
+    "diag_test_top_mae",
+    "diag_test_neg_mae",
+    "diag_test_neg_recall",
+    "diag_test_shape_corr_median",
+)
+
 #: Cap on runs returned when no explicit filter is given, so an accidental full
 #: experiment dump stays readable. Newest-first.
 DEFAULT_MAX_RESULTS = 50
@@ -159,6 +172,30 @@ def _format_row(run, metric_names: Sequence[str]) -> dict[str, str]:
     return row
 
 
+def _format_diagnostics_row(run, primary: str) -> dict[str, str]:
+    """One run of the ``--diagnostics`` table ("—" where a value is missing).
+
+    Args:
+        run: An MLflow run object.
+        primary: The primary metric (its ``_h_mean`` for multi-step runs).
+
+    Returns:
+        A dict of column name → display string.
+    """
+    metrics = run.data.metrics
+    value = metrics.get(primary, metrics.get(f"{primary}_h_mean"))
+    row: dict[str, str] = {
+        "run_name": run.data.tags.get("mlflow.runName", run.info.run_id),
+        "exp_id": run.data.tags.get("exp_id", ""),
+        "arm": run.data.tags.get("arm", ""),
+        primary: "—" if value is None else f"{value:.4f}",
+    }
+    for key in DIAGNOSTIC_REPORT_COLUMNS:
+        diag = metrics.get(key)
+        row[key] = "—" if diag is None else f"{diag:.3f}"
+    return row
+
+
 def _render_markdown(rows: list[dict[str, str]], columns: list[str]) -> str:
     """Render the rows as a GitHub-flavoured markdown table.
 
@@ -189,6 +226,7 @@ def build_report(
     reference: str | None = None,
     split: str = "test",
     dm_mode: DMMode | None = None,
+    diagnostics: bool = False,
 ) -> str:
     """Build the cross-run comparison table as a markdown string.
 
@@ -205,6 +243,9 @@ def build_report(
         split: Predictions split to compare — ``"test"`` or ``"val"``.
         dm_mode: DM mode override (``one_step`` / ``trajectory``); falls back
             to ``cfg.evaluation.dm_mode``.
+        diagnostics: Show the compact diagnostics table (run, ``exp_id``,
+            ``arm``, primary metric and :data:`DIAGNOSTIC_REPORT_COLUMNS`;
+            baseline runs left out) instead of the parameter table.
 
     Returns:
         The markdown table.
@@ -240,6 +281,15 @@ def build_report(
         series=series,
         exp_id=exp_id,
     )
+
+    if diagnostics:
+        primary = cfg.evaluation.primary_metric
+        columns = ["run_name", "exp_id", "arm", primary, *DIAGNOSTIC_REPORT_COLUMNS]
+        # Baseline runs carry no diagnostics (they appear inside each run's).
+        candidates = [r for r in runs if r.data.tags.get("is_baseline") != "true"]
+        return _render_markdown(
+            [_format_diagnostics_row(run, primary) for run in candidates], columns
+        )
 
     metric_names = list(cfg.evaluation.metrics)
     columns = ["run_name", *REPORT_PARAM_COLUMNS, *metric_names]
@@ -477,6 +527,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["one_step", "trajectory"],
         help="DM comparison mode (overrides evaluation.dm_mode).",
     )
+    parser.add_argument(
+        "--diagnostics",
+        action="store_true",
+        help="Show the test-split diagnostics table instead of the params table.",
+    )
     return parser
 
 
@@ -494,6 +549,7 @@ def main(argv: list[str] | None = None) -> None:
         reference=args.reference,
         split=args.split,
         dm_mode=args.dm_mode,
+        diagnostics=args.diagnostics,
     )
     print(table)
 

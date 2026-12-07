@@ -891,6 +891,8 @@ class TargetTransformConfig(_Strict):
     (the ``features.target.scale`` columns, which must be selected). The price
     inputs are normalised the same way, and predictions are mapped back to
     EUR/MWh. ``scale_floor`` bounds the MAD from below (flat periods).
+    Supported with every strategy; with ``native`` the sequence samples are
+    normalised per delivery day (``training.target_transform``).
     """
 
     kind: TargetTransformKind = "asinh"
@@ -933,6 +935,19 @@ class ModelConfig(_Strict):
         return self
 
 
+class EvaluationDiagnosticsConfig(_Strict):
+    """``evaluation.diagnostics`` — forecast diagnostics beyond the metric set.
+
+    Logged as ``diag_{split}_*`` metrics plus artifacts for the val (train
+    time) and test (evaluate) splits (``src/evaluation/diagnostics.py``).
+    ``tail_quantile`` is the share of the split's highest and lowest prices
+    that form the top and bottom regimes.
+    """
+
+    enabled: bool = True
+    tail_quantile: Annotated[float, Field(gt=0, lt=0.5)] = 0.05
+
+
 class EvaluationConfig(_Strict):
     """``evaluation`` — metrics, plots, and residual breakdown columns."""
 
@@ -955,6 +970,7 @@ class EvaluationConfig(_Strict):
     # trajectories (multi-step runs with the same horizon); `--dm-mode`
     # overrides it per report.
     dm_mode: DMMode = "one_step"
+    diagnostics: EvaluationDiagnosticsConfig = EvaluationDiagnosticsConfig()
 
     @field_validator("residual_quantiles")
     @classmethod
@@ -1114,21 +1130,15 @@ class PipelineConfig(_Strict):
 
     @model_validator(mode="after")
     def _target_transform_supported(self) -> "PipelineConfig":
-        """``model.target_transform`` needs a tabular strategy and its statistics.
+        """``model.target_transform`` needs its statistics.
 
         Raises:
-            ValueError: With ``direct``/``native`` strategies, without
-                ``features.target.scale``, or with a window mismatch.
+            ValueError: Without ``features.target.scale``, or with a window
+                mismatch.
         """
         transform = self.model.target_transform
         if transform is None:
             return self
-        strategy = self.temporal.strategy
-        if strategy not in ("single_step", "shared"):
-            raise ValueError(
-                f"model.target_transform is supported with temporal.strategy "
-                f"single_step or shared, not {strategy!r}"
-            )
         scale = self.features.target.scale
         if not scale.enabled:
             raise ValueError(

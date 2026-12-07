@@ -363,10 +363,14 @@ class TestTrainMain:
         assert args[4] == mock_log.call_args_list[0][1]["feature_names"]
         # The row lag of the season (1 day pinned by the fixture helper).
         assert kwargs == {"naive_period": 24}
-        # Artifacts-only attach (empty metrics) to the PRIMARY run id.
-        mock_log_eval_results.assert_called_once_with(
+        # Artifacts-only attach (empty metrics) to the PRIMARY run id, then
+        # the val diagnostics (diag_val_*) onto the same run.
+        analysis_call, diagnostics_call = mock_log_eval_results.call_args_list
+        assert analysis_call == mock.call(
             cfg, {}, list(canned.artifact_paths), run_id="run-123"
         )
+        assert diagnostics_call.kwargs == {"run_id": "run-123"}
+        assert "diag_val_skill_persistence" in diagnostics_call.args[1]
 
     @mock.patch("src.training.main.run_analysis")
     @mock.patch("src.training.main.log_to_mlflow")
@@ -424,7 +428,8 @@ class TestTrainMain:
         train_mod.main()  # must not raise
 
         mock_run_analysis.assert_called_once()
-        mock_log_eval_results.assert_called_once()
+        # Both attaches (analysis, then val diagnostics) fail and are swallowed.
+        assert mock_log_eval_results.call_count == 2
 
 
 class TestEvaluateMain:

@@ -99,15 +99,11 @@ class TestTargetTransform:
         """Positive: no transform unless configured."""
         assert _pipeline().model.target_transform is None
 
-    @pytest.mark.parametrize("strategy", ["direct", "native"])
-    def test_rejected_for_direct_and_native(self, strategy):
-        """Negative: only single_step and shared are supported."""
-        with pytest.raises(ValidationError, match="single_step or shared"):
-            _pipeline(
-                strategy=strategy,
-                scale={"enabled": True},
-                transform={},
-            )
+    @pytest.mark.parametrize("strategy", ["single_step", "direct", "shared", "native"])
+    def test_every_strategy_accepted(self, strategy):
+        """Positive: every strategy supports the transform (native per day)."""
+        cfg = _pipeline(strategy=strategy, scale={"enabled": True}, transform={})
+        assert cfg.model.target_transform is not None
 
     def test_needs_scale_leaf(self):
         """Negative: the statistics come from features.target.scale."""

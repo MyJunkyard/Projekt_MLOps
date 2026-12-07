@@ -173,6 +173,29 @@ class TestBuildReport:
         assert "temporal.strategy" in header
 
     @mock.patch("src.evaluation.report.mlflow")
+    def test_diagnostics_table(self, mock_mlflow, sample_config):
+        """Positive: --diagnostics shows the diag columns; missing ones as "—"."""
+        client = mock_mlflow.MlflowClient.return_value
+        client.get_experiment_by_name.return_value = mock.MagicMock(
+            experiment_id="exp-1"
+        )
+        run = _fake_run(
+            "r1", "arm-a", {}, {"mae_h_mean": 25.5, "diag_test_bias": -0.12}
+        )
+        run.data.tags["exp_id"] = "EXP-025"
+        baseline = _fake_run("b1", "baseline-persistence", {}, {"mae": 17.7})
+        baseline.data.tags["is_baseline"] = "true"
+        client.search_runs.return_value = [run, baseline]
+
+        table = build_report(sample_config, diagnostics=True)
+
+        header, _, row = table.splitlines()[:3]
+        assert "diag_test_p90_ae" in header and "temporal.strategy" not in header
+        assert "EXP-025" in row and "25.5000" in row and "-0.120" in row
+        assert "—" in row  # diag metrics this run does not have
+        assert "baseline-persistence" not in table  # baselines left out
+
+    @mock.patch("src.evaluation.report.mlflow")
     def test_experiment_missing_returns_note(self, mock_mlflow, sample_config):
         """Negative: a missing experiment returns a note, does not raise."""
         client = mock_mlflow.MlflowClient.return_value

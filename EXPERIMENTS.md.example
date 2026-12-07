@@ -81,6 +81,7 @@ These apply across the notebook — read them before quoting any number.
   values; they add a representation, not new information.
 - **sMAPE is unreliable here** — near-zero and negative prices (3.6 % of test hours) inflate it;
   quote MAE relative to the mean price (and MAE vs persistence) as the relative error instead.
+- **Diagnostics** — every run carries `diag_{val|test}_*` (bias, P90/P99 error, skill and days won vs persistence, spike / negative-price regimes, day shape, MAE by hour): `make report SERIES=X DIAG=1`; older runs via `scripts/diagnose_runs.py`.
 - **Neural-net runs (Series D)** are non-deterministic without fixed seeds and
   are indicative only.
 - **Earlier runs.** Runs from the hour-ahead (nowcast) setup were deleted on
@@ -244,7 +245,7 @@ These apply across the notebook — read them before quoting any number.
 
 ## Series C — Temporal resolution
 
-> **Base (2026-12-07): EXP-029** (Series F) for Series C–E: EXP-029 families + 13 `_z_` columns, `model.target_transform` on `shared` runs; `direct` arms and the LSTM/TFT without the transform (unsupported). Compare within each series, not with Series A/B numbers.
+> **Base (2026-12-07): EXP-029** (Series F) for Series C–E: EXP-029 families + 13 `_z_` columns, `model.target_transform` on `shared` and `direct` runs; the LSTM/TFT (`native`) as arms `raw` (no transform) and `transform` (each history day scaled by its own median/MAD, the forecast day by the origin's; `m_D`/`s_D` stay inputs). Compare within each series, not with Series A/B numbers.
 
 *Question: does the right tick depend on the task?*
 
@@ -348,7 +349,7 @@ These apply across the notebook — read them before quoting any number.
 
 **MLflow runs:** <!-- run ids / `mlflow.run_tags.exp_id` -->
 
-### EXP-020: LSTM
+### EXP-020: LSTM (arms raw / transform)
 
 **Hypothesis:**
 
@@ -360,7 +361,7 @@ These apply across the notebook — read them before quoting any number.
 
 **MLflow runs:** <!-- run ids / `mlflow.run_tags.exp_id` -->
 
-### EXP-021: TFT
+### EXP-021: TFT (arms raw / transform)
 
 **Hypothesis:**
 

@@ -101,6 +101,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["one_step", "trajectory"],
         help="DM comparison mode (overrides evaluation.dm_mode).",
     )
+    report_parser.add_argument(
+        "--diagnostics",
+        action="store_true",
+        help="Show the test-split diagnostics table.",
+    )
 
     return parser
 
@@ -142,6 +147,7 @@ def main(argv: list[str] | None = None) -> None:
                 *(["--reference", args.reference] if args.reference else []),
                 *(["--split", args.split] if args.split else []),
                 *(["--dm-mode", args.dm_mode] if args.dm_mode else []),
+                *(["--diagnostics"] if args.diagnostics else []),
             ]
         )
     else:

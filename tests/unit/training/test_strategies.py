@@ -264,3 +264,35 @@ class TestNativeWithRealTFT:
         assert model.horizon == 24
         assert np.isfinite([outcome.metrics[f"mae_h{h}"] for h in (1, 24)]).all()
         assert mock_log.call_args.kwargs["model_tags"]["output_horizon"] == "24"
+
+class TestValDiagnostics:
+    """Train-time ``diag_val_*`` on the primary run."""
+
+    @mock.patch("src.training.main.log_evaluation_results")
+    @mock.patch("src.training.main.log_to_mlflow", return_value="run-v")
+    def test_attached_to_primary_run(
+        self, _log, mock_eval_log, sample_superset_frame, tmp_path, monkeypatch
+    ):
+        """Positive: shared run -> diag_val_* metrics logged onto its run id."""
+        monkeypatch.chdir(tmp_path)
+        cfg = _cfg(strategy="shared", horizon=24).model_copy(
+            update={
+                "evaluation": _cfg().evaluation.model_copy(
+                    update={"run_analysis_after_train": True}
+                )
+            }
+        )
+        bundle = _bundle(cfg, sample_superset_frame)
+        outcome = train_mod._run_shared(cfg, bundle, 7)
+        assert outcome.val_predictions is not None
+        train_mod._attach_val_diagnostics(cfg, outcome)
+        metrics = mock_eval_log.call_args.args[1]
+        assert "diag_val_skill_persistence" in metrics
+        assert mock_eval_log.call_args.kwargs["run_id"] == "run-v"
+
+    @mock.patch("src.training.main.log_evaluation_results")
+    def test_gated_by_run_analysis_after_train(self, mock_eval_log):
+        """Negative: analysis after train off -> no val diagnostics."""
+        outcome = mock.MagicMock(val_predictions=pd.DataFrame())
+        train_mod._attach_val_diagnostics(_cfg(), outcome)
+        mock_eval_log.assert_not_called()

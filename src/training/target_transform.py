@@ -19,6 +19,14 @@ and the output follows the level even beyond the training range:
 wraps the fitted model so that ``predict`` takes and returns raw values:
 evaluation and serving need no change.
 
+**Sequence models** (``temporal.strategy: native``,
+:class:`SequenceTargetTransformedModel`): every superset row carries the
+``m``/``s`` of its own delivery day's origin. The encoder rows (history) are
+normalised with their own day's statistics, the decoder rows and the targets
+with the origin's (``m_D``, ``s_D``), so the forecast is mapped back with
+statistics known at the origin. The ``target.scale`` columns stay raw inputs:
+the model still sees the absolute level and spread.
+
 **Cloudpickle caveat:** pickled by reference — its module path is part of
 the pickle (same as ``training.ensemble``).
 """
@@ -37,6 +45,7 @@ import pandas as pd
 
 from src.common.schema import FeatureSchema
 from src.config.models import PipelineConfig
+from src.training.sequence import SequenceSamples
 
 MODULE_LOGGER_NAME = "src.training.target_transform"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -121,6 +130,78 @@ class PriceScaler:
         level = X[self.level_col].to_numpy(dtype=float)
         scale = np.maximum(X[self.scale_col].to_numpy(dtype=float), self.floor)
         return level, scale
+
+    def sequence_stats(
+        self, values: np.ndarray, feature_names: Sequence[str]
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """``(m, s)`` of every row of a ``(..., F)`` sequence feature array.
+
+        Raises:
+            KeyError: If the statistics are not among ``feature_names``.
+        """
+        names = list(feature_names)
+        missing = [c for c in (self.level_col, self.scale_col) if c not in names]
+        if missing:
+            raise KeyError(
+                f"normalisation columns {missing} missing from the sequence features"
+            )
+        level = values[..., names.index(self.level_col)].astype(float)
+        scale = np.maximum(values[..., names.index(self.scale_col)], self.floor)
+        return level, scale.astype(float)
+
+    def _normalise_array(
+        self,
+        values: np.ndarray,
+        feature_names: Sequence[str],
+        level: np.ndarray,
+        scale: np.ndarray,
+    ) -> np.ndarray:
+        """``transform_features`` on a ``(..., F)`` array with given ``m``/``s``."""
+        names = list(feature_names)
+        out = values.astype(float, copy=True)
+        for col in self.level_cols:
+            if col in names:
+                i = names.index(col)
+                out[..., i] = np.arcsinh((out[..., i] - level) / scale)
+        for col in self.spread_cols:
+            if col in names:
+                i = names.index(col)
+                out[..., i] = out[..., i] / scale
+        return out
+
+    def transform_sequence_samples(
+        self, samples: SequenceSamples
+    ) -> tuple[SequenceSamples, np.ndarray, np.ndarray]:
+        """Normalise sequence samples (encoder by row, decoder by origin).
+
+        Encoder rows without statistics (the start of the data) use the
+        origin's.
+
+        Args:
+            samples: Raw samples.
+
+        Returns:
+            ``(normalised samples, m, s)`` with the ``(n, H)`` decoder
+            statistics that :meth:`inverse_target` needs.
+        """
+        names = list(samples.feature_names)
+        dec_level, dec_scale = self.sequence_stats(samples.decoder, names)
+        encoder = samples.encoder.astype(float, copy=True)
+        # Rows before the statistics exist (start of the data): the origin's.
+        for col, origin in ((self.level_col, dec_level), (self.scale_col, dec_scale)):
+            i = names.index(col)
+            encoder[..., i] = np.where(
+                np.isnan(encoder[..., i]), origin[:, :1], encoder[..., i]
+            )
+        enc_level, enc_scale = self.sequence_stats(encoder, names)
+        normalised = SequenceSamples(
+            encoder=self._normalise_array(encoder, names, enc_level, enc_scale),
+            encoder_y=np.arcsinh((samples.encoder_y - enc_level) / enc_scale),
+            decoder=self._normalise_array(samples.decoder, names, dec_level, dec_scale),
+            y=np.arcsinh((samples.y - dec_level) / dec_scale),
+            feature_names=names,
+        )
+        return normalised, dec_level, dec_scale
 
     def transform_features(self, X: pd.DataFrame) -> pd.DataFrame:
         """A copy of ``X`` with the price inputs normalised."""
@@ -207,6 +288,55 @@ class TargetTransformedModel:
             self.model.predict(self.scaler.transform_features(X)), dtype=float
         )
         return self.scaler.inverse_target(z, X)
+
+    @property
+    def feature_importances_(self) -> np.ndarray:
+        """The wrapped model's feature importances."""
+        return np.asarray(self.model.feature_importances_)
+
+
+class SequenceTargetTransformedModel:
+    """A sequence model fitted on normalised samples that predicts raw prices.
+
+    ``fit`` and ``predict`` take raw :class:`SequenceSamples`; the wrapped
+    model only ever sees :meth:`PriceScaler.transform_sequence_samples`.
+
+    Args:
+        model: An unfitted sequence wrapper (``training.wrappers``).
+        scaler: The scaler of the model's input columns.
+    """
+
+    requires_context = True
+    native_horizon = True
+
+    def __init__(self, model: Any, scaler: PriceScaler) -> None:
+        self.model = model
+        self.scaler = scaler
+
+    @property
+    def encoder_length(self) -> int:
+        """Encoder length of the wrapped model."""
+        return int(self.model.encoder_length)
+
+    def fit(
+        self, train: SequenceSamples, val: SequenceSamples | None = None
+    ) -> SequenceTargetTransformedModel:
+        """Fit the wrapped model on the normalised samples."""
+        train_z, _, _ = self.scaler.transform_sequence_samples(train)
+        val_z = None if val is None else self.scaler.transform_sequence_samples(val)[0]
+        self.model.fit(train_z, val_z)
+        return self
+
+    def predict(self, samples: SequenceSamples) -> np.ndarray:
+        """``(n, H)`` raw-price forecasts for raw samples."""
+        normalised, level, scale = self.scaler.transform_sequence_samples(samples)
+        z = np.asarray(self.model.predict(normalised), dtype=float)
+        return level + scale * np.sinh(z)
+
+    @property
+    def training_history_(self) -> Any:
+        """The wrapped model's per-epoch history (normalised loss)."""
+        return getattr(self.model, "training_history_", None)
 
     @property
     def feature_importances_(self) -> np.ndarray:

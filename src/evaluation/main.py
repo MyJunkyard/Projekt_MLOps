@@ -25,6 +25,7 @@ import pandas as pd
 
 matplotlib.use("Agg")  # headless backend (no display needed)
 
+from src.common.clock import DELIVERY_DATE_COL, SLOT_COL  # noqa: E402
 from src.common.logsetup import setup_logging  # noqa: E402
 from src.common.schema import FeatureSchema  # noqa: E402
 from src.common.selection import drop_selected_nan_rows, open_superset  # noqa: E402
@@ -32,6 +33,7 @@ from src.common.splits import get_split_masks  # noqa: E402
 from src.config import load_config  # noqa: E402
 from src.config.models import PipelineConfig  # noqa: E402
 from src.evaluation.analysis import run_analysis  # noqa: E402
+from src.evaluation.diagnose import diagnose_split  # noqa: E402
 from src.evaluation.reporting import (  # noqa: E402
     get_model_run_id,
     get_run_temporal,
@@ -41,6 +43,7 @@ from src.evaluation.reporting import (  # noqa: E402
     log_results_table,
     resolve_evaluate_columns,
 )
+from src.training.baselines import target_lookup  # noqa: E402
 from src.training.horizon import (  # noqa: E402
     HORIZON_STEP_COL,
     long_predictions,
@@ -198,22 +201,44 @@ def main(run_id: str | None = None) -> None:
         **analysis_kwargs,
     )
     metrics = step_metrics if step_metrics is not None else result.metrics
-    predictions = predictions_long if predictions_long is not None else (
-        result.predictions
-    )
+    if predictions_long is not None:
+        predictions = predictions_long
+    else:
+        # Period keys next to timestamp/truth/forecast (as in the val artifact).
+        predictions = result.predictions.assign(
+            **{
+                DELIVERY_DATE_COL: df_test[DELIVERY_DATE_COL].to_numpy(),
+                SLOT_COL: df_test[SLOT_COL].to_numpy(),
+            }
+        )
     log_results_table(metrics)
+
+    # Diagnostics beyond the metric set (own-day periods vs naive baselines).
+    diagnostics = diagnose_split(
+        cfg,
+        predictions,
+        target_lookup(df, cfg.data.target_col),
+        "test",
+        output_dir=reports_dir,
+    )
 
     # Log metrics and artifacts to MLflow, attached to the scored run (the
     # champion alias's run by default, or the explicit RUN_ID). Logging
     # outside an active run would silently create an orphan anonymous run.
     try:
         artifact_paths = list(result.artifact_paths)
+        logged_metrics = dict(metrics)
+        if diagnostics is not None:
+            artifact_paths.extend(diagnostics.artifact_paths)
+            logged_metrics.update(diagnostics.metrics)
         # Attach the test-split predictions as a parquet artifact.
         pred_path = log_predictions(
             predictions, artifact_name="predictions_test.parquet"
         )
         artifact_paths.append(pred_path)
-        log_evaluation_results(cfg, metrics, artifact_paths, run_id=target_run)
+        log_evaluation_results(
+            cfg, logged_metrics, artifact_paths, run_id=target_run
+        )
         shutil.rmtree(Path(pred_path).parent, ignore_errors=True)
     except Exception as e:
         logger.warning("Could not log results to MLflow: %s", e)

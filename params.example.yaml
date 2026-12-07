@@ -213,6 +213,13 @@ evaluation:
   # your MLflow server). Set it once the reference run is trained and
   # evaluated; until then `report --dm` needs --reference.
   dm_reference_run_id: null
+  # Diagnostics beyond the metric set, logged as diag_{split}_* + artifacts
+  # (val at train time, test at evaluate): bias, error quantiles, skill and
+  # days won vs persistence/seasonal naive, top/bottom/negative-price regimes,
+  # day shape, MAE by hour (src/evaluation/diagnostics.py).
+  diagnostics:
+    enabled: true
+    tail_quantile: 0.05         # top/bottom regime share (0 < q < 0.5)
 
 mlflow:
   tracking_uri: http://localhost:5000
