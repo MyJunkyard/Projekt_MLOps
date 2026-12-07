@@ -47,3 +47,33 @@ jobs:
 
       - name: Tests + coverage gate
         run: pytest tests/ --cov=src --cov-report=term-missing --cov-fail-under=80
+
+  docker:
+    # Catches a broken Dockerfile / docker-compose.yml, which the Python job
+    # never touches. Runs in parallel with lint-and-test.
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # compose validates env_file and secret paths; the real files are
+      # gitignored, so stub them (no real values are needed to parse or build).
+      - name: Stub secrets and params.yaml
+        run: |
+          cp secrets/.env.example secrets/.env
+          echo "ci-stub" > secrets/postgres_password.txt
+          echo "ci-stub" > secrets/entsoe_api_token.txt
+          make init
+
+      - name: Validate docker-compose.yml
+        run: docker compose --env-file secrets/.env config -q
+
+      - name: Build the MLflow image
+        run: docker build -f Dockerfile.mlflow -t energy-mlflow:ci .
+
+      - name: Build the API image (EXTRAS=models)
+        run: docker build --build-arg EXTRAS=models -t energy-api:ci .
+
+      # TODO: Stage 5 - build the API image with EXTRAS=models,deep (WS5)
+      # and the Airflow image (WS6) once they exist.
