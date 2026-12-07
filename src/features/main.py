@@ -42,6 +42,7 @@ experimenting is a ``features.select`` edit plus ``make train``, and
 import logging
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from src.common.clock import (
@@ -64,6 +65,8 @@ from src.common.superset import (
 from src.config import load_config
 from src.config.models import (
     LOAD_COLUMN,
+    RES_SHARE_COLUMN,
+    RESIDUAL_LOAD_COLUMN,
     DataConfig,
     ExternalConfig,
     FeaturesConfig,
@@ -74,7 +77,10 @@ from src.features.asof import (
     FeatureColumns,
     derivative_features,
     hourly_series,
+    normalise_columns,
     recent_features,
+    relative_features,
+    robust_scale_features,
     rolling_features,
     seasonal_features,
 )
@@ -84,6 +90,7 @@ from src.features.calendar import (
     add_holiday_proximity_features,
     add_long_weekend_feature,
 )
+from src.features.naming import make_rolling_name
 from src.features.resample import period_frame
 from src.ingestion.weather import (
     load_weather_cache,
@@ -381,15 +388,21 @@ def _run_external(
     resolution: str,
     tz: str,
 ) -> None:
-    """External leaves (families ``external.load|generation|cross_border``).
+    """External leaves (families ``external.load|generation|cross_border``,
+    ``external.residual`` and ``external.relative``).
 
-    Every configured raw column of an enabled leaf yields recent values and
-    rolling means at the leaf's publication cutoff, and its same-slot lags.
+    Every configured raw column of an enabled acquisition leaf yields recent
+    values and rolling means at the leaf's publication cutoff, and its
+    same-slot lags. The residual series (load − wind − solar, wind + solar
+    share) get the same features at the later of the load and generation
+    cutoffs. ``external.relative`` adds the deviation and z-score of every
+    one of these series against its rolling window, each at its own cutoff.
 
     Raises:
         ValueError: If an enabled leaf's configured raw column is missing
             from the raw data (the ingest did not acquire it).
     """
+    relative_sources: list[tuple[str, pd.Series, int]] = []
     for name, leaf in external.leaves().items():
         if not leaf.enabled:
             continue
@@ -420,6 +433,122 @@ def _run_external(
                 derived_from=[col],
                 availability_lag_hours=lag,
             )
+            relative_sources.append((col, series, lag))
+    if external.residual.enabled:
+        relative_sources.extend(
+            _run_residual(rows, raw, external, declared, resolution, tz)
+        )
+    if external.relative.enabled:
+        windows = external.relative.windows
+        logger.info("Adding external.relative (windows %s h)", windows)
+        for col, series, lag in relative_sources:
+            cutoffs = cutoff_utc(rows[DELIVERY_DATE_COL], tz, lag)
+            _add_columns(
+                rows,
+                declared,
+                relative_features(col, series, cutoffs, windows),
+                "external.relative",
+                f"{col} relative to its rolling window at the cutoff",
+                derived_from=[col],
+                availability_lag_hours=lag,
+            )
+
+
+#: Raw generation columns the residual series subtract from the load.
+_RES_COLUMNS = ("wind_mw", "solar_mw")
+
+#: Lower bound of the rolling MAD of each residual series
+#: (``external.residual_relative``): 1 MW, and 0.1 percentage point of share.
+_RESIDUAL_SCALE_FLOORS = {RESIDUAL_LOAD_COLUMN: 1.0, RES_SHARE_COLUMN: 1e-3}
+
+
+def residual_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Residual load and RES share from load, wind and solar columns.
+
+    Args:
+        frame: Frame with ``load_mw``, ``wind_mw`` and ``solar_mw``.
+
+    Returns:
+        Frame aligned with ``frame``: ``residual_load_mw`` (load − wind −
+        solar) and ``res_share`` ((wind + solar) / load; NaN where the load is
+        not positive).
+    """
+    load = frame[LOAD_COLUMN].to_numpy(dtype=float)
+    res = sum(frame[col].to_numpy(dtype=float) for col in _RES_COLUMNS)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        share = np.where(load > 0, res / load, np.nan)
+    return pd.DataFrame(
+        {RESIDUAL_LOAD_COLUMN: load - res, RES_SHARE_COLUMN: share},
+        index=frame.index,
+    )
+
+
+def _run_residual(
+    rows: pd.DataFrame,
+    raw: pd.DataFrame,
+    external: ExternalConfig,
+    declared: dict[str, ColumnSpec],
+    resolution: str,
+    tz: str,
+) -> list[tuple[str, pd.Series, int]]:
+    """Leaves ``external.residual`` and ``external.residual_relative``.
+
+    Residual load and RES share as known at the origin. The hourly series
+    come from the raw frame; the period columns used by the same-slot lags are
+    computed on the period frame (temporary columns, removed when the frame is
+    reduced to its declared columns). With ``residual_relative`` enabled,
+    every residual column is also added in units of its series' rolling
+    median and (floored) MAD at the cutoff.
+
+    Returns:
+        ``(column, hourly series, publication lag)`` per residual series, for
+        ``external.relative``.
+    """
+    leaf = external.residual
+    lag = external.residual_lag_hours
+    cutoffs = cutoff_utc(rows[DELIVERY_DATE_COL], tz, lag)
+    logger.info("Adding external.residual (cutoff: %dh publication delay)", lag)
+    hourly = residual_frame(raw)
+    hourly.insert(0, "timestamp", raw["timestamp"].to_numpy())
+    periods = residual_frame(rows)
+    sources = []
+    for col in (RESIDUAL_LOAD_COLUMN, RES_SHARE_COLUMN):
+        rows[col] = periods[col].to_numpy()
+        series = hourly_series(hourly, col)
+        columns: FeatureColumns = {}
+        columns.update(recent_features(col, series, cutoffs, leaf.recent_hours))
+        columns.update(rolling_features(col, series, cutoffs, leaf.rolling_windows))
+        columns.update(
+            seasonal_features(col, rows, col, leaf.seasonal, resolution, lag)
+        )
+        _add_columns(
+            rows,
+            declared,
+            columns,
+            "external.residual",
+            f"{col} (load, wind, solar) as known at the origin",
+            derived_from=[LOAD_COLUMN, *_RES_COLUMNS],
+            availability_lag_hours=lag,
+        )
+        if external.residual_relative.enabled:
+            window = external.residual_relative.window_hours
+            stats = robust_scale_features(col, series, cutoffs, window)
+            level = stats[make_rolling_name(col, "median", window)][0]
+            scale = np.maximum(
+                stats[make_rolling_name(col, "mad", window)][0],
+                _RESIDUAL_SCALE_FLOORS[col],
+            )
+            _add_columns(
+                rows,
+                declared,
+                normalise_columns(columns, level, scale, window),
+                "external.residual_relative",
+                f"{col} feature in units of its {window} h rolling median/MAD",
+                derived_from=[LOAD_COLUMN, *_RES_COLUMNS],
+                availability_lag_hours=lag,
+            )
+        sources.append((col, series, lag))
+    return sources
 
 
 #: Calendar columns that carry no information at a given resolution (daily
@@ -590,7 +719,7 @@ def _run_target(
     tz: str,
     weight_lag_hours: int | None = None,
 ) -> None:
-    """Price-history leaves ``target.recent|rolling|derivative|seasonal``.
+    """Price-history leaves ``target.recent|rolling|derivative|scale|seasonal``.
 
     Every price of the day before the first delivery day is known at the
     origin, so the anchor is 23:00 local of that day. Recent values, rolling
@@ -634,6 +763,15 @@ def _run_target(
                     anchors,
                     target.derivative.order,
                     target.derivative.smooth_windows,
+                ),
+            )
+        )
+    if target.scale.enabled:
+        blocks.append(
+            (
+                "target.scale",
+                robust_scale_features(
+                    target_col, series, anchors, target.scale.window_hours
                 ),
             )
         )

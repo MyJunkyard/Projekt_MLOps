@@ -1,0 +1,214 @@
+"""training/target_transform.py — fit on a normalised price.
+
+``model.target_transform`` applies the variance-stabilising transformation
+of electricity price forecasting (Uniejewski, Weron & Ziel 2018): with the
+rolling median ``m`` and MAD ``s``
+of the price known at the origin (the ``target.scale`` columns), the model is
+fitted on ``asinh((y − m) / s)`` and its predictions are mapped back with
+``m + s · sinh(ẑ)``. The price inputs are normalised with the same
+statistics, so the model learns price moves relative to the current level
+and the output follows the level even beyond the training range:
+
+- **level** inputs (``target.recent``, ``target.seasonal``, rolling means of
+  ``target.rolling``): ``asinh((x − m) / s)``;
+- **spread** inputs (rolling stds of ``target.rolling``,
+  ``target.derivative``): ``x / s``;
+- every other input, including the ``target.scale`` columns, is unchanged.
+
+``s`` is floored at ``scale_floor`` (flat periods). :class:`TargetTransformedModel`
+wraps the fitted model so that ``predict`` takes and returns raw values:
+evaluation and serving need no change.
+
+**Cloudpickle caveat:** pickled by reference — its module path is part of
+the pickle (same as ``training.ensemble``).
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+import pandas as pd
+
+from src.common.schema import FeatureSchema
+from src.config.models import PipelineConfig
+
+MODULE_LOGGER_NAME = "src.training.target_transform"
+logger = logging.getLogger(MODULE_LOGGER_NAME)
+
+#: Families whose columns are price levels.
+_LEVEL_FAMILIES = frozenset({"target.recent", "target.seasonal"})
+#: Families whose columns are price differences.
+_SPREAD_FAMILIES = frozenset({"target.derivative"})
+
+#: Statistic of a ``{source}_rolling_{stat}_{w}h`` column
+#: (``features.naming.make_rolling_name``; not imported: training reads the
+#: superset through ``common`` only).
+_ROLLING_STAT_RE = re.compile(r"_rolling_([a-z]+)_\d+h$")
+
+
+def scale_column_names(target_col: str, window_hours: int) -> tuple[str, str]:
+    """Names of the ``target.scale`` median and MAD columns for a window."""
+    return (
+        f"{target_col}_rolling_median_{window_hours}h",
+        f"{target_col}_rolling_mad_{window_hours}h",
+    )
+
+
+def classify_price_columns(
+    feature_names: Sequence[str], schema: FeatureSchema
+) -> tuple[list[str], list[str]]:
+    """Split the price-history inputs into level and spread columns.
+
+    Args:
+        feature_names: The model's input columns.
+        schema: Schema covering those columns (columns it lacks, e.g.
+            ``horizon_step``, are left alone).
+
+    Returns:
+        ``(level_columns, spread_columns)`` in ``feature_names`` order.
+    """
+    level: list[str] = []
+    spread: list[str] = []
+    for name in feature_names:
+        spec = schema.columns.get(name)
+        if spec is None:
+            continue
+        if spec.family in _LEVEL_FAMILIES:
+            level.append(name)
+        elif spec.family in _SPREAD_FAMILIES:
+            spread.append(name)
+        elif spec.family == "target.rolling":
+            match = _ROLLING_STAT_RE.search(name)
+            stat = match.group(1) if match else ""
+            (level if stat == "mean" else spread).append(name)
+    return level, spread
+
+
+@dataclass(frozen=True)
+class PriceScaler:
+    """Normalisation of the price target and price inputs by origin statistics.
+
+    Attributes:
+        level_col: Column with the rolling median ``m``.
+        scale_col: Column with the rolling MAD ``s``.
+        level_cols: Inputs transformed as ``asinh((x − m) / s)``.
+        spread_cols: Inputs transformed as ``x / s``.
+        floor: Lower bound of ``s``.
+    """
+
+    level_col: str
+    scale_col: str
+    level_cols: tuple[str, ...]
+    spread_cols: tuple[str, ...]
+    floor: float
+
+    def _stats(self, X: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
+        if not isinstance(X, pd.DataFrame):
+            raise TypeError(
+                "PriceScaler needs a DataFrame with named columns, got "
+                f"{type(X).__name__}"
+            )
+        needed = (self.level_col, self.scale_col)
+        missing = [c for c in needed if c not in X.columns]
+        if missing:
+            raise KeyError(f"normalisation columns {missing} missing from the input")
+        level = X[self.level_col].to_numpy(dtype=float)
+        scale = np.maximum(X[self.scale_col].to_numpy(dtype=float), self.floor)
+        return level, scale
+
+    def transform_features(self, X: pd.DataFrame) -> pd.DataFrame:
+        """A copy of ``X`` with the price inputs normalised."""
+        level, scale = self._stats(X)
+        out = X.copy()
+        for col in self.level_cols:
+            out[col] = np.arcsinh((out[col].to_numpy(dtype=float) - level) / scale)
+        for col in self.spread_cols:
+            out[col] = out[col].to_numpy(dtype=float) / scale
+        return out
+
+    def transform_target(self, y: npt.ArrayLike, X: pd.DataFrame) -> np.ndarray:
+        """The normalised target ``asinh((y − m) / s)``."""
+        level, scale = self._stats(X)
+        return np.arcsinh((np.asarray(y, dtype=float) - level) / scale)
+
+    def inverse_target(self, z: npt.ArrayLike, X: pd.DataFrame) -> np.ndarray:
+        """Map normalised values back to prices: ``m + s · sinh(z)``."""
+        level, scale = self._stats(X)
+        return level + scale * np.sinh(np.asarray(z, dtype=float))
+
+
+def build_price_scaler(
+    cfg: PipelineConfig, feature_names: Sequence[str], schema: FeatureSchema
+) -> PriceScaler | None:
+    """The scaler for ``model.target_transform``, or ``None`` when it is off.
+
+    Args:
+        cfg: Pipeline config.
+        feature_names: The model's input columns.
+        schema: Schema of those columns.
+
+    Returns:
+        The :class:`PriceScaler`, or ``None``.
+
+    Raises:
+        ValueError: If the ``target.scale`` columns are not model inputs.
+    """
+    transform = cfg.model.target_transform
+    if transform is None:
+        return None
+    level_col, scale_col = scale_column_names(
+        cfg.data.target_col, transform.window_hours
+    )
+    missing = [c for c in (level_col, scale_col) if c not in feature_names]
+    if missing:
+        logger.error("target_transform statistics %s are not selected", missing)
+        raise ValueError(
+            f"model.target_transform needs {missing} as model inputs — add the "
+            "family target.scale to features.select"
+        )
+    level_cols, spread_cols = classify_price_columns(feature_names, schema)
+    logger.info(
+        "Target transform %s: %d level and %d spread price inputs normalised",
+        transform.kind,
+        len(level_cols),
+        len(spread_cols),
+    )
+    return PriceScaler(
+        level_col=level_col,
+        scale_col=scale_col,
+        level_cols=tuple(level_cols),
+        spread_cols=tuple(spread_cols),
+        floor=transform.scale_floor,
+    )
+
+
+class TargetTransformedModel:
+    """A model fitted on normalised prices that predicts raw prices.
+
+    Args:
+        model: The fitted model (trained on :meth:`PriceScaler.transform_features`
+            inputs and :meth:`PriceScaler.transform_target` targets).
+        scaler: The scaler used for fitting.
+    """
+
+    def __init__(self, model: Any, scaler: PriceScaler) -> None:
+        self.model = model
+        self.scaler = scaler
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        """Raw-price predictions for raw inputs."""
+        z = np.asarray(
+            self.model.predict(self.scaler.transform_features(X)), dtype=float
+        )
+        return self.scaler.inverse_target(z, X)
+
+    @property
+    def feature_importances_(self) -> np.ndarray:
+        """The wrapped model's feature importances."""
+        return np.asarray(self.model.feature_importances_)

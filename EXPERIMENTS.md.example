@@ -79,6 +79,8 @@ These apply across the notebook — read them before quoting any number.
   test after that up to 2026-11-30. No recalibration (a later phase).
 - **Series B.** Target derivatives are linear combinations of recent target
   values; they add a representation, not new information.
+- **sMAPE is unreliable here** — near-zero and negative prices (3.6 % of test hours) inflate it;
+  quote MAE relative to the mean price (and MAE vs persistence) as the relative error instead.
 - **Neural-net runs (Series D)** are non-deterministic without fixed seeds and
   are indicative only.
 - **Earlier runs.** Runs from the hour-ahead (nowcast) setup were deleted on
@@ -242,6 +244,8 @@ These apply across the notebook — read them before quoting any number.
 
 ## Series C — Temporal resolution
 
+> **Base (2026-12-07): EXP-029** (Series F) for Series C–E: EXP-029 families + 13 `_z_` columns, `model.target_transform` on `shared` runs; `direct` arms and the LSTM/TFT without the transform (unsupported). Compare within each series, not with Series A/B numbers.
+
 *Question: does the right tick depend on the task?*
 
 ### EXP-012: daily resolution
@@ -373,6 +377,95 @@ These apply across the notebook — read them before quoting any number.
 *Question: does the loss function matter?*
 
 ### EXP-022: loss ablation (arms A/B/C)
+
+**Hypothesis:**
+
+**Config diff:**
+
+**Result:**
+
+**Finding:**
+
+**MLflow runs:** <!-- run ids / `mlflow.run_tags.exp_id` -->
+
+## Series F — Drift-robust features
+
+*Question: do scale-free inputs and a normalised target stop the drift seen in Series A?*
+(`docs/stage4_ws9_drift_robust_features_plan.md`; base EXP-004.)
+
+### EXP-023: target normalisation (asinh, rolling median/MAD)
+
+**Hypothesis:**
+
+**Config diff:**
+
+**Result:**
+
+**Finding:**
+
+**MLflow runs:** <!-- run ids / `mlflow.run_tags.exp_id` -->
+
+### EXP-024: relative externals + residual load / RES share
+
+**Hypothesis:**
+
+**Config diff:**
+
+**Result:**
+
+**Finding:**
+
+**MLflow runs:** <!-- run ids / `mlflow.run_tags.exp_id` -->
+
+### EXP-025: EXP-024 + target normalisation
+
+**Hypothesis:**
+
+**Config diff:**
+
+**Result:**
+
+**Finding:**
+
+**MLflow runs:** <!-- run ids / `mlflow.run_tags.exp_id` -->
+
+### EXP-026: absolute externals (EXP-005) + target normalisation
+
+**Hypothesis:**
+
+**Config diff:**
+
+**Result:**
+
+**Finding:**
+
+**MLflow runs:** <!-- run ids / `mlflow.run_tags.exp_id` -->
+
+### EXP-027: EXP-025 with external.relative narrowed to the _z_ columns
+
+**Hypothesis:**
+
+**Config diff:**
+
+**Result:**
+
+**Finding:**
+
+**MLflow runs:** <!-- run ids / `mlflow.run_tags.exp_id` -->
+
+### EXP-028: target normalisation + relative residual features
+
+**Hypothesis:**
+
+**Config diff:**
+
+**Result:**
+
+**Finding:**
+
+**MLflow runs:** <!-- run ids / `mlflow.run_tags.exp_id` -->
+
+### EXP-029: target normalisation + _z_ columns + relative residual features
 
 **Hypothesis:**
 

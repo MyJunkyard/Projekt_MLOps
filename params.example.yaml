@@ -117,6 +117,11 @@ features:
       fresh: true                       # same slot of D-1
       weekly: true                      # same slot of D-7
       extra_periods: [2]                # same slot of D-2
+    # Rolling median and MAD (x 1.4826) of the price over window_hours ending
+    # at the last known price: the statistics of model.target_transform.
+    scale:
+      enabled: true
+      window_hours: 672                 # 28 days
   # External actuals. Each leaf is also the ingest acquisition switch; its raw
   # columns never reach the superset, only what is known at the cutoff.
   external:
@@ -143,6 +148,24 @@ features:
       recent_hours: [0, 1, 2]
       rolling_windows: [24]
       seasonal: {fresh: true, weekly: true}
+    # Scale-free versions of every external series above (and the residual
+    # series): value at the cutoff minus its rolling mean (_dev_) and that
+    # deviation over the rolling std (_z_), per window in hours.
+    relative:
+      enabled: true
+      windows: [672]                    # 28 days
+    # Residual load (load - wind - solar) and RES share ((wind + solar) / load)
+    # at the later of the load and generation cutoffs.
+    residual:
+      enabled: true
+      recent_hours: [0, 1, 2]
+      rolling_windows: [24]
+      seasonal: {fresh: true, weekly: true}
+    # The residual features in units of their series' rolling median / MAD
+    # (x 1.4826) at the cutoff: _rel{w}h columns, scale-free as capacity grows.
+    residual_relative:
+      enabled: true
+      window_hours: 672                 # 28 days
   # The columns THIS run trains on: {families: [...], columns: [...]}.
   # Families are exact leaf names from src/common/families.py (e.g.
   # calendar.basic, target.seasonal, weather.level, external.generation);
@@ -163,6 +186,11 @@ model:
     learning_rate: 0.05
     subsample: 0.8
     colsample_bytree: 0.8
+  # Optional: fit on asinh((price - median) / MAD) with the target.scale
+  # statistics (select target.scale); predictions are mapped back to EUR/MWh.
+  # Strategies single_step and shared only.
+  # target_transform: {kind: asinh, window_hours: 672, scale_floor: 1.0}
+  target_transform: null
 
 evaluation:
   primary_metric: mae           # ranking metric; also sets the DM loss (mae -> |e|, rmse -> e^2)

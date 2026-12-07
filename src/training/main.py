@@ -71,6 +71,11 @@ from src.training.sequence import (
     is_native_horizon,
     requires_context,
 )
+from src.training.target_transform import (
+    PriceScaler,
+    TargetTransformedModel,
+    build_price_scaler,
+)
 
 # Stable module logger name (not __name__ — `python -m` sets __name__ to
 # "__main__", which would bypass the configured src handlers).
@@ -170,6 +175,29 @@ def _attach_val_analysis(
     logger.info("Val-split residual analysis attached to run %s", primary_run_id)
 
 
+def _fit_inputs(
+    scaler: PriceScaler | None,
+    X_train: pd.DataFrame,
+    y_train: Any,
+    X_val: pd.DataFrame,
+    y_val: Any,
+) -> tuple[pd.DataFrame, Any, pd.DataFrame, Any]:
+    """Train/val inputs as the model is fitted on them (normalised if configured)."""
+    if scaler is None:
+        return X_train, y_train, X_val, y_val
+    return (
+        scaler.transform_features(X_train),
+        scaler.transform_target(y_train, X_train),
+        scaler.transform_features(X_val),
+        scaler.transform_target(y_val, X_val),
+    )
+
+
+def _wrap_transformed(model: Any, scaler: PriceScaler | None) -> Any:
+    """The model that predicts raw prices (wrapped when a scaler is used)."""
+    return model if scaler is None else TargetTransformedModel(model, scaler)
+
+
 def _require_bundle(loaded: Any, strategy: str) -> HorizonBundle:
     """The multi-step runners need a :class:`HorizonBundle`."""
     if not isinstance(loaded, HorizonBundle):
@@ -216,16 +244,15 @@ def _run_single_step(
     logger.info("Loading model: %s", cfg.model.type)
     model, fit_options = load_model(cfg.model)
     _refuse_sequence_model(model, cfg)
+    scaler = build_price_scaler(cfg, feature_names, subset_schema)
     logger.info("Training %s (single_step)", cfg.model.model_type)
     fit: FitResult = fit_model(
         model,
-        X_train,
-        y_train,
-        X_val,
-        y_val,
+        *_fit_inputs(scaler, X_train, y_train, X_val, y_val),
         fit_options,
         feature_names=feature_names,
     )
+    model = _wrap_transformed(model, scaler)
     logger.info("Training complete")
 
     logger.info("Evaluating on validation set")
@@ -460,6 +487,7 @@ def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
 
     model, fit_options = load_model(cfg.model)
     _refuse_sequence_model(model, cfg)
+    scaler = build_price_scaler(cfg, feature_names, bundle.subset_schema)
     logger.info(
         "Training %s on the stacked dataset (%d rows, H=%d)",
         cfg.model.model_type,
@@ -467,8 +495,12 @@ def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
         bundle.horizon,
     )
     fit = fit_model(
-        model, X_tr, y_tr, X_va, y_va, fit_options, feature_names=feature_names
+        model,
+        *_fit_inputs(scaler, X_tr, y_tr, X_va, y_va),
+        fit_options,
+        feature_names=feature_names,
     )
+    model = _wrap_transformed(model, scaler)
     Y_pred = unstack_shared(model.predict(X_va), len(val), bundle.horizon)
     return _finish_multi_step(
         cfg,

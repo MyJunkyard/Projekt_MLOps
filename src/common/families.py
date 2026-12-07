@@ -91,6 +91,11 @@ FAMILIES: dict[str, FamilySpec] = {
     "target.seasonal": FamilySpec(
         "observed", "same-slot prices of earlier periods (freshest, weekly, extra)"
     ),
+    "target.scale": FamilySpec(
+        "observed",
+        "rolling median and MAD of the price at the known end (normalisation "
+        "statistics of model.target_transform)",
+    ),
     # External actuals up to their publication cutoff.
     "external.load": FamilySpec(
         "observed",
@@ -102,6 +107,21 @@ FAMILIES: dict[str, FamilySpec] = {
     ),
     "external.cross_border": FamilySpec(
         "observed", "net cross-border physical flows, known at the origin"
+    ),
+    "external.relative": FamilySpec(
+        "observed",
+        "external series relative to their own rolling window: deviation from "
+        "the rolling mean and rolling z-score at the cutoff",
+    ),
+    "external.residual": FamilySpec(
+        "observed",
+        "residual load (load - wind - solar) and the wind + solar share of load, "
+        "known at the origin",
+    ),
+    "external.residual_relative": FamilySpec(
+        "observed",
+        "external.residual features as (value - rolling median) / rolling MAD "
+        "of their series at the cutoff",
     ),
     # Produced by temporal.strategy, not by a features.* leaf.
     "horizon": FamilySpec("known_future", "forecast step 1..H of a shared model"),

@@ -250,9 +250,8 @@ docker compose down -v
 
 ### Run experiments
 
-Experiment configs live under `configs/series_a` … `series_e` (one file per
-experiment arm; `*.BLOCKED.yaml` placeholders wait for unimplemented
-workstreams). Run them without touching `params.yaml`:
+Experiment configs live under `configs/series_a` … `series_f` (one file per
+experiment arm). Run them without touching `params.yaml`:
 
 ```bash
 python scripts/run_experiment.py configs/series_a/*.yaml --evaluate
@@ -263,6 +262,19 @@ make report EXP_ID=EXP-012
 `--featurise` is needed once per resolution (each resolution has its own
 superset). LightGBM/CatBoost need `pip install -e ".[models]"`; LSTM/TFT need
 `pip install -e ".[deep]"`.
+
+Accuracy and input drift of fixed runs by distance from the end of training
+(skill vs persistence per bucket, same-season table, gap trends, input drift
+per feature family):
+
+```bash
+python scripts/drift_by_distance.py --series A F --pair EXP-004 EXP-029 --plot reports/drift.png
+```
+
+`model.target_transform` (with the `target.scale` family selected) fits on
+`asinh((price − median) / MAD)` of the last 28 days and maps predictions back
+to €/MWh; the scale-free external families are `external.relative` and
+`external.residual_relative` (see `params.example.yaml`).
 
 ### Run Tests
 

@@ -514,6 +514,16 @@ class TargetSeasonalConfig(FeatureLeaf, SeasonalConfig):
     (family ``target.seasonal``; settings of :class:`SeasonalConfig`)."""
 
 
+class TargetScaleConfig(FeatureLeaf):
+    """``features.target.scale`` — robust level and scale of the price over the
+    ``window_hours`` hours ending at the last known price (family
+    ``target.scale``): the rolling median and the rolling MAD (scaled by
+    1.4826). They are the normalisation statistics of
+    ``model.target_transform``."""
+
+    window_hours: PositiveInt = 672
+
+
 class TargetConfig(_Strict):
     """``features.target`` — price-history area."""
 
@@ -521,6 +531,7 @@ class TargetConfig(_Strict):
     rolling: TargetRollingConfig = TargetRollingConfig()
     derivative: TargetDerivativeConfig = TargetDerivativeConfig()
     seasonal: TargetSeasonalConfig = TargetSeasonalConfig()
+    scale: TargetScaleConfig = TargetScaleConfig()
 
     @model_validator(mode="before")
     @classmethod
@@ -644,20 +655,133 @@ class ExternalCrossBorderConfig(_ExternalLeaf):
         return [flow_column(zone) for zone in get_args(CrossBorderZone)]
 
 
+#: Derived series of ``features.external.residual``: residual load
+#: (load − wind − solar) and the wind + solar share of load.
+RESIDUAL_LOAD_COLUMN = "residual_load_mw"
+RES_SHARE_COLUMN = "res_share"
+
+
+class ExternalRelativeConfig(FeatureLeaf):
+    """``features.external.relative`` — scale-free versions of the external
+    series (family ``external.relative``).
+
+    For every raw column of the enabled acquisition leaves (load, generation,
+    cross-border) and the residual series (when ``external.residual`` is
+    enabled), and every window ``w`` in ``windows`` (hours): the deviation of
+    the value at the series' cutoff from its rolling mean
+    (``{col}_dev_{w}h``) and that deviation over the rolling std
+    (``{col}_z_{w}h``; 0 for a constant window). Validated on
+    :class:`ExternalConfig`: needs at least one enabled acquisition leaf.
+    """
+
+    windows: list[PositiveInt] = [672]
+
+    @field_validator("windows")
+    @classmethod
+    def _dedupe_sort(cls, v: list[Any]) -> list[Any]:
+        """Dedupe and sort: the values are a set, order carries no meaning."""
+        return _unique_sorted(v)
+
+
+class ExternalResidualConfig(FeatureLeaf, _ObservedSeriesSettings):
+    """``features.external.residual`` — residual load and RES share (family
+    ``external.residual``).
+
+    Derived hourly series ``residual_load_mw`` (load − wind − solar) and
+    ``res_share`` ((wind + solar) / load), featurised like the external
+    actuals (recent values, rolling means, same-slot lags) at the later of
+    the load and generation cutoffs. Above hourly resolution the seasonal
+    lags use the period means (``res_share`` = share of the means).
+    Validated on :class:`ExternalConfig`: needs load, and generation with
+    wind and solar.
+    """
+
+
+class ExternalResidualRelativeConfig(FeatureLeaf):
+    """``features.external.residual_relative`` — the ``external.residual``
+    features in units of their series' own recent distribution (family
+    ``external.residual_relative``).
+
+    Every ``external.residual`` column ``f`` of a series ``s`` becomes
+    ``(f − median(s)) / MAD(s)``, with the rolling median and MAD (× 1.4826) of
+    ``s`` over the ``window_hours`` ending at the residual cutoff; the MAD is
+    floored per series (1 MW for residual load, 0.001 for the RES share). The
+    day profile (recent and same-slot values) is kept while the level and
+    spread that drift with renewable capacity are divided out. Validated on
+    :class:`ExternalConfig`: needs ``external.residual``.
+    """
+
+    window_hours: PositiveInt = 672
+
+
 class ExternalConfig(_Strict):
-    """``features.external`` — external-actuals area."""
+    """``features.external`` — external-actuals area.
+
+    ``load``, ``generation`` and ``cross_border`` are the acquisition leaves
+    (:meth:`leaves`); ``relative``, ``residual`` and ``residual_relative`` are
+    derived from them.
+    """
 
     load: ExternalLoadConfig = ExternalLoadConfig()
     generation: ExternalGenerationConfig = ExternalGenerationConfig()
     cross_border: ExternalCrossBorderConfig = ExternalCrossBorderConfig()
+    relative: ExternalRelativeConfig = ExternalRelativeConfig()
+    residual: ExternalResidualConfig = ExternalResidualConfig()
+    residual_relative: ExternalResidualRelativeConfig = (
+        ExternalResidualRelativeConfig()
+    )
 
     def leaves(self) -> dict[str, _ExternalLeaf]:
-        """``{leaf name: leaf config}`` in a stable order."""
+        """The acquisition leaves ``{leaf name: leaf config}`` in a stable order."""
         return {
             "load": self.load,
             "generation": self.generation,
             "cross_border": self.cross_border,
         }
+
+    @property
+    def residual_lag_hours(self) -> int:
+        """Publication delay of the residual series (the later of load/generation)."""
+        return max(
+            self.load.availability_lag_hours, self.generation.availability_lag_hours
+        )
+
+    @model_validator(mode="after")
+    def _derived_leaves_need_sources(self) -> "ExternalConfig":
+        """Derived leaves need their sources.
+
+        ``relative`` needs an acquisition leaf; ``residual`` load and
+        generation with wind and solar; ``residual_relative`` ``residual``.
+        """
+        if self.relative.enabled and not any(
+            leaf.enabled for leaf in self.leaves().values()
+        ):
+            raise ValueError(
+                "features.external.relative requires at least one of "
+                "features.external.load / generation / cross_border enabled — "
+                "it is derived from their series"
+            )
+        if self.residual.enabled:
+            missing = []
+            if not self.load.enabled:
+                missing.append("features.external.load.enabled: true")
+            if not self.generation.enabled:
+                missing.append("features.external.generation.enabled: true")
+            lacking = sorted({"wind", "solar"} - set(self.generation.sources))
+            if lacking:
+                missing.append(f"features.external.generation.sources with {lacking}")
+            if missing:
+                raise ValueError(
+                    "features.external.residual (load − wind − solar) requires "
+                    + "; ".join(missing)
+                )
+        if self.residual_relative.enabled and not self.residual.enabled:
+            raise ValueError(
+                "features.external.residual_relative requires "
+                "features.external.residual.enabled: true — it rescales the "
+                "residual features"
+            )
+        return self
 
 
 # -- selection --------------------------------------------------------------
@@ -756,12 +880,31 @@ class FeaturesConfig(_Strict):
         return data
 
 
+TargetTransformKind = Literal["asinh"]
+
+
+class TargetTransformConfig(_Strict):
+    """``model.target_transform`` — fit on a normalised target.
+
+    The model is trained on ``asinh((y − median) / MAD)``, with the rolling
+    median and MAD of the price over ``window_hours`` known at the origin
+    (the ``features.target.scale`` columns, which must be selected). The price
+    inputs are normalised the same way, and predictions are mapped back to
+    EUR/MWh. ``scale_floor`` bounds the MAD from below (flat periods).
+    """
+
+    kind: TargetTransformKind = "asinh"
+    window_hours: PositiveInt = 672
+    scale_floor: Annotated[float, Field(gt=0)] = 1.0
+
+
 class ModelConfig(_Strict):
     """``model`` — model class (dotted import path) and hyperparameters."""
 
     type: str
     model_type: str | None = None
     params: dict[str, Any] = {}
+    target_transform: TargetTransformConfig | None = None
 
     @field_validator("type")
     @classmethod
@@ -966,6 +1109,37 @@ class PipelineConfig(_Strict):
                 "features.external.load.enabled: true — the hourly load is the "
                 "weight. Enable load, or set temporal.target_aggregation: mean "
                 "for the plain time-weighted average."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _target_transform_supported(self) -> "PipelineConfig":
+        """``model.target_transform`` needs a tabular strategy and its statistics.
+
+        Raises:
+            ValueError: With ``direct``/``native`` strategies, without
+                ``features.target.scale``, or with a window mismatch.
+        """
+        transform = self.model.target_transform
+        if transform is None:
+            return self
+        strategy = self.temporal.strategy
+        if strategy not in ("single_step", "shared"):
+            raise ValueError(
+                f"model.target_transform is supported with temporal.strategy "
+                f"single_step or shared, not {strategy!r}"
+            )
+        scale = self.features.target.scale
+        if not scale.enabled:
+            raise ValueError(
+                "model.target_transform requires features.target.scale.enabled: "
+                "true — its rolling median/MAD are the normalisation statistics"
+            )
+        if scale.window_hours != transform.window_hours:
+            raise ValueError(
+                f"model.target_transform.window_hours ({transform.window_hours}) "
+                f"must equal features.target.scale.window_hours "
+                f"({scale.window_hours})"
             )
         return self
 

@@ -31,7 +31,9 @@ from src.common.clock import DAYS_PER_PERIOD, DELIVERY_DATE_COL, fresh_lag
 from src.config.models import SeasonalConfig
 from src.features.derivatives import make_derivative_name, smoothed_derivative
 from src.features.naming import (
+    make_normalised_name,
     make_recent_name,
+    make_relative_name,
     make_rolling_name,
     make_seasonal_fresh_name,
     make_seasonal_lag_name,
@@ -130,6 +132,131 @@ def rolling_features(
                 sample_at(values, anchors),
                 "origin",
             )
+    return out
+
+
+#: Factor that makes the median absolute deviation consistent with the
+#: standard deviation of a normal distribution.
+MAD_TO_SIGMA = 1.4826
+
+
+def robust_scale_features(
+    source: str,
+    series: pd.Series,
+    anchors: pd.DatetimeIndex,
+    window_hours: int,
+) -> FeatureColumns:
+    """Rolling median and MAD of ``window_hours`` hours ending at each anchor.
+
+    ``{source}_rolling_median_{w}h`` and ``{source}_rolling_mad_{w}h`` (the
+    median absolute deviation around the window median, times
+    :data:`MAD_TO_SIGMA`). Computed once per distinct anchor. A window with
+    a missing hour, or one that starts before the series, is NaN.
+
+    Args:
+        source: Series name.
+        series: Hourly UTC series on a complete grid (:func:`hourly_series`).
+        anchors: The last known hour of every row (included in the window).
+        window_hours: Window length in hours.
+
+    Returns:
+        Origin-aligned feature columns.
+    """
+    unique = pd.DatetimeIndex(anchors.unique())
+    median = np.full(len(unique), np.nan)
+    mad = np.full(len(unique), np.nan)
+    values = series.to_numpy(dtype=float)
+    if len(values) >= window_hours:
+        positions = series.index.get_indexer(unique)
+        valid = positions >= window_hours - 1
+        windows = np.lib.stride_tricks.sliding_window_view(values, window_hours)
+        block = windows[positions[valid] - (window_hours - 1)]
+        complete = ~np.isnan(block).any(axis=1)
+        centre = np.median(block, axis=1)
+        spread = MAD_TO_SIGMA * np.median(np.abs(block - centre[:, None]), axis=1)
+        median[valid] = np.where(complete, centre, np.nan)
+        mad[valid] = np.where(complete, spread, np.nan)
+    by_anchor_median = pd.Series(median, index=unique)
+    by_anchor_mad = pd.Series(mad, index=unique)
+    return {
+        make_rolling_name(source, "median", window_hours): (
+            by_anchor_median.reindex(anchors).to_numpy(dtype=float),
+            "origin",
+        ),
+        make_rolling_name(source, "mad", window_hours): (
+            by_anchor_mad.reindex(anchors).to_numpy(dtype=float),
+            "origin",
+        ),
+    }
+
+
+
+def normalise_columns(
+    columns: FeatureColumns,
+    level: np.ndarray,
+    scale: np.ndarray,
+    window_hours: int,
+) -> FeatureColumns:
+    """Express feature columns in units of a per-row level and scale.
+
+    Each column ``f`` becomes ``{f}_rel{w}h`` = ``(f − level) / scale`` with its
+    alignment kept (the level and scale are origin-relative statistics, e.g.
+    :func:`robust_scale_features` at the series' cutoff). The caller floors
+    ``scale``.
+
+    Args:
+        columns: Feature columns of one series (``{name: (values, alignment)}``).
+        level: Per-row level (e.g. rolling median).
+        scale: Per-row positive scale (e.g. floored rolling MAD).
+        window_hours: Window of the statistics, used in the column names.
+
+    Returns:
+        The normalised columns.
+    """
+    return {
+        make_normalised_name(name, window_hours): (
+            (np.asarray(values, dtype=float) - level) / scale,
+            alignment,
+        )
+        for name, (values, alignment) in columns.items()
+    }
+
+def relative_features(
+    source: str,
+    series: pd.Series,
+    anchors: pd.DatetimeIndex,
+    windows: Sequence[int],
+) -> FeatureColumns:
+    """The value at each anchor relative to its own rolling window.
+
+    ``{source}_dev_{w}h`` = value − rolling mean, and ``{source}_z_{w}h`` =
+    that deviation over the rolling std. A constant window (std 0, e.g. an
+    interconnector out of service) has no deviation, so its z-score is 0.
+    Both windows end at the anchor and need ``w`` complete hours (NaN
+    otherwise).
+
+    Args:
+        source: Series name.
+        series: Hourly UTC series (:func:`hourly_series`).
+        anchors: The last known hour of every row.
+        windows: Window lengths in hours.
+
+    Returns:
+        Origin-aligned feature columns.
+    """
+    value = sample_at(series, anchors)
+    out: FeatureColumns = {}
+    for window in windows:
+        rolling = series.rolling(window=window, min_periods=window)
+        mean = sample_at(rolling.mean(), anchors)
+        std = sample_at(rolling.std(), anchors)
+        deviation = value - mean
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z_score = np.where(
+                std > 0, deviation / std, np.where(std == 0, 0.0, np.nan)
+            )
+        out[make_relative_name(source, "dev", window)] = (deviation, "origin")
+        out[make_relative_name(source, "z", window)] = (z_score, "origin")
     return out
 
 

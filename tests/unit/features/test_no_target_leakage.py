@@ -69,6 +69,7 @@ def _features() -> FeaturesConfig:
                     "smooth_windows": [1, 3],
                 },
                 "seasonal": {"enabled": True, "extra_periods": [2]},
+                "scale": {"enabled": True, "window_hours": 24},
             },
             "external": {
                 "load": {"enabled": True, "availability_lag_hours": LAG, **observed},
@@ -84,6 +85,9 @@ def _features() -> FeaturesConfig:
                     "availability_lag_hours": LAG,
                     **observed,
                 },
+                "relative": {"enabled": True, "windows": [3, 24]},
+                "residual": {"enabled": True, **observed},
+                "residual_relative": {"enabled": True, "window_hours": 24},
             },
         }
     )

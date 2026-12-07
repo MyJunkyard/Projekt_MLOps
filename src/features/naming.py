@@ -33,7 +33,10 @@ import re
 _PERIOD_SUFFIX: dict[str, str] = {"hourly": "d", "daily": "d", "weekly": "w"}
 
 _RECENT_RE = re.compile(r"^(.+)_recent_(\d+)h$")
-_ROLLING_RE = re.compile(r"^(.+)_rolling_(mean|std)_(\d+)h$")
+#: Rolling statistics with a column-name form (``make_rolling_name``).
+ROLLING_STATS = ("mean", "std", "median", "mad")
+
+_ROLLING_RE = re.compile(r"^(.+)_rolling_(mean|std|median|mad)_(\d+)h$")
 _SEASONAL_LAG_RE = re.compile(r"^(.+)_seasonal_lag_(\d+)([dw])$")
 
 SEASONAL_FRESH_SUFFIX = "_seasonal_fresh"
@@ -75,7 +78,7 @@ def make_rolling_name(source: str, stat: str, window_hours: int) -> str:
 
     Args:
         source: Series name.
-        stat: ``"mean"`` or ``"std"``.
+        stat: One of :data:`ROLLING_STATS`.
         window_hours: Window length in hours.
 
     Returns:
@@ -84,9 +87,48 @@ def make_rolling_name(source: str, stat: str, window_hours: int) -> str:
     Raises:
         ValueError: If ``stat`` is unknown.
     """
-    if stat not in ("mean", "std"):
-        raise ValueError(f"stat must be 'mean' or 'std', got {stat!r}")
+    if stat not in ROLLING_STATS:
+        raise ValueError(f"stat must be one of {ROLLING_STATS}, got {stat!r}")
     return f"{source}_rolling_{stat}_{window_hours}h"
+
+
+def make_normalised_name(feature: str, window_hours: int) -> str:
+    """``{feature}_rel{w}h`` — a feature in units of its series' rolling median/MAD.
+
+    Args:
+        feature: Name of the feature column being normalised.
+        window_hours: Window of the median/MAD in hours.
+
+    Returns:
+        The column name.
+    """
+    return f"{feature}_rel{window_hours}h"
+
+
+#: Relative-feature kinds (``features.external.relative``).
+RELATIVE_KINDS = ("dev", "z")
+
+
+def make_relative_name(source: str, kind: str, window_hours: int) -> str:
+    """``{source}_{kind}_{w}h`` — a series relative to its rolling window.
+
+    ``dev`` is the value at the cutoff minus the rolling mean; ``z`` that
+    deviation over the rolling std.
+
+    Args:
+        source: Series name.
+        kind: One of :data:`RELATIVE_KINDS`.
+        window_hours: Window length in hours.
+
+    Returns:
+        The column name.
+
+    Raises:
+        ValueError: If ``kind`` is unknown.
+    """
+    if kind not in RELATIVE_KINDS:
+        raise ValueError(f"kind must be one of {RELATIVE_KINDS}, got {kind!r}")
+    return f"{source}_{kind}_{window_hours}h"
 
 
 def parse_rolling_name(name: str) -> tuple[str, str, int]:
