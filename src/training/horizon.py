@@ -224,6 +224,11 @@ def assemble_grid(
         The :class:`HorizonGrid` over every delivery date of ``frame``.
     """
     keyed = frame.set_index([DELIVERY_DATE_COL, SLOT_COL]).sort_index()
+    # Steps past the end of the data are NaN after reindexing; a bool column
+    # would become ``object`` there, so flags are 0/1 floats on every step.
+    flags = [c for c in feature_cols if pd.api.types.is_bool_dtype(keyed[c])]
+    if flags:
+        keyed = keyed.astype(dict.fromkeys(flags, float))
     origins = pd.DatetimeIndex(keyed.index.get_level_values(0).unique())
     n, horizon = len(origins), layout.horizon
     Y = np.full((n, horizon), np.nan)

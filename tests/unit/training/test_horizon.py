@@ -162,6 +162,28 @@ class TestAssembleGrid:
         assert grid.valid[dates.get_loc(pd.Timestamp("2024-01-06"))]
         assert not grid.valid[-1]  # its day-2 targets are beyond the data
 
+    def test_bool_flags_stay_numeric_past_the_data_end(self):
+        """Edge: a bool feature is a 0/1 float on every step, even where the
+        later steps of the last origins are beyond the data (NaN)."""
+        frame = _frame()
+        frame["flag"] = frame["slot"] % 2 == 0
+        schema = FeatureSchema(
+            columns={
+                **_schema().columns,
+                "flag": _spec("flag", "target", family="calendar.basic"),
+            }
+        )
+        grid = assemble_grid(
+            frame, [*FEATURES, "flag"], schema, TARGET, step_layout("hourly", 48),
+            _data(),
+        )
+        for X in (grid.X_steps[0], grid.X_steps[30]):
+            assert X["flag"].dtype == float
+        assert grid.X_steps[30]["flag"].isna().iloc[-1]
+        Y = pd.DataFrame(grid.Y, columns=[f"y_h{h}" for h in range(1, 49)])
+        stacked, _ = stack_shared(grid.X_steps, Y)
+        assert stacked["flag"].dtype == float
+
     def test_split_grid_keeps_valid_origins(self):
         grid = assemble_grid(
             _frame(), FEATURES, _schema(), TARGET, step_layout("hourly", 24), _data()
