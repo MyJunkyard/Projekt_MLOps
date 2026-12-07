@@ -263,6 +263,33 @@ make report EXP_ID=EXP-012
 superset). LightGBM/CatBoost need `pip install -e ".[models]"`; LSTM/TFT need
 `pip install -e ".[deep]"`.
 
+#### Recommended setup so far
+
+The best configuration found so far is
+`configs/series_f/exp_029_z_and_residual_relative.yaml`. It uses XGBoost with the
+`shared` strategy, predicting H = 24 hours from the daily 12:00 D−1 origin with
+the squared-error loss. Its inputs are:
+
+- the calendar, recent/seasonal/rolling target lags and weather level features;
+- `target.scale` together with the asinh `model.target_transform`;
+- the `_z_` relative external columns and `external.residual_relative`.
+
+CatBoost with the same inputs performs about as well. On the test period this
+setup has roughly 20 % lower MAE than the persistence baseline. Details for
+every arm are in `EXPERIMENTS.md`.
+
+Known problems that are still open:
+
+- Price extremes are smoothed: spikes are under-predicted and negative-price
+  hours over-predicted.
+- Midday hours are the weakest part of the day.
+- The model beats persistence on only about two thirds of the days.
+- Accuracy decays with distance from the training period, and there is no
+  retraining or recalibration yet.
+- The 182-day validation window cannot separate arms whose results are close.
+- LSTM/TFT models cannot be served yet. Official day-ahead load/RES forecasts
+  and archived weather forecasts are not used yet.
+
 Accuracy and input drift of fixed runs by distance from the end of training
 (skill vs persistence per bucket, same-season table, gap trends, input drift
 per feature family):
