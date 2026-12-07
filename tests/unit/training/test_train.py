@@ -6,14 +6,19 @@ and feature importances.
 
 import json
 import subprocess
+from datetime import date
 from unittest import mock
 
 import numpy as np
 import pytest
 
 from src.common.hashing import compute_params_hash
-from src.common.selection import open_superset, resolve_selection
-from src.config.models import ModelConfig
+from src.common.selection import (
+    open_superset,
+    resolve_selection,
+    resolve_superset_split,
+)
+from src.config.models import ModelConfig, SplitConfig
 from src.training.loader import (
     get_git_commit_hash,
     load_model,
@@ -175,6 +180,47 @@ class TestLoadSupersetFeatures:
         sample_config.data.superset_dir = str(tmp_path / "absent") + "/"
         with pytest.raises(FileNotFoundError):
             load_superset_features(sample_config)
+
+
+def _rolling(cfg, val_days: int = 1, test_days: int = 1):
+    """``cfg`` with a rolling split (dates cleared)."""
+    data = cfg.data.model_copy(
+        update={
+            "split": SplitConfig(
+                mode="rolling", val_days=val_days, test_days=test_days
+            ),
+            "train_end": None,
+            "val_end": None,
+        }
+    )
+    return cfg.model_copy(update={"data": data})
+
+
+class TestResolveSupersetSplit:
+    def test_fixed_does_not_read_superset(self, tmp_path, sample_config):
+        """Positive: a fixed split is returned as is, even with no superset."""
+        sample_config.data.superset_dir = str(tmp_path / "absent") + "/"
+        assert resolve_superset_split(sample_config) is sample_config
+
+    def test_rolling_anchored_to_superset_end(self, superset_dir, sample_config):
+        """Positive: the boundaries follow the superset's last complete day."""
+        cfg = resolve_superset_split(_rolling(sample_config))
+        assert (cfg.data.train_end, cfg.data.val_end, cfg.data.test_end) == (
+            date(2023, 12, 31),
+            date(2024, 1, 1),
+            date(2024, 1, 2),
+        )
+        # Same boundaries as the fixture's fixed split -> same row sets.
+        rolling_X, _, _, _, _ = load_superset_features(cfg)
+        fixed_X, _, _, _, _ = load_superset_features(sample_config)
+        assert [len(X) for X in rolling_X] == [len(X) for X in fixed_X]
+
+    def test_rolling_missing_superset_raises(self, tmp_path, sample_config):
+        """Negative: a rolling split needs the superset to resolve."""
+        cfg = _rolling(sample_config)
+        cfg.data.superset_dir = str(tmp_path / "absent") + "/"
+        with pytest.raises(FileNotFoundError):
+            resolve_superset_split(cfg)
 
 
 class TestGetGitCommitHash:

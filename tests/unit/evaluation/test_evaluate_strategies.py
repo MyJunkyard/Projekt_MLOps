@@ -5,6 +5,7 @@ These tests pin the run-param lookup and the multi-step scoring path on the
 day-ahead ``sample_superset_frame``.
 """
 
+from datetime import date
 from unittest import mock
 
 import numpy as np
@@ -13,7 +14,7 @@ from sklearn.linear_model import LinearRegression
 
 from src.config.models import PipelineConfig
 from src.evaluation.main import _score_multi_step
-from src.evaluation.reporting import get_run_temporal
+from src.evaluation.reporting import get_run_split, get_run_temporal
 from src.training.ensemble import DirectEnsemble
 
 FEATURES = [
@@ -167,3 +168,43 @@ class TestSharedRunColumns:
         )
         with pytest.raises(ValueError, match="gone"):
             resolve_evaluate_columns(_cfg(), schema, run_id="run-1")
+
+
+class TestSplitFromRunParams:
+    """``get_run_split`` scores a run on the split it was trained with."""
+
+    @mock.patch("src.evaluation.reporting.mlflow.MlflowClient")
+    def test_run_params_win(self, client, sample_df):
+        """Positive: the run's resolved rolling split overrides the config."""
+        client.return_value.get_run.return_value.data.params = {
+            "split_mode": "rolling",
+            "train_end_resolved": "2023-12-30",
+            "val_end_resolved": "2023-12-31",
+            "test_end_resolved": "2024-01-01",
+        }
+        data = get_run_split(_cfg(), "run-1", sample_df)
+        assert data.split.mode == "rolling"
+        assert (data.train_end, data.val_end, data.test_end) == (
+            date(2023, 12, 30),
+            date(2023, 12, 31),
+            date(2024, 1, 1),
+        )
+
+    @mock.patch("src.evaluation.reporting.mlflow.MlflowClient")
+    def test_run_without_params_uses_config(self, client, sample_df):
+        """Negative: a run logged before the split params -> config split."""
+        client.return_value.get_run.return_value.data.params = {}
+        data = get_run_split(_cfg(), "run-1", sample_df)
+        assert (data.train_end, data.val_end) == (date(2024, 1, 14), date(2024, 1, 20))
+
+    def test_no_run_resolves_rolling_config(self, sample_df):
+        """Positive: no run -> the config's rolling split, from the frame."""
+        raw = _cfg().model_dump()
+        raw["data"].update(
+            train_end=None,
+            val_end=None,
+            split={"mode": "rolling", "val_days": 1, "test_days": 1},
+        )
+        data = get_run_split(PipelineConfig.model_validate(raw), None, sample_df)
+        assert data.test_end == date(2024, 1, 2)
+        assert data.train_end == date(2023, 12, 31)

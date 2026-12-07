@@ -55,7 +55,7 @@ from src.common.clock import (
 )
 from src.common.logsetup import setup_logging
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
-from src.common.splits import get_split_masks
+from src.common.splits import get_split_masks, resolve_split_for_frame
 from src.common.superset import (
     SupersetPaths,
     build_manifest,
@@ -140,8 +140,8 @@ def train_val_test_split(
         df: DataFrame with a tz-aware UTC ``timestamp`` column (the
             featurisation output contract: ``timestamp``, target column,
             and all engineered feature columns).
-        data: ``DataConfig`` with the ``train_end`` and ``val_end``
-            boundaries.
+        data: ``DataConfig`` with resolved split boundaries
+            (``common.splits.resolve_split``).
 
     Returns:
         A tuple ``(train_df, val_df, test_df)`` of disjoint DataFrames
@@ -1041,7 +1041,10 @@ def main() -> None:
     df_clean = _drop_nan_rows(df)
 
     logger.info("Splitting into train/val/test")
-    train, _, _ = train_val_test_split(df_clean, cfg.data)
+    # A rolling split is anchored to the superset's newest complete day (the
+    # full frame, so the union-dropna above cannot move it).
+    split_data = resolve_split_for_frame(cfg.data, df)
+    train, _, _ = train_val_test_split(df_clean, split_data)
 
     logger.info("Saving reference data")
     save_reference_data(train, reference_path)

@@ -18,6 +18,7 @@ from pathlib import Path
 import pandas as pd
 
 from src.common.schema import ColumnRole, FeatureSchema
+from src.common.splits import resolve_split_for_frame
 from src.common.superset import (
     SupersetManifest,
     compute_materialisation_hash,
@@ -34,6 +35,7 @@ __all__ = [
     "drop_selected_nan_rows",
     "open_superset",
     "resolve_selection",
+    "resolve_superset_split",
 ]
 
 
@@ -160,6 +162,32 @@ def open_superset(cfg: PipelineConfig) -> tuple[pd.DataFrame, FeatureSchema]:
         frame.shape[1],
     )
     return frame, schema
+
+
+def resolve_superset_split(cfg: PipelineConfig) -> PipelineConfig:
+    """Return ``cfg`` with the split boundaries resolved against the superset.
+
+    A fixed split is returned unchanged (the superset is not read). A rolling
+    split reads only the superset's ``timestamp`` and target columns and
+    anchors the split to its newest complete delivery day
+    (``common.splits.resolve_split``).
+
+    Args:
+        cfg: Loaded pipeline configuration.
+
+    Returns:
+        The configuration whose ``data`` carries concrete boundaries.
+
+    Raises:
+        FileNotFoundError: If the superset parquet is missing (rolling only).
+    """
+    if cfg.data.split.mode == "fixed":
+        return cfg
+    path = superset_paths(cfg).parquet
+    _require_superset_file(path, "parquet")
+    frame = pd.read_parquet(path, columns=["timestamp", cfg.data.target_col])
+    data = resolve_split_for_frame(cfg.data, frame)
+    return cfg.model_copy(update={"data": data})
 
 
 def drop_selected_nan_rows(

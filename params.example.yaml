@@ -21,9 +21,24 @@ data:
   reference_path: data/reference/reference.parquet
   target_col: price_eur_mwh
   date_col: timestamp
+  # Train/val/test split. Boundaries are local delivery dates, half-open:
+  # train < train_end <= val < val_end <= test < test_end.
+  #   fixed:   train_end / val_end (and optionally test_end) set below; every
+  #            run scores the same test window (research setup).
+  #   rolling: the boundaries are resolved at run time from data_end, the
+  #            newest delivery day with a complete price series: test = the
+  #            last test_days days, val = the val_days days before them, train
+  #            = everything earlier. train_end / val_end / test_end must be
+  #            absent. Production retrains use this.
+  # The resolved dates are logged on the run (train_end_resolved, ...) and
+  # evaluate reuses them.
+  split:
+    mode: fixed                 # fixed | rolling
+    val_days: 182               # rolling only
+    test_days: 28               # rolling only
   train_end: "2023-12-31"       # first delivery day (local) that is not training data
   val_end:   "2024-06-30"       # first delivery day (local) of the test set
-  # test set = everything after val_end, up to data.entsoe.end_date
+  # test_end: null              # optional end of the test set (exclusive); null = end of data
   max_gap_periods: 2            # longest run of missing hours to impute (longer gaps stay NaN)
   fill_method: ffill            # imputation method: ffill | interpolate
   add_is_imputed_flag: true     # add an is_imputed column so downstream can handle imputed rows

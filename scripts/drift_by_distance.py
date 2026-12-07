@@ -44,6 +44,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.common.splits import get_split_masks, resolve_split_for_frame  # noqa: E402
 from src.config.loader import CONFIG_ENV_VAR, load_config  # noqa: E402
 from src.config.models import PipelineConfig  # noqa: E402
 from src.evaluation import drift  # noqa: E402
@@ -255,7 +256,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg = load_config()
         runs = select_runs(cfg, args.runs, args.series, not args.no_ref)
         errors, frame, schema = load_errors(cfg, runs)
-        train_end = cfg.data.train_end
+        split_data = resolve_split_for_frame(cfg.data, frame)
+        train_end = split_data.train_end
+        if train_end is None:  # resolve_split_for_frame always sets it
+            raise ValueError("data.train_end is not resolved")
         months = args.bucket_months
         labels = list(runs)
 
@@ -294,9 +298,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         families = None
         if not args.no_input_drift:
-            from src.common.splits import get_split_masks
-
-            train_mask, _, _ = get_split_masks(frame, cfg.data)
+            train_mask, _, _ = get_split_masks(frame, split_data)
             buckets = drift.distance_buckets(frame["delivery_date"], train_end, months)
             columns = drift.column_drift(frame, schema, train_mask, buckets)
             families = drift.family_drift(columns)

@@ -35,6 +35,7 @@ from src.common.clock import DELIVERY_DATE_COL, SLOT_COL
 from src.common.logsetup import setup_logging
 from src.common.metrics import compute_metrics
 from src.common.schema import FeatureSchema
+from src.common.selection import resolve_superset_split
 from src.common.splits import get_split_masks
 from src.config import load_config
 from src.config.models import PipelineConfig
@@ -695,6 +696,9 @@ def main() -> str:
     # `python -m` it is "__main__" and would bypass the configured handlers).
     setup_logging(cfg.logging, logger_name="src.training")
     logger.info("Stage: training")
+    # One split for the whole run: a rolling split is resolved here against
+    # the superset, and every consumer (masks, grids, MLflow params) gets it.
+    cfg = resolve_superset_split(cfg)
     # Seasonal-naive season in origin periods, resolved once and threaded to
     # the model's validation metrics and both baselines.
     naive_period = resolve_naive_period(

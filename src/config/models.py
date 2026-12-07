@@ -13,8 +13,9 @@ structurally impossible.
 Design notes:
 
 - **Required vs defaulted fields.** Only fields with no sensible default
-  are required (``data.target_col``, ``data.train_end``, ``data.val_end``,
-  ``model.type``); everything else defaults to its effective value
+  are required (``data.target_col``, ``model.type``, and ``data.train_end``
+  / ``data.val_end`` under a fixed split); everything else defaults to its
+  effective value
   (e.g. a missing ``mlflow.promote_to_production`` means "promotion
   enabled").
 - **Dates are ``datetime.date``.** Pydantic parses the YAML strings once
@@ -95,6 +96,11 @@ DMMode = Literal["one_step", "trajectory"]
 SEQUENCE_MODEL_TYPES: frozenset[str] = frozenset({"lstm", "tft"})
 
 FillMethod = Literal["ffill", "interpolate"]
+
+# How the train/val/test boundaries are set (``data.split.mode``): ``fixed``
+# reads them from ``data.train_end`` / ``data.val_end``; ``rolling`` derives
+# them from the newest complete delivery day of the data at run time.
+SplitMode = Literal["fixed", "rolling"]
 
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
 
@@ -186,8 +192,36 @@ class EntsoeConfig(_Strict):
         return zone
 
 
+class SplitConfig(_Strict):
+    """``data.split`` — how the train/val/test boundaries are set.
+
+    ``fixed`` uses ``data.train_end`` / ``data.val_end`` (the research
+    setup: every run scores the same test window). ``rolling`` anchors the
+    split to ``data_end``, the newest delivery day with a complete price
+    series, so a retrain always uses the most recent data:
+
+    - test = the last ``test_days`` days up to ``data_end``;
+    - val = the ``val_days`` days before the test window;
+    - train = everything before val.
+
+    The resolved dates are logged on the run, and evaluate reuses them.
+    """
+
+    mode: SplitMode = "fixed"
+    val_days: PositiveInt = 182
+    test_days: PositiveInt = 28
+
+
 class DataConfig(_Strict):
-    """``data`` — paths, columns, split boundaries, and imputation policy."""
+    """``data`` — paths, columns, split boundaries, and imputation policy.
+
+    The split boundaries are local delivery dates and half-open: a row
+    belongs to train when its delivery date is before ``train_end``, to val
+    before ``val_end``, and to test from ``val_end`` up to (excluding)
+    ``test_end``. ``test_end: null`` lets the test set run to the end of the
+    data. Under ``split.mode: rolling`` all three are resolved at run time and
+    must be absent from the config.
+    """
 
     raw_path: str = "data/raw/"
     superset_dir: str = "data/processed/superset/"
@@ -196,10 +230,11 @@ class DataConfig(_Strict):
     # The timestamp column name is a fixed contract (raw CSV, superset,
     # splits, serving); kept as a field for backward-compatible YAML only.
     date_col: Literal["timestamp"] = "timestamp"
+    split: SplitConfig = SplitConfig()
     # Local delivery dates: a row belongs to the split of its delivery date.
-    train_end: date
-    val_end: date
-    # test set = everything from val_end on
+    train_end: date | None = None
+    val_end: date | None = None
+    test_end: date | None = None
     max_gap_periods: PositiveInt = 2
     fill_method: FillMethod = "ffill"
     add_is_imputed_flag: bool = True
@@ -207,12 +242,41 @@ class DataConfig(_Strict):
     entsoe: EntsoeConfig = EntsoeConfig()
 
     @model_validator(mode="after")
-    def _split_dates_ordered(self) -> "DataConfig":
-        """Fail at load time when the train/val boundaries are inverted."""
+    def _split_dates_match_mode(self) -> "DataConfig":
+        """Fixed needs ordered dates; rolling resolves them, so forbids them.
+
+        Raises:
+            ValueError: If a fixed split lacks ``train_end``/``val_end`` or
+                its boundaries are not strictly increasing, or a rolling
+                split sets any boundary.
+        """
+        if self.split.mode == "rolling":
+            given = [
+                name
+                for name in ("train_end", "val_end", "test_end")
+                if getattr(self, name) is not None
+            ]
+            if given:
+                raise ValueError(
+                    f"data.{', data.'.join(given)} must be absent when "
+                    "data.split.mode is rolling (the boundaries are resolved "
+                    "from the data at run time)"
+                )
+            return self
+        if self.train_end is None or self.val_end is None:
+            raise ValueError(
+                "data.train_end and data.val_end are required when "
+                "data.split.mode is fixed"
+            )
         if self.val_end <= self.train_end:
             raise ValueError(
                 f"data.val_end ({self.val_end}) must be after "
                 f"data.train_end ({self.train_end})"
+            )
+        if self.test_end is not None and self.test_end <= self.val_end:
+            raise ValueError(
+                f"data.test_end ({self.test_end}) must be after "
+                f"data.val_end ({self.val_end})"
             )
         return self
 

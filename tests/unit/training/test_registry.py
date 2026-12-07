@@ -12,7 +12,7 @@ from unittest import mock
 import pytest
 
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
-from src.config.models import FeatureSelection
+from src.config.models import FeatureSelection, SplitConfig
 from src.training.registry import _join, config_echo, log_to_mlflow
 
 
@@ -352,6 +352,49 @@ class TestRowCounts:
         assert "n_rows_train" not in params
         assert "n_rows_val" not in params
         assert "n_rows_test" not in params
+
+
+class TestSplitParams:
+    """The resolved split is logged so evaluate can reuse it."""
+
+    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.training.registry.mlflow")
+    def test_fixed_split_logged(self, mock_mlflow, mock_log_model, sample_config):
+        """Positive: the fixed boundaries become *_resolved params."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+
+        log_to_mlflow(
+            mock.MagicMock(), {"rmse": 1.0}, sample_config, registered_model_name="x"
+        )
+
+        params = _logged_params(mock_mlflow)
+        assert params["split_mode"] == "fixed"
+        assert params["train_end_resolved"] == "2023-12-31"
+        assert params["val_end_resolved"] == "2024-01-01"
+        assert params["test_end_resolved"] == "null"
+
+    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.training.registry.mlflow")
+    def test_unresolved_rolling_refused(
+        self, mock_mlflow, mock_log_model, sample_config
+    ):
+        """Negative: a rolling split must be resolved before logging."""
+        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        _run_ctx(mock_mlflow)
+        data = sample_config.data.model_copy(
+            update={
+                "split": SplitConfig(mode="rolling"),
+                "train_end": None,
+                "val_end": None,
+            }
+        )
+        cfg = sample_config.model_copy(update={"data": data})
+
+        with pytest.raises(ValueError, match="resolve_split"):
+            log_to_mlflow(
+                mock.MagicMock(), {"rmse": 1.0}, cfg, registered_model_name="x"
+            )
 
 
 class TestParamGuard:

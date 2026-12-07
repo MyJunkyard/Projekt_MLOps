@@ -16,8 +16,9 @@ from src.common.schema_artifact import (
     read_feature_schema,
 )
 from src.common.selection import resolve_selection
+from src.common.splits import resolve_split_for_frame, split_from_params
 from src.common.superset import selection_summary
-from src.config.models import PipelineConfig
+from src.config.models import DataConfig, PipelineConfig
 
 MODULE_LOGGER_NAME = "src.evaluation.reporting"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -101,6 +102,52 @@ def get_run_temporal(cfg: PipelineConfig, run_id: str | None) -> tuple[str, int]
             horizon,
         )
     return run_strategy, run_horizon
+
+
+def get_run_split(
+    cfg: PipelineConfig, run_id: str | None, frame: pd.DataFrame
+) -> DataConfig:
+    """Return the split a run was trained with, as a resolved ``DataConfig``.
+
+    Read from the run's params (``split_mode``, ``train_end_resolved``,
+    ``val_end_resolved``, ``test_end_resolved``), so a run is scored on its
+    own test window however the config or the data have moved since. Falls
+    back to the config's split, resolved against ``frame`` when rolling, if
+    the run or the params are unavailable (runs logged before the params
+    existed).
+
+    Args:
+        cfg: The validated config.
+        run_id: The scored run, or ``None``.
+        frame: The superset (resolves a rolling split in the fallback).
+
+    Returns:
+        ``cfg.data`` with concrete split boundaries.
+    """
+    if run_id is not None:
+        try:
+            params = mlflow.MlflowClient().get_run(run_id).data.params
+        except Exception as exc:  # noqa: BLE001 - provenance lookup is best-effort
+            logger.warning("Could not read run %s params (%s)", run_id, exc)
+        else:
+            data = split_from_params(cfg.data, params)
+            if data is not None:
+                logger.info(
+                    "Scoring run %s on its own split (%s): train < %s <= val < %s "
+                    "<= test < %s",
+                    run_id,
+                    data.split.mode,
+                    data.train_end,
+                    data.val_end,
+                    data.test_end or "end of data",
+                )
+                return data
+        logger.warning(
+            "Run %s has no resolved split params; using the config's %s split",
+            run_id,
+            cfg.data.split.mode,
+        )
+    return resolve_split_for_frame(cfg.data, frame)
 
 
 def get_model_run_id(cfg: PipelineConfig, model_type: str | None = None) -> str | None:

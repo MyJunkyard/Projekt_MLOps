@@ -36,6 +36,7 @@ from src.evaluation.analysis import run_analysis  # noqa: E402
 from src.evaluation.diagnose import diagnose_split  # noqa: E402
 from src.evaluation.reporting import (  # noqa: E402
     get_model_run_id,
+    get_run_split,
     get_run_temporal,
     load_model_from_registry,
     log_evaluation_results,
@@ -155,6 +156,9 @@ def main(run_id: str | None = None) -> None:
     )
     feature_cols, _ = resolve_evaluate_columns(cfg, schema, run_id=target_run)
     strategy, horizon = get_run_temporal(cfg, target_run)
+    # The run's own split (logged at train time), not a re-resolved one: a
+    # rolling run keeps its test window when newer data arrives.
+    cfg = cfg.model_copy(update={"data": get_run_split(cfg, target_run, df)})
 
     # One frame, one NaN policy: rows are dropped only where the resolved
     # selection (or the target) is NaN. ``horizon_step`` (shared) is built at

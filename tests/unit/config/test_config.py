@@ -181,6 +181,50 @@ class TestPipelineConfigSchema:
         with pytest.raises(ValidationError):
             PipelineConfig.model_validate(raw)
 
+    def test_split_defaults_fixed(self):
+        """Positive: no split block = fixed split with the default windows."""
+        cfg = PipelineConfig.model_validate(_minimal_raw())
+        assert cfg.data.split.mode == "fixed"
+        assert (cfg.data.split.val_days, cfg.data.split.test_days) == (182, 28)
+        assert cfg.data.test_end is None
+
+    def test_fixed_split_requires_dates(self):
+        """Negative: a fixed split without train_end fails validation."""
+        raw = _minimal_raw()
+        del raw["data"]["train_end"]
+        with pytest.raises(ValidationError, match="required"):
+            PipelineConfig.model_validate(raw)
+
+    def test_fixed_test_end_after_val_end(self):
+        """Negative: test_end must close the test window after val_end."""
+        raw = _minimal_raw()
+        raw["data"]["test_end"] = raw["data"]["val_end"]
+        with pytest.raises(ValidationError, match="test_end"):
+            PipelineConfig.model_validate(raw)
+
+    def test_rolling_split_without_dates(self):
+        """Positive: a rolling split takes only its windows."""
+        raw = _minimal_raw()
+        del raw["data"]["train_end"], raw["data"]["val_end"]
+        raw["data"]["split"] = {"mode": "rolling", "val_days": 90, "test_days": 14}
+        cfg = PipelineConfig.model_validate(raw)
+        assert cfg.data.split.mode == "rolling"
+        assert cfg.data.train_end is None and cfg.data.val_end is None
+
+    def test_rolling_split_forbids_dates(self):
+        """Negative: rolling boundaries are resolved, never configured."""
+        raw = _minimal_raw()
+        raw["data"]["split"] = {"mode": "rolling"}
+        with pytest.raises(ValidationError, match="must be absent"):
+            PipelineConfig.model_validate(raw)
+
+    def test_split_windows_positive(self):
+        """Negative: a zero-day window fails validation."""
+        raw = _minimal_raw()
+        raw["data"]["split"] = {"test_days": 0}
+        with pytest.raises(ValidationError):
+            PipelineConfig.model_validate(raw)
+
     def test_unknown_metric_raises(self):
         """Negative: metric names outside the supported set fail validation."""
         raw = _minimal_raw()

@@ -15,6 +15,7 @@ from src.common.families import is_known_future
 from src.common.hashing import compute_params_hash, get_git_commit_hash
 from src.common.schema import FeatureSchema
 from src.common.schema_artifact import SCHEMA_ARTIFACT_NAME
+from src.common.splits import split_params
 from src.common.superset import read_manifest, superset_paths
 from src.config.loader import get_active_config_path
 from src.config.models import PipelineConfig
@@ -187,6 +188,10 @@ def log_to_mlflow(
       ``n_features_observed``). Every param goes through
       :func:`_log_param_once`, so a duplicate key fails loudly here, not
       inside MLflow.
+    - The resolved split (``common.splits.split_params``): ``split_mode``,
+      ``train_end_resolved``, ``val_end_resolved``, ``test_end_resolved``.
+      ``cfg.data`` must carry concrete boundaries (a rolling split resolved
+      by the caller); evaluate reads them back.
     - Per-split row counts as ``n_rows_train/_val/_test`` when given
     - ``run_tags`` from config as MLflow tags; ``stage`` (``STAGE``)
     - The resolved subset feature schema as ``config/features_schema.json``
@@ -286,6 +291,10 @@ def log_to_mlflow(
 
         # Log the run's own feature selection (from resolved subset schema)
         _log_selection_params(feature_schema, seen)
+
+        # The resolved split, so evaluate scores the run on its own window
+        for key, value in split_params(cfg.data).items():
+            _log_param_once(key, value, seen)
 
         # Log per-split row counts
         _log_row_counts(row_counts, seen)
