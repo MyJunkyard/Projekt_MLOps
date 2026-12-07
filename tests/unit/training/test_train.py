@@ -345,7 +345,7 @@ class TestLogToMlflow:
         mock_mlflow.log_param.assert_any_call("model.params.strategy", "mean")
         mock_mlflow.log_metric.assert_any_call("rmse", 1.0)
         mock_mlflow.log_metric.assert_any_call("mae", 0.5)
-        mock_mlflow.set_tag.assert_any_call("stage", "4")
+        mock_mlflow.set_tag.assert_any_call("stage", "5")
 
     @mock.patch("src.training.registry.compute_params_hash", return_value="abc123")
     @mock.patch("src.training.registry.log_model")
@@ -398,12 +398,12 @@ class TestLogToMlflow:
 
 
 class TestLogToMlflowPromotion:
-    """Promotion via champion alias: only the primary model is promoted."""
+    """Aliases: only the primary model becomes challenger (and champion)."""
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
     def test_promotes_when_flag_set(self, mock_mlflow, mock_log_model, sample_config):
-        """Positive: primary model version gets the champion alias."""
+        """Positive: primary version gets the challenger and champion aliases."""
         mock_run = mock.MagicMock()
         mock_run.info.run_id = "run-promote"
         mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
@@ -417,11 +417,12 @@ class TestLogToMlflowPromotion:
             promote_to_production=True,
         )
 
-        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_called_once_with(
-            name="xgboost",
-            alias="champion",
-            version="3",
-        )
+        client = mock_mlflow.MlflowClient.return_value
+        assert client.set_registered_model_alias.call_args_list == [
+            mock.call(name="xgboost", alias="challenger", version="3"),
+            mock.call(name="xgboost", alias="champion", version="3"),
+        ]
+        client.set_model_version_tag.assert_any_call("xgboost", "3", "promoted", "true")
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -446,7 +447,7 @@ class TestLogToMlflowPromotion:
     def test_config_gate_disables_promotion(
         self, mock_mlflow, mock_log_model, sample_config
     ):
-        """Negative: config gate off suppresses promotion even with flag set."""
+        """Negative: config gate off sets only the challenger alias."""
         cfg = sample_config
         cfg.mlflow.promote_to_production = False
         mock_run = mock.MagicMock()
@@ -462,7 +463,13 @@ class TestLogToMlflowPromotion:
             promote_to_production=True,
         )
 
-        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_not_called()
+        client = mock_mlflow.MlflowClient.return_value
+        client.set_registered_model_alias.assert_called_once_with(
+            name="xgboost", alias="challenger", version="5"
+        )
+        client.set_model_version_tag.assert_any_call(
+            "xgboost", "5", "promoted", "false"
+        )
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
@@ -504,7 +511,7 @@ class TestLogToMlflowPromotion:
             promote_to_production=True,
         )
 
-        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_called_once_with(
+        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_any_call(
             name="xgboost",
             alias="prod",
             version="7",

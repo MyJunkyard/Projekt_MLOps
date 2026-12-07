@@ -51,3 +51,26 @@ class TestReportDmMode:
     def test_unknown_dm_mode_rejected(self):
         with pytest.raises(SystemExit):
             cli.main(["report", "--dm", "--dm-mode", "h24"])
+
+
+class TestPromoteCommand:
+    """``python -m src promote [--model-type T] [--dry-run]``."""
+
+    def test_defaults(self):
+        """Positive: bare promote checks the default type for real."""
+        with patch.object(cli, "promote_main") as promote:
+            cli.main(["promote"])
+        promote.assert_called_once_with(model_type=None, dry_run=False)
+
+    def test_flags_passed_through(self):
+        """Positive: --model-type and --dry-run reach the command."""
+        with patch.object(cli, "promote_main") as promote:
+            cli.main(["promote", "--model-type", "lightgbm", "--dry-run"])
+        promote.assert_called_once_with(model_type="lightgbm", dry_run=True)
+
+    def test_unknown_flag_rejected(self):
+        """Negative: a typo exits before anything runs."""
+        with patch.object(cli, "promote_main") as promote:
+            with pytest.raises(SystemExit):
+                cli.main(["promote", "--dryrun"])
+        promote.assert_not_called()

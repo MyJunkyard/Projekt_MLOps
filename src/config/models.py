@@ -1073,15 +1073,51 @@ RESERVED_RUN_TAGS = frozenset(
 )
 
 
+class PromotionConfig(_Strict):
+    """``mlflow.promotion`` — the challenger → champion gate of ``promote``.
+
+    Both models are scored on the challenger's test window. The challenger
+    is promoted when its MAE is lower (if ``require_lower_mae``) and the
+    Diebold–Mariano test does not find it significantly worse at
+    ``dm_alpha``.
+    """
+
+    dm_alpha: Annotated[float, Field(gt=0, lt=1)] = 0.05
+    dm_mode: DMMode = "trajectory"
+    require_lower_mae: bool = True
+
+
 class MlflowConfig(_Strict):
-    """``mlflow`` — tracking, experiment, registry, and promotion policy."""
+    """``mlflow`` — tracking, experiment, registry, and promotion policy.
+
+    Every newly registered non-baseline version gets ``challenger_alias``.
+    ``promote_to_production: true`` also moves ``champion_alias`` at train
+    time (the research setup); with ``false`` only ``python -m src promote``
+    moves it, through the ``promotion`` gate.
+    """
 
     tracking_uri: str = "http://localhost:5000"
     experiment_name: str = "energy-forecast"
     supported_model_types: list[str] = ["xgboost"]
     champion_alias: str = "champion"
+    challenger_alias: str = "challenger"
     promote_to_production: bool = True
+    promotion: PromotionConfig = PromotionConfig()
     run_tags: dict[str, str] = {}
+
+    @model_validator(mode="after")
+    def _distinct_aliases(self) -> MlflowConfig:
+        """The champion and challenger aliases must differ.
+
+        Raises:
+            ValueError: If both aliases have the same name.
+        """
+        if self.champion_alias == self.challenger_alias:
+            raise ValueError(
+                "mlflow.champion_alias and mlflow.challenger_alias must differ "
+                f"(both are {self.champion_alias!r})"
+            )
+        return self
 
     @field_validator("run_tags")
     @classmethod

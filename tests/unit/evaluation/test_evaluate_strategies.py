@@ -9,11 +9,12 @@ from datetime import date
 from unittest import mock
 
 import numpy as np
+import pandas as pd
 import pytest
 from sklearn.linear_model import LinearRegression
 
 from src.config.models import PipelineConfig
-from src.evaluation.main import _score_multi_step
+from src.evaluation.main import _score_multi_step, score_run_predictions
 from src.evaluation.reporting import get_run_split, get_run_temporal
 from src.training.ensemble import DirectEnsemble
 
@@ -208,3 +209,63 @@ class TestSplitFromRunParams:
         data = get_run_split(PipelineConfig.model_validate(raw), None, sample_df)
         assert data.test_end == date(2024, 1, 2)
         assert data.train_end == date(2023, 12, 31)
+
+
+class TestScoreRunPredictions:
+    """``score_run_predictions``: a run's test predictions under cfg's split."""
+
+    @staticmethod
+    def _patch(monkeypatch, cols, strategy, model):
+        import src.evaluation.main as evaluation_main
+
+        monkeypatch.setattr(
+            evaluation_main, "resolve_evaluate_columns", lambda *a, **k: (cols, None)
+        )
+        monkeypatch.setattr(
+            evaluation_main, "get_run_temporal", lambda *a: (strategy, 24)
+        )
+        monkeypatch.setattr(
+            evaluation_main, "load_model_from_registry", lambda *a, **k: model
+        )
+
+    def test_single_step(self, monkeypatch, sample_superset_frame):
+        """Positive: test rows only, with period keys and finite forecasts."""
+        frame, schema = sample_superset_frame
+        X, y = _fitted_rows(frame)
+        self._patch(monkeypatch, FEATURES, "single_step", LinearRegression().fit(X, y))
+
+        out = score_run_predictions(_cfg(), frame, schema, "run-1")
+
+        assert {"timestamp", "y_true", "y_pred", "delivery_date", "slot"} <= set(
+            out.columns
+        )
+        assert len(out) > 0
+        assert (out["delivery_date"] >= "2024-01-20").all()
+        assert np.isfinite(out["y_pred"]).all()
+
+    def test_split_comes_from_cfg(self, monkeypatch, sample_superset_frame):
+        """Positive: another window in cfg.data -> other test rows."""
+        frame, schema = sample_superset_frame
+        X, y = _fitted_rows(frame)
+        self._patch(monkeypatch, FEATURES, "single_step", LinearRegression().fit(X, y))
+        cfg = _cfg()
+        cfg.data.train_end, cfg.data.val_end = date(2024, 1, 10), date(2024, 1, 15)
+        cfg.data.test_end = date(2024, 1, 18)
+
+        out = score_run_predictions(cfg, frame, schema, "run-1")
+
+        days = set(pd.to_datetime(out["delivery_date"]).dt.day)
+        assert days == {15, 16, 17}
+
+    def test_shared_returns_long_format(self, monkeypatch, sample_superset_frame):
+        """Positive: a multi-step run yields the long-format trajectories."""
+        frame, schema = sample_superset_frame
+        X, y = _fitted_rows(frame)
+        cols = [*FEATURES, "horizon_step"]
+        model = LinearRegression().fit(X.assign(horizon_step=1)[cols], y)
+        self._patch(monkeypatch, cols, "shared", model)
+
+        out = score_run_predictions(_cfg(), frame, schema, "run-1")
+
+        assert {"origin_timestamp", "horizon_step"} <= set(out.columns)
+        assert len(out) == 24 * out["origin_timestamp"].nunique() > 0

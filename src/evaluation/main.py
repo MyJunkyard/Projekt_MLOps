@@ -125,6 +125,58 @@ def _score_multi_step(
     )
 
 
+def score_run_predictions(
+    cfg: PipelineConfig,
+    frame: pd.DataFrame,
+    schema: FeatureSchema,
+    run_id: str,
+) -> pd.DataFrame:
+    """Test-split predictions of a run, scored the way it was trained.
+
+    The same path as :func:`main` (the run's own columns, strategy and
+    model), without plots or MLflow logging. The split comes from
+    ``cfg.data``, so a caller can score a run on another run's test window
+    (``promote`` scores the champion on the challenger's window).
+
+    Args:
+        cfg: Config whose ``data`` carries concrete split boundaries.
+        frame: The superset.
+        schema: The superset schema.
+        run_id: The MLflow run whose model is scored.
+
+    Returns:
+        The predictions frame, as evaluate logs it: long format
+        (``origin_timestamp``, ``horizon_step``, ...) for multi-step runs,
+        ``timestamp``, ``y_true``, ``y_pred``, ``delivery_date``, ``slot``
+        for single-step runs.
+    """
+    feature_cols, _ = resolve_evaluate_columns(cfg, schema, run_id=run_id)
+    strategy, horizon = get_run_temporal(cfg, run_id)
+    model = load_model_from_registry(cfg, run_id=run_id)
+    if strategy != "single_step":
+        naive_period = resolve_naive_period(
+            cfg.temporal.resolution, cfg.evaluation.naive_period
+        )
+        _, predictions, _, _ = _score_multi_step(
+            cfg, model, frame, feature_cols, schema, strategy, horizon, naive_period
+        )
+        return predictions
+
+    target_col = cfg.data.target_col
+    clean = drop_selected_nan_rows(frame, feature_cols, target_col)
+    _, _, test_mask = get_split_masks(clean, cfg.data)
+    test = clean[test_mask].reset_index(drop=True)
+    return pd.DataFrame(
+        {
+            "timestamp": test[cfg.data.date_col].to_numpy(),
+            "y_true": test[target_col].to_numpy(dtype=float),
+            "y_pred": np.asarray(model.predict(test[feature_cols]), dtype=float),
+            DELIVERY_DATE_COL: test[DELIVERY_DATE_COL].to_numpy(),
+            SLOT_COL: test[SLOT_COL].to_numpy(),
+        }
+    )
+
+
 def main(run_id: str | None = None) -> None:
     """Orchestrate evaluation: metrics, plots, and residual breakdown.
 

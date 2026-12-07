@@ -1,8 +1,10 @@
 """serving/app.py — FastAPI serving endpoint for energy price forecasting.
 
-Loads champion models from MLflow registry at startup and exposes two endpoints:
+Loads champion models from MLflow registry at startup and exposes:
 - GET /health: health check with per-model versions
 - POST /predict: accept feature dicts, return predictions
+- POST /admin/reload: drop the cached models and reload the default type
+  (after ``python -m src promote`` moved the champion alias)
 
 Supports serving multiple model types from a single instance. The default model
 type (cfg.serving.default_model_type) is eager-loaded at startup; other model
@@ -237,6 +239,28 @@ async def health():
         "status": "ok" if any_loaded else "degraded",
         "models": model_status,
     }
+
+
+@app.post("/admin/reload")
+async def reload_models():
+    """Drop every cached model and reload the default model type.
+
+    Called after a promotion moved the champion alias; other model types
+    reload lazily on their next request.
+
+    Returns:
+        The ``/health`` payload after the reload.
+    """
+    previous = dict(_model_versions)
+    _models.clear()
+    _model_versions.clear()
+    _feature_schemas.clear()
+    _unsupported.clear()
+    _load_model_type(cfg.serving.default_model_type)
+    logger.info(
+        "Models reloaded: %s (was %s)", dict(_model_versions), previous or "none"
+    )
+    return await health()
 
 
 @app.post("/predict", response_model=PredictResponse)

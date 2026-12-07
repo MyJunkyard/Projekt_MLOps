@@ -1,7 +1,8 @@
 ﻿"""training/main.py — Training orchestration.
 
 Orchestrates: load features → fit the configured model (strategy-specific)
-→ score on val → log to MLflow (primary run, promoted) → val-split residual
+→ score on val → log to MLflow (primary run: challenger alias, champion
+when ``mlflow.promote_to_production``) → val-split residual
 analysis (gated on ``evaluation.run_analysis_after_train``) → baselines
 (registered, never promoted) → summary. The only place in the training
 package that knows the run order.
@@ -120,7 +121,7 @@ class TrainOutcome:
     """Result of one strategy runner.
 
     Attributes:
-        run_id: MLflow run id of the primary (promoted) model.
+        run_id: MLflow run id of the primary model.
         metrics: The primary model's validation metrics.
         summary_metric: Metric key used in the final comparison log.
         baseline: Inputs for the baselines.
@@ -684,7 +685,7 @@ def main() -> str:
     """Train the configured model + baselines and log them to MLflow.
 
     Returns:
-        The MLflow run id of the primary (promoted) model —
+        The MLflow run id of the primary model —
         ``scripts/run_experiment.py`` chains it into ``evaluate``.
 
     Raises:

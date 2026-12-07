@@ -268,7 +268,7 @@ class TestOnlyPrimaryModelPromoted:
         """Positive: every strategy completes a run and promotes once.
 
         The real main() runs each strategy to completion and sets the
-        champion alias exactly once, on the primary model.
+        challenger and champion aliases once each, on the primary model.
         """
         from src.training.main import main as train_main
 
@@ -299,12 +299,11 @@ class TestOnlyPrimaryModelPromoted:
             assert {"mae_h1", f"mae_h{horizon}", "mae_h_mean"} <= logged_metrics
 
         # Three models are registered (xgboost + 2 baselines) but only the
-        # primary model is promoted to the champion alias.
+        # primary model gets the challenger and champion aliases.
         client = mock_mlflow.MlflowClient.return_value
         alias_calls = client.set_registered_model_alias.call_args_list
-        assert len(alias_calls) == 1
-        call = alias_calls[0]
-        assert call.kwargs["name"] == "xgboost"
-        assert call.kwargs["alias"] == "champion"
-        assert call.kwargs["version"] == "1"
+        assert [c.kwargs for c in alias_calls] == [
+            {"name": "xgboost", "alias": "challenger", "version": "1"},
+            {"name": "xgboost", "alias": "champion", "version": "1"},
+        ]
 

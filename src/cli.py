@@ -8,6 +8,7 @@ Usage: ``python -m src <command>`` with one of:
 - ``evaluate``  — evaluate the champion model on the test split (or a
                   specific run via --run-id) (src.evaluation.main)
 - ``report``    — compare MLflow runs as a markdown table (src.evaluation.report)
+- ``promote``   — challenger → champion promotion gate (src.training.promote)
 
 A global ``--config PATH`` (before the command) selects the config file
 for every stage — e.g. an experiment config under ``configs/`` — without
@@ -16,8 +17,6 @@ which ``config.load_config()`` and the provenance hashes resolve.
 
 Pipeline order is expressed here (and in the Makefile), not in the
 directory tree.
-
-TODO: add a ``promote`` command.
 """
 
 import argparse
@@ -29,6 +28,7 @@ from src.evaluation.report import main as report_main
 from src.features.main import main as featurise_main
 from src.ingestion.main import main as ingest_main
 from src.training.main import main as train_main
+from src.training.promote import main as promote_main
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -107,6 +107,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Show the test-split diagnostics table.",
     )
 
+    promote_parser = subparsers.add_parser(
+        "promote",
+        help="Promote the challenger to champion if it passes the gate.",
+    )
+    promote_parser.add_argument(
+        "--model-type",
+        default=None,
+        help="Registered model to check (default: serving.default_model_type).",
+    )
+    promote_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the decision only: no promotion run, no alias move.",
+    )
+
     return parser
 
 
@@ -116,15 +131,16 @@ COMMANDS = {
     "train": train_main,
     "evaluate": evaluate_main,
     "report": report_main,
+    "promote": promote_main,
 }
 
 
 def main(argv: list[str] | None = None) -> None:
     """Parse the command line and dispatch to the selected stage's entry point.
 
-    ``evaluate`` and ``report`` are the only mains that take an optional
-    ``run_id``; it is passed through as a keyword so the other stages keep
-    their zero-arg signatures.
+    ``evaluate``, ``report`` and ``promote`` take options, passed through as
+    keywords (or ``argv``) so the other stages keep their zero-arg
+    signatures.
 
     Args:
         argv: Arguments to parse (default: ``sys.argv[1:]``).
@@ -137,6 +153,8 @@ def main(argv: list[str] | None = None) -> None:
         os.environ[CONFIG_ENV_VAR] = args.config
     if args.command == "evaluate":
         evaluate_main(run_id=args.run_id)
+    elif args.command == "promote":
+        promote_main(model_type=args.model_type, dry_run=args.dry_run)
     elif args.command == "report":
         report_main(
             argv=[

@@ -104,7 +104,10 @@ EXPERIMENTS.md
 !EXPERIMENTS.md.example
 
 logs/
-configs/
+# Experiment and production configs are local; the production template is
+# committed (ignore the contents, not the directory, so the negation works).
+configs/*
+!configs/production.example.yaml
 
 mlruns/
 mlartifacts/

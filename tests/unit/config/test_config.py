@@ -88,6 +88,21 @@ class TestLoadConfig:
             pytest.skip("no local params.yaml (run `make init`)")
         assert isinstance(load_config(str(path)), PipelineConfig)
 
+    def test_production_template_validates(self, repo_root):
+        """Positive: the committed production template keeps its invariants.
+
+        Rolling split with an open ingest window, train never moves the
+        champion, and the runs are tagged as production.
+        """
+        cfg = load_config(str(repo_root / "configs" / "production.example.yaml"))
+        assert cfg.data.split.mode == "rolling"
+        assert cfg.data.train_end is None and cfg.data.val_end is None
+        assert cfg.data.entsoe.end_date is None
+        assert cfg.mlflow.promote_to_production is False
+        assert cfg.mlflow.run_tags["exp_id"] == "PROD"
+        assert cfg.features.select is not None
+        assert cfg.evaluation.dm_reference_run_id is None
+
     def test_minimal_yaml_fills_defaults(self, tmp_path):
         """Positive: a minimal config validates; defaults fill the rest."""
         cfg_path = tmp_path / "params.yaml"
@@ -866,6 +881,43 @@ class TestMlflowRunTags:
                 }
             )
 
+
+
+class TestMlflowPromotion:
+    """``mlflow.challenger_alias`` and ``mlflow.promotion``."""
+
+    def test_defaults(self):
+        """Positive: challenger alias and the gate defaults."""
+        mlflow = MlflowConfig()
+        assert mlflow.challenger_alias == "challenger"
+        assert mlflow.promotion.dm_alpha == 0.05
+        assert mlflow.promotion.dm_mode == "trajectory"
+        assert mlflow.promotion.require_lower_mae is True
+
+    def test_custom_values(self):
+        """Positive: the gate is configurable."""
+        mlflow = MlflowConfig(
+            challenger_alias="candidate",
+            promotion={"dm_alpha": 0.1, "dm_mode": "one_step"},
+        )
+        assert mlflow.challenger_alias == "candidate"
+        assert mlflow.promotion.dm_mode == "one_step"
+
+    def test_same_aliases_rejected(self):
+        """Negative: the challenger alias cannot equal the champion alias."""
+        with pytest.raises(ValidationError, match="must differ"):
+            MlflowConfig(challenger_alias="champion")
+
+    @pytest.mark.parametrize("alpha", [0.0, 1.0, -0.1])
+    def test_alpha_bounds(self, alpha):
+        """Negative: dm_alpha must lie strictly between 0 and 1."""
+        with pytest.raises(ValidationError):
+            MlflowConfig(promotion={"dm_alpha": alpha})
+
+    def test_unknown_promotion_key_rejected(self):
+        """Negative: typos in the gate fail at load."""
+        with pytest.raises(ValidationError):
+            MlflowConfig(promotion={"dm_alfa": 0.05})
 
 
 # ---------------------------------------------------------------------------

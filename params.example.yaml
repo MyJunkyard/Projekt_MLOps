@@ -250,8 +250,20 @@ mlflow:
     - catboost
     - ridge
     - random_forest
-  champion_alias: champion      # alias name for the deployable model
-  promote_to_production: true   # primary model gets the champion alias; baselines never do
+  champion_alias: champion      # alias name for the deployable model (serving loads it)
+  challenger_alias: challenger  # set on every newly registered non-baseline version
+  # true: train also moves the champion alias (research runs); false: only
+  # `python -m src promote` moves it, through the gate below. Baselines are
+  # never promoted.
+  promote_to_production: true
+  # The challenger -> champion gate of `python -m src promote`: both models
+  # are scored on the challenger's test window; promote when the challenger's
+  # MAE is lower and the DM test does not find it significantly worse.
+  promotion:
+    dm_alpha: 0.05              # significance level of the DM test
+    dm_mode: trajectory         # one_step | trajectory (falls back to one_step
+                                # when the two runs have different horizons)
+    require_lower_mae: true
   # Extra tags applied to every run. Convention keys: exp_id (matches the
   # EXPERIMENTS.md heading) and series. Keys the pipeline writes itself are
   # rejected at load: stage, params_hash, git_commit, manifest_sha256,

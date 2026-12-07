@@ -15,6 +15,7 @@ from src.config.models import PipelineConfig
 from src.training.comparison import (
     DMRow,
     NoTrajectoryError,
+    compare_frames,
     compare_runs,
     dm_test,
     load_predictions,
@@ -669,3 +670,71 @@ class TestPairingOnSharedKeys:
                 _make_cfg(tmp_path), candidate_ids=["cand"], reference_id="ref",
                 split="test", loss="abs",
             )
+
+
+# ---------------------------------------------------------------------------
+# compare_frames (in-memory predictions)
+# ---------------------------------------------------------------------------
+
+
+def _long_frame(error: float, n_origins: int = 20, steps: int = 24, seed: int = 0):
+    """Long-format predictions with absolute errors around ``error``."""
+    rng = np.random.default_rng(seed)
+    origins = pd.date_range("2026-01-01 11:00", periods=n_origins, freq="D", tz="UTC")
+    rows = [
+        {
+            "origin_timestamp": origin,
+            "horizon_step": step,
+            "lead": 0 if step <= 24 else 1,
+            "timestamp": origin + pd.Timedelta(hours=12 + step),
+            "y_true": 50.0,
+            "y_pred": 50.0 + error + rng.normal(0.0, 1.0),
+        }
+        for origin in origins
+        for step in range(1, steps + 1)
+    ]
+    return pd.DataFrame(rows)
+
+
+class TestCompareFrames:
+    """DM comparison of two in-memory prediction frames."""
+
+    def test_trajectory(self):
+        """Positive: one loss per origin; a worse candidate has a positive stat."""
+        result = compare_frames(
+            _long_frame(3.0, seed=1), _long_frame(1.0, seed=2),
+            loss="abs", mode="trajectory",
+        )
+        assert result.mode == "trajectory"
+        assert result.n_pairs == 20
+        assert result.result.statistic > 0
+        assert result.result.p_value < 0.05
+
+    def test_one_step_uses_lead_zero(self):
+        """Positive: one_step pairs the lead-0 hours only."""
+        result = compare_frames(
+            _long_frame(1.0, steps=48, seed=1), _long_frame(1.0, steps=48, seed=2),
+            loss="abs", mode="one_step",
+        )
+        assert result.n_pairs == 20 * 24
+
+    def test_single_step_frame_in_trajectory_mode_raises(self):
+        """Negative: no trajectory columns -> NoTrajectoryError."""
+        single = _long_frame(1.0).drop(columns=["origin_timestamp", "horizon_step"])
+        with pytest.raises(NoTrajectoryError):
+            compare_frames(single, _long_frame(1.0), loss="abs", mode="trajectory")
+
+    def test_different_horizons_raise(self):
+        """Negative: steps 1..24 vs 1..48 -> NoTrajectoryError."""
+        with pytest.raises(NoTrajectoryError, match="steps"):
+            compare_frames(
+                _long_frame(1.0), _long_frame(1.0, steps=48),
+                loss="abs", mode="trajectory",
+            )
+
+    def test_disjoint_windows_raise(self):
+        """Negative: frames on different windows cannot be paired."""
+        other = _long_frame(1.0)
+        other["origin_timestamp"] += pd.Timedelta(days=100)
+        with pytest.raises(ValueError, match="mismatch"):
+            compare_frames(_long_frame(1.0), other, loss="abs", mode="trajectory")

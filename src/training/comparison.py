@@ -43,6 +43,8 @@ __all__ = [
     "DMResult",
     "DMRow",
     "NoTrajectoryError",
+    "PairedComparison",
+    "compare_frames",
     "compare_runs",
     "dm_test",
     "load_predictions",
@@ -50,6 +52,7 @@ __all__ = [
     "log_dm_result",
     "loss_from_errors",
     "newey_west_lags",
+    "one_step_view",
     "periods_spanned",
     "trajectory_losses",
 ]
@@ -308,11 +311,23 @@ def load_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFra
         ValueError: If the artifact is missing (actionable error naming
             ``make evaluate RUN_ID=``).
     """
-    df = _read_predictions(cfg, run_id, split)
+    return one_step_view(_read_predictions(cfg, run_id, split))
+
+
+def one_step_view(df: pd.DataFrame) -> pd.DataFrame:
+    """The rows of each origin's own period(s) (the ``one_step`` mode input).
+
+    Args:
+        df: A predictions frame (single-step, or long-format multi-step).
+
+    Returns:
+        Multi-step frames reduced to their ``lead == 0`` rows (``horizon_step
+        == 1`` without a ``lead`` column); single-step frames unchanged.
+    """
     if _LEAD_COL in df.columns:
-        df = df[df[_LEAD_COL] == 0].reset_index(drop=True)
-    elif _STEP_COL in df.columns:
-        df = df[df[_STEP_COL] == 1].reset_index(drop=True)
+        return df[df[_LEAD_COL] == 0].reset_index(drop=True)
+    if _STEP_COL in df.columns:
+        return df[df[_STEP_COL] == 1].reset_index(drop=True)
     return df
 
 
@@ -459,6 +474,99 @@ def periods_spanned(df: pd.DataFrame) -> int:
 def _steps(df: pd.DataFrame) -> tuple[int, ...]:
     """The sorted horizon steps a long-format frame holds."""
     return tuple(sorted(int(s) for s in df[_STEP_COL].unique()))
+
+
+@dataclass(frozen=True)
+class PairedComparison:
+    """A DM test of two prediction frames on their shared keys.
+
+    Attributes:
+        mode: The comparison mode used.
+        candidate_losses: Candidate losses on the shared keys (sorted).
+        reference_losses: Reference losses on the same keys.
+        result: The DM test (candidate minus reference; a positive statistic
+            means the candidate is worse).
+    """
+
+    mode: DMMode
+    candidate_losses: np.ndarray
+    reference_losses: np.ndarray
+    result: DMResult
+
+    @property
+    def n_pairs(self) -> int:
+        """Number of paired observations."""
+        return len(self.candidate_losses)
+
+
+def compare_frames(
+    candidate: pd.DataFrame,
+    reference: pd.DataFrame,
+    *,
+    loss: str,
+    mode: DMMode,
+    candidate_id: str = "candidate",
+    reference_id: str = "reference",
+    split: str = "test",
+) -> PairedComparison:
+    """DM-compare two in-memory prediction frames (same rules as runs).
+
+    Args:
+        candidate: Candidate predictions (``timestamp``, ``y_true``,
+            ``y_pred``; multi-step frames also ``origin_timestamp`` and
+            ``horizon_step``).
+        reference: Reference predictions, same layout.
+        loss: ``"abs"`` or ``"sq"``.
+        mode: ``"one_step"`` or ``"trajectory"`` (module docstring).
+        candidate_id: Label for error messages.
+        reference_id: Label for error messages.
+        split: Label for error messages.
+
+    Returns:
+        The paired losses and the DM result.
+
+    Raises:
+        NoTrajectoryError: In trajectory mode, if a frame has no trajectory
+            or the two frames have different horizon steps.
+        ValueError: If the frames share too few keys (:func:`_paired`).
+    """
+    if mode == "trajectory":
+        for name, frame in ((candidate_id, candidate), (reference_id, reference)):
+            if not {_STEP_COL, _ORIGIN_COL} <= set(frame.columns):
+                raise NoTrajectoryError(
+                    f"{name} has no multi-step trajectory (single_step run)"
+                )
+        if _steps(candidate) != _steps(reference):
+            raise NoTrajectoryError(
+                f"{candidate_id} has steps 1..{max(_steps(candidate))}, "
+                f"{reference_id} 1..{max(_steps(reference))}"
+            )
+        loss_a, loss_b = _paired(
+            trajectory_losses(candidate, loss),
+            trajectory_losses(reference, loss),
+            "Forecast-origin",
+            candidate_id,
+            reference_id,
+            split,
+        )
+        h = periods_spanned(reference)
+        lags: int | None = max(h - 1, newey_west_lags(len(loss_a)))
+    else:
+        loss_a, loss_b = _paired(
+            _one_step_losses(one_step_view(candidate), loss),
+            _one_step_losses(one_step_view(reference), loss),
+            "Timestamp",
+            candidate_id,
+            reference_id,
+            split,
+        )
+        h, lags = 1, None
+    return PairedComparison(
+        mode=mode,
+        candidate_losses=loss_a,
+        reference_losses=loss_b,
+        result=dm_test(loss_a, loss_b, h, lags=lags),
+    )
 
 
 def compare_runs(

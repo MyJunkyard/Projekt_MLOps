@@ -16,14 +16,16 @@
 # commands.
 # =============================================================================
 
-.PHONY: init ingest featurise train evaluate report report-dm serve test lint lock all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env check-config check-params
+.PHONY: init ingest featurise train evaluate promote report report-dm serve test lint lock all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env check-config check-params
 
 # --- Setup ---
 
 # params.yaml is local (gitignored); params.example.yaml is the committed
-# template. `init` creates params.yaml from it and never overwrites one.
+# template. `init` creates params.yaml from it and never overwrites one; the
+# same for configs/production.yaml (template configs/production.example.yaml).
 init:
 	@if [ -f params.yaml ]; then echo "params.yaml exists, left untouched."; else cp params.example.yaml params.yaml && echo "Created params.yaml from params.example.yaml. Set the local values listed in its header (dm_reference_run_id, end_date)."; fi
+	@if [ -f configs/production.yaml ]; then echo "configs/production.yaml exists, left untouched."; else cp configs/production.example.yaml configs/production.yaml && echo "Created configs/production.yaml from configs/production.example.yaml."; fi
 
 # Preflight: fail early when the config file is missing. Pipeline stages check
 # $(CONFIG); Docker targets check params.yaml, which compose bind-mounts (a
@@ -49,6 +51,8 @@ CONFIG ?= params.yaml
 RUN_ID ?=
 SERIES ?=
 EXP_ID ?=
+MODEL_TYPE ?=
+DRY_RUN ?=
 
 # Preflight: fail `make ingest` early with an actionable message when no
 # ENTSO-E key source is configured and synthetic fallback is not opted in.
@@ -78,6 +82,12 @@ train: check-config
 
 evaluate: check-config
 	python -m src --config $(CONFIG) evaluate $(if $(RUN_ID),--run-id $(RUN_ID))
+
+# Challenger -> champion gate (src/training/promote.py). MODEL_TYPE picks the
+# registered model (default serving.default_model_type); DRY_RUN=1 only
+# prints the decision.
+promote: check-config
+	python -m src --config $(CONFIG) promote $(if $(MODEL_TYPE),--model-type $(MODEL_TYPE)) $(if $(DRY_RUN),--dry-run)
 
 # --- Cross-run comparison (WS6): read the tracking store, print a table ---
 

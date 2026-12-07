@@ -126,14 +126,15 @@ def _select_runs(
         max_results: Cap when no explicit ``run_id`` is given.
 
     Returns:
-        The selected MLflow run objects, newest-first.
+        The selected MLflow run objects, newest-first. Promotion runs (tag
+        ``kind=promotion``) are left out unless addressed by ``run_id``.
     """
     if run_id is not None:
         run = client.get_run(run_id)
         return [run]
 
     filter_string = _build_filter_string(series, exp_id)
-    return client.search_runs(
+    runs = client.search_runs(
         experiment_ids=[experiment_id],
         # MLflow treats an empty filter string as "no filter" (whole
         # experiment); _build_filter_string returns None for that case.
@@ -141,6 +142,8 @@ def _select_runs(
         max_results=max_results,
         order_by=["attributes.start_time DESC"],
     )
+    # Promotion runs (``promote``) record a decision, not a model.
+    return [r for r in runs if r.data.tags.get("kind") != "promotion"]
 
 
 def _format_row(run, metric_names: Sequence[str]) -> dict[str, str]:

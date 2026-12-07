@@ -25,7 +25,10 @@ logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 #: Project stage, logged as the ``stage`` run tag so runs from different
 #: stages stay distinguishable. Written by code — never authorable in config.
-STAGE = "4"
+STAGE = "5"
+
+#: Model-version (and run) tag: whether the version became champion.
+PROMOTED_TAG = "promoted"
 
 #: Run-root artifact names (docs/contracts.md §6). Exact names matter:
 #: ``training.comparison.load_predictions`` reads ``predictions_{split}``.
@@ -201,11 +204,12 @@ def log_to_mlflow(
       ``superset_materialisation_hash`` tags) for provenance
     - Tags: ``params_hash`` (SHA256 fingerprint), ``git_commit``, ``stage``
 
-    If ``promote_to_production`` is True and the model was registered, the
-    new version is set as the champion alias (``mlflow.champion_alias``).
-    Baselines must NOT be promoted — only the primary model becomes the
-    deployment target. The promotion is additionally gated by
-    ``mlflow.promote_to_production`` in the config.
+    If ``promote_to_production`` is True (the primary model) and the model
+    was registered, the new version gets the challenger alias
+    (``mlflow.challenger_alias``); it also gets the champion alias
+    (``mlflow.champion_alias``) only when ``mlflow.promote_to_production`` is
+    true in the config. Otherwise ``python -m src promote`` moves the champion
+    (``training.promote``). Baselines get neither alias.
 
     Args:
         model: A fitted scikit-learn-compatible model.
@@ -227,9 +231,10 @@ def log_to_mlflow(
             silent row-set shift is visible in the compare table. ``None``
             logs no row-count params.
         run_name: Optional name for the MLflow run.
-        promote_to_production: Whether to set the champion alias on the
-            newly registered version. Defaults to False (safe default —
-            baselines are registered but never promoted).
+        promote_to_production: Whether the run is a promotion candidate
+            (the primary model): its version gets the challenger alias, and
+            the champion alias when the config allows it. Defaults to False
+            (baselines are registered but never become candidates).
         best_iteration: Early-stopping best iteration (param), if any.
         best_score: Early-stopping best validation score (param), if any.
         naive_period_resolved: The seasonal-naive period actually used.
@@ -506,14 +511,25 @@ def _log_model_and_promote(
     model,
     cfg: PipelineConfig,
     registered_model_name: str,
-    promote_to_production: bool,
+    candidate: bool,
     model_tags: dict[str, str],
 ) -> None:
-    """Log the model, register it, tag the version, optionally promote it.
+    """Log the model, register it, tag the version, set its aliases.
 
     Every model — including the ``DirectEnsemble`` of the ``direct`` strategy
     and the sequence wrappers — goes through ``mlflow.sklearn.log_model``
     with cloudpickle, so it is always registered (no raw-blob side path).
+
+    A candidate version gets the challenger alias and the version tag
+    ``promoted`` (``true`` when the config also moves the champion here,
+    else ``false`` until ``promote`` moves it).
+
+    Args:
+        model: The fitted model.
+        cfg: The validated config (``mlflow`` aliases and policy).
+        registered_model_name: Registered-model name (the model-type key).
+        candidate: Whether the version may become champion (not a baseline).
+        model_tags: Extra version tags (``requires_context``, ...).
     """
     # Use cloudpickle serialization: MLflow 3.x defaults to skops, which
     # refuses to serialize XGBoost models and the custom baseline/wrapper
@@ -534,21 +550,29 @@ def _log_model_and_promote(
         client.set_model_version_tag(
             registered_model_name, str(version), tag_key, str(tag_value)
         )
+    if not candidate:
+        logger.debug("model version %s registered without aliases", version)
+        return
 
-    promote = promote_to_production and cfg.mlflow.promote_to_production
+    promote = cfg.mlflow.promote_to_production
+    client.set_model_version_tag(
+        registered_model_name,
+        str(version),
+        PROMOTED_TAG,
+        "true" if promote else "false",
+    )
+    aliases = [cfg.mlflow.challenger_alias]
     if promote:
-        alias = cfg.mlflow.champion_alias
+        aliases.append(cfg.mlflow.champion_alias)
+    for alias in aliases:
         client.set_registered_model_alias(
             name=registered_model_name, alias=alias, version=str(version)
         )
         logger.info("Model version %s set as '%s' alias", version, alias)
-    else:
-        logger.debug(
-            "Model version %s registered without promotion "
-            "(promote_to_production=%s, config=%s)",
-            version,
-            promote_to_production,
-            cfg.mlflow.promote_to_production,
+    if not promote:
+        logger.info(
+            "champion alias left in place (mlflow.promote_to_production is "
+            "false); run `python -m src promote` to decide"
         )
 
 
@@ -567,7 +591,7 @@ def _log_run_tags(
     mlflow.set_tag("stage", STAGE)
     mlflow.set_tag("model_type", registered_model_name)
     mlflow.set_tag("is_baseline", "true" if is_baseline else "false")
-    mlflow.set_tag("promoted", "true" if promote else "false")
+    mlflow.set_tag(PROMOTED_TAG, "true" if promote else "false")
     if is_baseline:
         return  # the primary model's objective/eval_metric do not apply
 

@@ -259,3 +259,34 @@ class TestLoadModelType:
         mock_mlflow.pyfunc.load_model.assert_called_once_with(
             "models:/xgboost@champion"
         )
+
+
+class TestAdminReload:
+    """``POST /admin/reload`` drops the caches and reloads the default type."""
+
+    def test_reload_clears_and_reloads(self, client):
+        """Positive: every cache is cleared, the default type is reloaded."""
+        serve._models["lightgbm"] = mock.MagicMock()
+        serve._model_versions["lightgbm"] = "2"
+        serve._unsupported["tft"] = "sequence"
+        serve._feature_schemas["lightgbm"] = None
+
+        def load(model_type):
+            serve._models[model_type] = mock.MagicMock()
+            serve._model_versions[model_type] = "9"
+
+        serve._load_model_type.side_effect = load
+        response = client.post("/admin/reload")
+
+        assert response.status_code == 200
+        serve._load_model_type.assert_called_with(DEFAULT)
+        assert serve._model_versions == {DEFAULT: "9"}
+        assert serve._unsupported == {} and serve._feature_schemas == {}
+        assert response.json()["models"][DEFAULT] == {"loaded": True, "version": "9"}
+
+    def test_reload_failure_reports_degraded(self, client):
+        """Negative: a failed reload leaves the API degraded, not crashed."""
+        serve._models[DEFAULT] = mock.MagicMock()
+        response = client.post("/admin/reload")
+        assert response.status_code == 200
+        assert response.json()["status"] == "degraded"

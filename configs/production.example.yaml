@@ -1,0 +1,311 @@
+# =============================================================================
+# configs/production.example.yaml — template of the production configuration
+# =============================================================================
+# `make init` copies this file to configs/production.yaml (only if that file
+# does not exist). configs/ is local and gitignored; this template is the
+# committed default. Use it with every production command:
+#   make ingest featurise train evaluate CONFIG=configs/production.yaml
+#   make promote CONFIG=configs/production.yaml        (DRY_RUN=1 to only print)
+#
+# It is params.example.yaml with the recommended setup (EXP-029: xgboost,
+# shared H=24, asinh target transform, scale-free externals) and three
+# production settings:
+#   * data.split.mode: rolling and data.entsoe.end_date: null — every retrain
+#     uses the newest data; the last 28 days are the test window that the
+#     promotion gate scores both models on;
+#   * mlflow.promote_to_production: false — train only sets the challenger
+#     alias; `promote` moves the champion;
+#   * mlflow.run_tags: {exp_id: PROD, series: prod}.
+# =============================================================================
+
+data:
+  raw_path: data/raw/
+  superset_dir: data/processed/superset/  # featurise writes the superset; train/evaluate read it
+  reference_path: data/reference/reference.parquet
+  target_col: price_eur_mwh
+  date_col: timestamp
+  # Train/val/test split. Boundaries are local delivery dates, half-open:
+  # train < train_end <= val < val_end <= test < test_end.
+  #   fixed:   train_end / val_end (and optionally test_end) set below; every
+  #            run scores the same test window (research setup).
+  #   rolling: the boundaries are resolved at run time from data_end, the
+  #            newest delivery day with a complete price series: test = the
+  #            last test_days days, val = the val_days days before them, train
+  #            = everything earlier. train_end / val_end / test_end must be
+  #            absent. Production retrains use this.
+  # The resolved dates are logged on the run (train_end_resolved, ...) and
+  # evaluate reuses them.
+  split:
+    mode: rolling               # fixed | rolling
+    val_days: 182               # rolling only
+    test_days: 28               # rolling only
+  max_gap_periods: 2            # longest run of missing hours to impute (longer gaps stay NaN)
+  fill_method: ffill            # imputation method: ffill | interpolate
+  add_is_imputed_flag: true     # add an is_imputed column so downstream can handle imputed rows
+  drop_long_gaps: true          # drop rows still NaN after imputation
+  entsoe:
+    bidding_zone: "PL"
+    # ENTSO-E served PL day-ahead prices in PLN (not EUR) for delivery days
+    # up to 2019-11-19 and in EUR from 2019-11-20. entsoe-py does no FX
+    # conversion, so earlier rows would put PLN values into price_eur_mwh;
+    # the data therefore starts after the switch. Dates are local delivery
+    # days: 2019-11-20 would begin at 2019-11-19 23:00 UTC, an hour not
+    # verified as EUR, so the first full delivery day is 2019-11-21.
+    start_date: "2019-11-21"
+    # Last delivery day (inclusive, local time). Every ingested source — prices,
+    # load, generation, cross-border flows, weather — covers exactly
+    # start_date..end_date. Pinned so ingest is reproducible and its caches
+    # are reused; null = up to the current hour (moves on every run).
+    end_date: null
+    # ENTSO-E API key: ENTSOE_API_KEY env var for local runs,
+    # ENTSOE_API_TOKEN_FILE (Docker secret file) in containers; exactly one.
+    allow_synthetic: false      # offline opt-in only: synthetic ENTSO-E data when
+                                # no API key is set (never for real training)
+
+temporal:
+  resolution: hourly            # hourly | daily | weekly
+  horizon: 24                   # steps per origin (multi-step strategies)
+  # One origin per delivery day D, at day-ahead gate closure (12:00 local, D-1):
+  # horizon=24 at hourly resolution = the 24 hours of D (the auction);
+  #   48..168 = D..D+1 .. D..D+6 (whole days only)
+  # horizon=7  at daily  resolution = days D..D+6
+  # horizon=4  at weekly resolution = the next 4 delivery weeks
+  strategy: shared              # single_step | direct | shared | native
+  # single_step = one model over every target period, each forecast from its
+  #               own origin; horizon is not used
+  # direct      = H separate models, model h predicts step h
+  # shared      = one model with `horizon_step` (1..H) as a feature
+  # native      = a sequence model that forecasts all H steps itself (TFT, LSTM)
+  target_aggregation: load_weighted   # daily/weekly target: load_weighted | mean
+  # load_weighted = each hour's price weighted by its actual load (needs
+  # features.external.load); mean = plain time-weighted average. No effect
+  # at hourly resolution.
+
+features:
+  # The feature tree mirrors the feature families (src/common/families.py):
+  # every features.<area>.<leaf> produces exactly the family <area>.<leaf>.
+  # `enabled` = what the materialised superset contains (here: everything);
+  # `select` = what THIS run trains on.
+  #
+  # Every row is one target period (hourly: local delivery day x slot) and
+  # every feature is what is known at its origin, 12:00 local on the day
+  # before (day-ahead gate closure). Observed series get two kinds:
+  #   recent_hours / rolling_windows - values up to the series' last known
+  #     hour (prices: 23:00 of the day before; actuals: the publication
+  #     cutoff, availability_lag_hours after the hour ends -> 10:00 local)
+  #   seasonal - same-slot values of earlier periods: fresh (freshest known),
+  #     weekly (one week earlier), extra_periods (further lags, >= 2)
+  calendar:
+    basic:            {enabled: true}   # hour, day_of_week, month, week_of_year, is_holiday, is_workday
+    holiday_adjacent: {enabled: true}   # days_to_next_holiday, days_since_last_holiday, is_long_weekend
+  weather:
+    # Area-level acquisition settings shared by both weather leaves.
+    variables: [temperature_2m, wind_speed_100m, shortwave_radiation, cloud_cover,
+                precipitation]
+    locations: [warsaw, krakow, gdansk, wroclaw]
+    allow_synthetic: false      # explicit opt-in: synthetic weather on download failure
+                                # (mixed real+synthetic runs are rejected at ingest)
+    availability_lag_hours: 1   # archive values up to the cutoff stand in for observations
+    level:                      # {location}__{variable}_{recent|rolling|seasonal}...
+      enabled: true
+      recent_hours: [0, 1, 2]
+      rolling_windows: [24]
+      seasonal: {fresh: true, weekly: true}
+    derivative:                 # {location}__{variable}_diff_{order}_w{window} at the cutoff
+      enabled: true
+      variables: [wind_speed_100m, shortwave_radiation, temperature_2m]  # subset of weather.variables
+      order: [1]
+      smooth_windows: [3]
+  target:
+    recent:
+      enabled: true
+      hours: [0, 1, 2, 3, 6, 12, 23]    # hours before the last known price (23:00 of D-1)
+    rolling:
+      enabled: true
+      windows: [24, 168]                # mean/std of the hours ending at the last known price
+    derivative:
+      enabled: true
+      order: [1, 2]                     # first and second derivative at the last known price
+      smooth_windows: [3, 6, 12]        # one column per window; runs pick via select.columns
+    seasonal:
+      enabled: true
+      fresh: true                       # same slot of D-1
+      weekly: true                      # same slot of D-7
+      extra_periods: [2]                # same slot of D-2
+    # Rolling median and MAD (x 1.4826) of the price over window_hours ending
+    # at the last known price: the statistics of model.target_transform.
+    scale:
+      enabled: true
+      window_hours: 672                 # 28 days
+  # External actuals. Each leaf is also the ingest acquisition switch; its raw
+  # columns never reach the superset, only what is known at the cutoff.
+  external:
+    load:
+      enabled: true
+      availability_lag_hours: 1
+      recent_hours: [0, 1, 2]
+      rolling_windows: [24]
+      seasonal: {fresh: true, weekly: true}
+    generation:
+      enabled: true
+      # No 'nuclear': Poland has no operating nuclear plants, so the column
+      # would be all-NaN and drop_long_gaps would delete every row at ingest.
+      sources: [wind, solar, coal, gas, hydro]
+      availability_lag_hours: 1
+      recent_hours: [0, 1, 2]
+      rolling_windows: [24]
+      seasonal: {fresh: true, weekly: true}
+    cross_border:
+      # Physical net import per neighbour (flow_{zone}_mw, positive = import).
+      enabled: true
+      neighbours: [DE_LU, CZ, SK, LT, SE_4]   # ENTSO-E Area codes (checked at load)
+      availability_lag_hours: 1
+      recent_hours: [0, 1, 2]
+      rolling_windows: [24]
+      seasonal: {fresh: true, weekly: true}
+    # Scale-free versions of every external series above (and the residual
+    # series): value at the cutoff minus its rolling mean (_dev_) and that
+    # deviation over the rolling std (_z_), per window in hours.
+    relative:
+      enabled: true
+      windows: [672]                    # 28 days
+    # Residual load (load - wind - solar) and RES share ((wind + solar) / load)
+    # at the later of the load and generation cutoffs.
+    residual:
+      enabled: true
+      recent_hours: [0, 1, 2]
+      rolling_windows: [24]
+      seasonal: {fresh: true, weekly: true}
+    # The residual features in units of their series' rolling median / MAD
+    # (x 1.4826) at the cutoff: _rel{w}h columns, scale-free as capacity grows.
+    residual_relative:
+      enabled: true
+      window_hours: 672                 # 28 days
+  # The columns THIS run trains on: {families: [...], columns: [...]}.
+  # Families are exact leaf names from src/common/families.py (e.g.
+  # calendar.basic, target.seasonal, weather.level, external.generation);
+  # columns adds or narrows to single columns.
+  # null = every feature column in the materialised superset.
+  select:
+    families:
+      - calendar.basic
+      - target.recent
+      - target.seasonal
+      - target.rolling
+      - weather.level
+      - target.scale
+      - external.residual_relative
+    columns:
+      - load_mw_z_672h
+      - coal_mw_z_672h
+      - gas_mw_z_672h
+      - hydro_mw_z_672h
+      - solar_mw_z_672h
+      - wind_mw_z_672h
+      - flow_cz_mw_z_672h
+      - flow_de_lu_mw_z_672h
+      - flow_lt_mw_z_672h
+      - flow_se_4_mw_z_672h
+      - flow_sk_mw_z_672h
+      - residual_load_mw_z_672h
+      - res_share_z_672h
+
+model:
+  # Long training with early stopping is the baseline procedure, not a tuning
+  # step; eval_metric and objective are pinned across the experiment grid.
+  type: xgboost.XGBRegressor
+  params:
+    n_estimators: 1500
+    early_stopping_rounds: 50   # taken out before construction, passed to fit()
+    eval_metric: mae            # XGBoost vocabulary: mae | rmse
+    objective: reg:squarederror
+    max_depth: 6
+    learning_rate: 0.05
+    subsample: 0.8
+    colsample_bytree: 0.8
+  # Optional: fit on asinh((price - median) / MAD) with the target.scale
+  # statistics (select target.scale); predictions are mapped back to EUR/MWh.
+  # Strategies single_step and shared only.
+  # target_transform: {kind: asinh, window_hours: 672, scale_floor: 1.0}
+  target_transform: {kind: asinh, window_hours: 672, scale_floor: 1.0}
+
+evaluation:
+  primary_metric: mae           # ranking metric; also sets the DM loss (mae -> |e|, rmse -> e^2)
+  metrics: [mae, rmse, smape, rmae, r2]
+  generate_plots: true          # actual-vs-predicted and residual plots
+  residual_breakdown:           # categorical columns to break residuals down by
+    - hour
+    - day_of_week
+    - month
+    - is_holiday
+  residual_quantiles: 5         # price-quantile residual bins (0 disables)
+  sample_week: "2024-03-04"     # ISO week start for the sample actual-vs-predicted window
+  run_analysis_after_train: true   # train runs the residual analysis too
+  naive_period: null            # seasonal-naive season in origin periods (days hourly/daily, weeks weekly); null = 7/7/1
+  dm_test: true                 # Diebold-Mariano comparison against the reference run
+  dm_mode: trajectory           # one_step | trajectory (report --dm-mode overrides)
+  # trajectory = one loss per delivery day (the 24 hours of one auction);
+  # one_step   = the day-ahead hours paired one by one
+  # DM reference run for `make report-dm` (LOCAL: a run id exists only on
+  # your MLflow server). Set it once the reference run is trained and
+  # evaluated; until then `report --dm` needs --reference.
+  dm_reference_run_id: null
+  # Diagnostics beyond the metric set, logged as diag_{split}_* + artifacts
+  # (val at train time, test at evaluate): bias, error quantiles, skill and
+  # days won vs persistence/seasonal naive, top/bottom/negative-price regimes,
+  # day shape, MAE by hour (src/evaluation/diagnostics.py).
+  diagnostics:
+    enabled: true
+    tail_quantile: 0.05         # top/bottom regime share (0 < q < 0.5)
+
+mlflow:
+  tracking_uri: http://localhost:5000
+  experiment_name: energy-forecast
+  # Registered-model names are the short model-type keys (this MLflow server
+  # is dedicated to this app). Serving accepts these types; adding one is a
+  # config change only. Sequence models (lstm, tft) cannot be served yet.
+  supported_model_types:
+    - xgboost
+    - baseline_persistence
+    - baseline_seasonal_naive
+    - lightgbm
+    - catboost
+    - ridge
+    - random_forest
+  champion_alias: champion      # alias name for the deployable model (serving loads it)
+  challenger_alias: challenger  # set on every newly registered non-baseline version
+  # true: train also moves the champion alias (research runs); false: only
+  # `python -m src promote` moves it, through the gate below. Baselines are
+  # never promoted.
+  promote_to_production: false
+  # The challenger -> champion gate of `python -m src promote`: both models
+  # are scored on the challenger's test window; promote when the challenger's
+  # MAE is lower and the DM test does not find it significantly worse.
+  promotion:
+    dm_alpha: 0.05              # significance level of the DM test
+    dm_mode: trajectory         # one_step | trajectory (falls back to one_step
+                                # when the two runs have different horizons)
+    require_lower_mae: true
+  # Extra tags applied to every run. Convention keys: exp_id (matches the
+  # EXPERIMENTS.md heading) and series. Keys the pipeline writes itself are
+  # rejected at load: stage, params_hash, git_commit, manifest_sha256,
+  # superset_path, superset_materialisation_hash.
+  run_tags: {exp_id: PROD, series: prod}
+
+serving:
+  port: 8000
+  default_model_type: xgboost   # eager-loaded at API startup; others load on first request
+  model_alias: champion         # registry alias to load
+  validation:
+    max_rows: 1000
+    ranges:
+      hour: [0, 23]
+      day_of_week: [0, 6]
+      month: [1, 12]
+      week_of_year: [1, 53]
+      is_holiday: [0, 1]
+      is_workday: [0, 1]
+
+logging:
+  level: INFO                   # DEBUG | INFO | WARNING | ERROR
+  # file: optional override; default = logs/energy_forecast_pipeline.log (project root)

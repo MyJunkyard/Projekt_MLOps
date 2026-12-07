@@ -230,7 +230,7 @@ class TestStageTag:
 
     @mock.patch("src.training.registry.log_model")
     @mock.patch("src.training.registry.mlflow")
-    def test_stage_is_four(self, mock_mlflow, mock_log_model, sample_config):
+    def test_stage_is_five(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: every run carries the ``STAGE`` constant."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
         _run_ctx(mock_mlflow)
@@ -242,7 +242,7 @@ class TestStageTag:
             registered_model_name="xgboost",
         )
 
-        mock_mlflow.set_tag.assert_any_call("stage", "4")
+        mock_mlflow.set_tag.assert_any_call("stage", "5")
 
 
 class TestSupersetManifest:
