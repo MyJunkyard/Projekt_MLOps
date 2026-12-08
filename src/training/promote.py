@@ -46,6 +46,7 @@ from src.training.comparison import (
     compare_frames,
 )
 from src.training.registry import (
+    KIND_TAG,
     PROMOTED_TAG,
     STAGE,
     log_predictions_artifact,
@@ -54,8 +55,7 @@ from src.training.registry import (
 MODULE_LOGGER_NAME = "src.training.promote"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
-#: Run tag marking promotion runs (``kind=promotion``).
-KIND_TAG = "kind"
+#: ``kind`` tag value of promotion runs.
 PROMOTION_KIND = "promotion"
 #: Model-version tags written on promotion.
 PROMOTED_AT_TAG = "promoted_at"

@@ -24,6 +24,7 @@ from src.config.models import (
     LoggingConfig,
     MlflowConfig,
     ModelConfig,
+    MonitoringConfig,
     PipelineConfig,
     TemporalConfig,
 )
@@ -918,6 +919,51 @@ class TestMlflowPromotion:
         """Negative: typos in the gate fail at load."""
         with pytest.raises(ValidationError):
             MlflowConfig(promotion={"dm_alfa": 0.05})
+
+
+class TestMonitoringConfig:
+    """``monitoring`` — the drift check."""
+
+    def test_defaults(self):
+        """Positive: off after train, 28-day window, fail at 15 % out of range."""
+        monitoring = PipelineConfig.model_validate(_minimal_raw()).monitoring
+        assert monitoring == MonitoringConfig()
+        assert monitoring.run_after_train is False
+        assert monitoring.current_window_days == 28
+        assert monitoring.oor_share_fail == 0.15
+        assert monitoring.report_dir == "reports/monitoring/"
+
+    def test_custom_values(self):
+        """Positive: every key is configurable from YAML."""
+        raw = _minimal_raw()
+        raw["monitoring"] = {
+            "run_after_train": True,
+            "current_window_days": 7,
+            "oor_share_fail": 1.0,
+            "report_dir": "out/drift/",
+        }
+        monitoring = PipelineConfig.model_validate(raw).monitoring
+        assert monitoring.run_after_train is True
+        assert monitoring.current_window_days == 7
+        assert monitoring.oor_share_fail == 1.0
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"oor_share_fail": 0.0},
+            {"oor_share_fail": 1.1},
+            {"current_window_days": 0},
+        ],
+    )
+    def test_bounds(self, bad):
+        """Negative: share in (0, 1], a positive window."""
+        with pytest.raises(ValidationError):
+            MonitoringConfig(**bad)
+
+    def test_unknown_key_rejected(self):
+        """Negative: typos fail at load."""
+        with pytest.raises(ValidationError):
+            MonitoringConfig(window_days=7)
 
 
 # ---------------------------------------------------------------------------

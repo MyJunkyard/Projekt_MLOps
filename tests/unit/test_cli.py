@@ -74,3 +74,23 @@ class TestPromoteCommand:
             with pytest.raises(SystemExit):
                 cli.main(["promote", "--dryrun"])
         promote.assert_not_called()
+
+
+class TestMonitorCommand:
+    """``python -m src monitor [--run-id R] [--model-type T]``."""
+
+    def test_flags_passed_through_and_ok_exits_normally(self):
+        """Positive: options reach the command; no drift → no exit."""
+        with patch.object(cli, "monitor_main") as monitor:
+            monitor.return_value.failed = False
+            cli.main(["monitor", "--run-id", "r1", "--model-type", "lightgbm"])
+        monitor.assert_called_once_with(run_id="r1", model_type="lightgbm")
+
+    def test_drift_failure_exits_with_code_2(self):
+        """Negative: a failed drift check exits with DRIFT_EXIT_CODE."""
+        with patch.object(cli, "monitor_main") as monitor:
+            monitor.return_value.failed = True
+            with pytest.raises(SystemExit) as exit_info:
+                cli.main(["monitor"])
+        assert exit_info.value.code == cli.DRIFT_EXIT_CODE == 2
+        monitor.assert_called_once_with(run_id=None, model_type=None)

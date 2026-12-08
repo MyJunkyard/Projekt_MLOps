@@ -18,7 +18,7 @@ This project implements a complete MLOps pipeline for forecasting day-ahead elec
 
 ## Prerequisites
 
-- Python >= 3.11
+- Python >= 3.14
 - Docker & Docker Compose (for MLflow tracking server)
 - ENTSO-E API key — `ENTSOE_API_KEY` env var for local runs, or
   `secrets/entsoe_api_token.txt` (mounted as `ENTSOE_API_TOKEN_FILE`)

@@ -191,10 +191,46 @@ class TestSplitFromRunParams:
             date(2024, 1, 1),
         )
 
+    @mock.patch("src.evaluation.reporting.mlflow.artifacts.load_text")
     @mock.patch("src.evaluation.reporting.mlflow.MlflowClient")
-    def test_run_without_params_uses_config(self, client, sample_df):
-        """Negative: a run logged before the split params -> config split."""
+    def test_run_without_params_uses_logged_config(self, client, load, sample_df):
+        """Positive: a run logged before the split params -> the fixed split
+        of its logged config, not the current config's."""
         client.return_value.get_run.return_value.data.params = {}
+        load.return_value = (
+            "data:\n  train_end: 2023-12-31\n  val_end: '2024-01-05'\n"
+            "  test_end: null\n"
+        )
+        data = get_run_split(_cfg(), "run-1", sample_df)
+        load.assert_called_once_with("runs:/run-1/config/params.yaml")
+        assert data.split.mode == "fixed"
+        assert (data.train_end, data.val_end, data.test_end) == (
+            date(2023, 12, 31),
+            date(2024, 1, 5),
+            None,
+        )
+
+    @pytest.mark.parametrize(
+        "logged",
+        [
+            ConnectionError("down"),
+            "data:\n  split:\n    mode: rolling\n",
+            "data:\n  train_end: 2023-12-31\n",
+            "data:\n  train_end: not-a-date\n  val_end: 2024-01-05\n",
+        ],
+    )
+    @mock.patch("src.evaluation.reporting.mlflow.artifacts.load_text")
+    @mock.patch("src.evaluation.reporting.mlflow.MlflowClient")
+    def test_no_usable_logged_config_uses_config(
+        self, client, load, logged, sample_df
+    ):
+        """Negative: no logged file, a rolling or incomplete or unreadable
+        split -> the current config's split."""
+        client.return_value.get_run.return_value.data.params = {}
+        if isinstance(logged, Exception):
+            load.side_effect = logged
+        else:
+            load.return_value = logged
         data = get_run_split(_cfg(), "run-1", sample_df)
         assert (data.train_end, data.val_end) == (date(2024, 1, 14), date(2024, 1, 20))
 

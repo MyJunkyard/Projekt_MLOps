@@ -16,7 +16,7 @@
 # commands.
 # =============================================================================
 
-.PHONY: init ingest featurise train evaluate promote report report-dm serve test lint lock all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env check-config check-params
+.PHONY: init ingest featurise train evaluate promote monitor report report-dm serve test lint lock all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env check-config check-params
 
 # --- Setup ---
 
@@ -88,6 +88,12 @@ evaluate: check-config
 # prints the decision.
 promote: check-config
 	python -m src --config $(CONFIG) promote $(if $(MODEL_TYPE),--model-type $(MODEL_TYPE)) $(if $(DRY_RUN),--dry-run)
+
+# Input-drift report (src/monitoring/main.py) of the champion, or RUN_ID:
+# Evidently HTML in reports/monitoring/ plus a kind=monitoring MLflow run.
+# Exits 2 when monitoring.oor_share_fail is reached.
+monitor: check-config
+	python -m src --config $(CONFIG) monitor $(if $(RUN_ID),--run-id $(RUN_ID)) $(if $(MODEL_TYPE),--model-type $(MODEL_TYPE))
 
 # --- Cross-run comparison (WS6): read the tracking store, print a table ---
 

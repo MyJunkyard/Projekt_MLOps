@@ -1181,6 +1181,25 @@ class ServingConfig(_Strict):
     validation: ServingValidationConfig = ServingValidationConfig()
 
 
+class MonitoringConfig(_Strict):
+    """``monitoring`` — input-drift reports (``python -m src monitor``).
+
+    The reference is the monitored run's training rows; the current window is
+    the newest ``current_window_days`` delivery days of the superset. When a
+    feature family's median share of current values outside the training
+    [p1, p99] range reaches ``oor_share_fail`` (about 2 % without drift),
+    ``monitor`` exits with code 2. Evidently's drifted-column share is logged
+    but does not fail the check: over a multi-year reference it flags most
+    columns in any four-week window. With ``run_after_train`` the train stage
+    also monitors the run it just trained (logging only, never failing).
+    """
+
+    run_after_train: bool = False
+    current_window_days: PositiveInt = 28
+    oor_share_fail: Annotated[float, Field(gt=0, le=1)] = 0.15
+    report_dir: str = "reports/monitoring/"
+
+
 class LoggingConfig(_Strict):
     """``logging`` — level and optional log-file override."""
 
@@ -1206,6 +1225,7 @@ class PipelineConfig(_Strict):
     evaluation: EvaluationConfig = EvaluationConfig()
     mlflow: MlflowConfig = MlflowConfig()
     serving: ServingConfig = ServingConfig()
+    monitoring: MonitoringConfig = MonitoringConfig()
     logging: LoggingConfig = LoggingConfig()
 
     @model_validator(mode="after")

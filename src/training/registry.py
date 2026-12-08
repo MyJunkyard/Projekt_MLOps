@@ -30,6 +30,10 @@ STAGE = "5"
 #: Model-version (and run) tag: whether the version became champion.
 PROMOTED_TAG = "promoted"
 
+#: Run tag naming a non-training run's purpose (``kind=promotion`` /
+#: ``kind=monitoring``); ``report`` leaves such runs out.
+KIND_TAG = "kind"
+
 #: Run-root artifact names (docs/contracts.md §6). Exact names matter:
 #: ``training.comparison.load_predictions`` reads ``predictions_{split}``.
 PREDICTIONS_VAL_ARTIFACT = "predictions_val.parquet"

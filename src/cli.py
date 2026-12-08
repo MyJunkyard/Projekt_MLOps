@@ -9,6 +9,8 @@ Usage: ``python -m src <command>`` with one of:
                   specific run via --run-id) (src.evaluation.main)
 - ``report``    — compare MLflow runs as a markdown table (src.evaluation.report)
 - ``promote``   — challenger → champion promotion gate (src.training.promote)
+- ``monitor``   — input-drift report for the champion (src.monitoring.main);
+                  exits with code 2 on severe drift
 
 A global ``--config PATH`` (before the command) selects the config file
 for every stage — e.g. an experiment config under ``configs/`` — without
@@ -21,12 +23,14 @@ directory tree.
 
 import argparse
 import os
+import sys
 
 from src.config.loader import CONFIG_ENV_VAR
 from src.evaluation.main import main as evaluate_main
 from src.evaluation.report import main as report_main
 from src.features.main import main as featurise_main
 from src.ingestion.main import main as ingest_main
+from src.monitoring.main import main as monitor_main
 from src.training.main import main as train_main
 from src.training.promote import main as promote_main
 
@@ -122,7 +126,27 @@ def build_parser() -> argparse.ArgumentParser:
         help="Print the decision only: no promotion run, no alias move.",
     )
 
+    monitor_parser = subparsers.add_parser(
+        "monitor",
+        help="Drift report of the champion's inputs (exit code 2 on severe drift).",
+    )
+    monitor_parser.add_argument(
+        "--run-id",
+        default=None,
+        help="Monitor this training run instead of the champion.",
+    )
+    monitor_parser.add_argument(
+        "--model-type",
+        default=None,
+        help="Registered model whose champion to monitor "
+        "(default: serving.default_model_type).",
+    )
+
     return parser
+
+
+#: Exit code of ``monitor`` when a family's out-of-range share reaches the threshold.
+DRIFT_EXIT_CODE = 2
 
 
 COMMANDS = {
@@ -132,15 +156,17 @@ COMMANDS = {
     "evaluate": evaluate_main,
     "report": report_main,
     "promote": promote_main,
+    "monitor": monitor_main,
 }
 
 
 def main(argv: list[str] | None = None) -> None:
     """Parse the command line and dispatch to the selected stage's entry point.
 
-    ``evaluate``, ``report`` and ``promote`` take options, passed through as
-    keywords (or ``argv``) so the other stages keep their zero-arg
-    signatures.
+    ``evaluate``, ``report``, ``promote`` and ``monitor`` take options,
+    passed through as keywords (or ``argv``) so the other stages keep their
+    zero-arg signatures. ``monitor`` exits with :data:`DRIFT_EXIT_CODE` when
+    its result failed.
 
     Args:
         argv: Arguments to parse (default: ``sys.argv[1:]``).
@@ -155,6 +181,10 @@ def main(argv: list[str] | None = None) -> None:
         evaluate_main(run_id=args.run_id)
     elif args.command == "promote":
         promote_main(model_type=args.model_type, dry_run=args.dry_run)
+    elif args.command == "monitor":
+        result = monitor_main(run_id=args.run_id, model_type=args.model_type)
+        if result.failed:
+            sys.exit(DRIFT_EXIT_CODE)
     elif args.command == "report":
         report_main(
             argv=[

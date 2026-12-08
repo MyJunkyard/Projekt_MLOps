@@ -23,7 +23,7 @@ name = "energy-forecast-mlops"
 version = "0.1.0"
 description = "MLOps pipeline for day-ahead electricity price forecasting (Poland, ENTSO-E)"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.14"
 license = { text = "MIT" }
 authors = [
     { name = "Projekt_MLOps" },
@@ -35,7 +35,7 @@ classifiers = [
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 
@@ -51,7 +51,7 @@ dependencies = [
     "fastapi>=0.104",
     "uvicorn[standard]>=0.24",
     "pydantic>=2.5,<3",
-    "evidently>=0.4,<0.7",
+    "evidently>=0.7.23,<0.8",
     "entsoe-py>=0.8.0,<0.9.0",
     "workalendar>=17.0",
     "requests>=2.31",
@@ -95,7 +95,7 @@ include = ["src*"]
 # =============================================================================
 [tool.ruff]
 line-length = 88
-target-version = "py311"
+target-version = "py314"
 
 [tool.ruff.lint]
 select = [

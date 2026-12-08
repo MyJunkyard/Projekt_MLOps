@@ -28,9 +28,8 @@ Output: featurise writes **one feature superset** into
 leaf with warm-up NaNs retained. Training and evaluation read that superset
 and apply their own ``features.select`` subset; neither stage imports this
 package. ``data.reference_path`` keeps the NaN-free train split as the
-reference dataset for drift detection.
-
-TODO: Stage 5 - drift detection against the reference dataset.
+fallback reference of ``monitor`` when no champion exists (a champion's own
+training rows are the reference otherwise).
 
 The feature config mirrors the feature families: each
 ``features.<area>.<leaf>`` declares exactly the family ``<area>.<leaf>``.

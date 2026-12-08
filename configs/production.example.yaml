@@ -6,16 +6,19 @@
 # committed default. Use it with every production command:
 #   make ingest featurise train evaluate CONFIG=configs/production.yaml
 #   make promote CONFIG=configs/production.yaml        (DRY_RUN=1 to only print)
+#   make monitor CONFIG=configs/production.yaml        (exit 2 on severe drift)
 #
 # It is params.example.yaml with the recommended setup (EXP-029: xgboost,
-# shared H=24, asinh target transform, scale-free externals) and three
+# shared H=24, asinh target transform, scale-free externals) and four
 # production settings:
 #   * data.split.mode: rolling and data.entsoe.end_date: null — every retrain
 #     uses the newest data; the last 28 days are the test window that the
 #     promotion gate scores both models on;
 #   * mlflow.promote_to_production: false — train only sets the challenger
 #     alias; `promote` moves the champion;
-#   * mlflow.run_tags: {exp_id: PROD, series: prod}.
+#   * mlflow.run_tags: {exp_id: PROD, series: prod};
+#   * monitoring.run_after_train: true — every retrain logs a drift report
+#     for the new challenger (`make monitor` checks the champion).
 # =============================================================================
 
 data:
@@ -305,6 +308,19 @@ serving:
       week_of_year: [1, 53]
       is_holiday: [0, 1]
       is_workday: [0, 1]
+
+monitoring:
+  # Input-drift report (`make monitor`): Evidently HTML + MLflow metrics.
+  # Reference = the monitored run's training rows (the champion by default,
+  # so a promotion moves it); current = the newest current_window_days
+  # delivery days of the superset. The check fails when a feature family's
+  # median share of values outside the training [p1, p99] range reaches
+  # oor_share_fail (~2 % without drift); Evidently's drifted-column share is
+  # logged for information only.
+  run_after_train: true         # also monitor the run train just logged (never fails train)
+  current_window_days: 28
+  oor_share_fail: 0.15          # `monitor` exits 2 when a family is this far out of range
+  report_dir: reports/monitoring/
 
 logging:
   level: INFO                   # DEBUG | INFO | WARNING | ERROR

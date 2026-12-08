@@ -2,11 +2,13 @@
 
 import logging
 import tempfile
+from datetime import date
 from pathlib import Path
 
 import mlflow
 import numpy as np
 import pandas as pd
+import yaml
 
 from src.common.schema import FeatureSchema
 from src.common.schema_artifact import (
@@ -22,6 +24,9 @@ from src.config.models import DataConfig, PipelineConfig
 
 MODULE_LOGGER_NAME = "src.evaluation.reporting"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
+
+#: The config file train logs with every run.
+LOGGED_CONFIG = "config/params.yaml"
 
 
 def load_model_from_registry(
@@ -111,10 +116,10 @@ def get_run_split(
 
     Read from the run's params (``split_mode``, ``train_end_resolved``,
     ``val_end_resolved``, ``test_end_resolved``), so a run is scored on its
-    own test window however the config or the data have moved since. Falls
-    back to the config's split, resolved against ``frame`` when rolling, if
-    the run or the params are unavailable (runs logged before the params
-    existed).
+    own test window however the config or the data have moved since. Runs
+    logged before those params existed fall back to the fixed split of their
+    logged ``config/params.yaml``; only when that is unavailable too is the
+    current config's split used (resolved against ``frame`` when rolling).
 
     Args:
         cfg: The validated config.
@@ -142,12 +147,62 @@ def get_run_split(
                     data.test_end or "end of data",
                 )
                 return data
+        data = _split_from_logged_config(cfg.data, run_id)
+        if data is not None:
+            logger.info(
+                "Run %s has no resolved split params; using the fixed split of "
+                "its logged config: train < %s <= val < %s <= test < %s",
+                run_id,
+                data.train_end,
+                data.val_end,
+                data.test_end or "end of data",
+            )
+            return data
         logger.warning(
             "Run %s has no resolved split params; using the config's %s split",
             run_id,
             cfg.data.split.mode,
         )
     return resolve_split_for_frame(cfg.data, frame)
+
+
+def _as_date(value: object) -> date | None:
+    """A YAML date value (``date`` or ISO string) as a ``date``."""
+    if value is None or isinstance(value, date):
+        return value
+    return date.fromisoformat(str(value))
+
+
+def _split_from_logged_config(data: DataConfig, run_id: str) -> DataConfig | None:
+    """The fixed split of a run's logged ``config/params.yaml``.
+
+    Args:
+        data: ``DataConfig`` from the current config (paths, zone, target).
+        run_id: The run.
+
+    Returns:
+        ``data`` with the logged ``train_end`` / ``val_end`` / ``test_end``, or
+        ``None`` when the file is unavailable, unreadable, or not a fixed split.
+    """
+    try:
+        text = mlflow.artifacts.load_text(f"runs:/{run_id}/{LOGGED_CONFIG}")
+        logged = (yaml.safe_load(text) or {}).get("data") or {}
+        mode = (logged.get("split") or {}).get("mode", "fixed")
+        boundaries = {
+            key: _as_date(logged.get(key))
+            for key in ("train_end", "val_end", "test_end")
+        }
+    except Exception as exc:  # noqa: BLE001 - provenance lookup is best-effort
+        logger.warning("Could not read the logged config of run %s (%s)", run_id, exc)
+        return None
+    if (
+        mode != "fixed"
+        or boundaries["train_end"] is None
+        or boundaries["val_end"] is None
+    ):
+        return None
+    split = data.split.model_copy(update={"mode": "fixed"})
+    return data.model_copy(update={"split": split, **boundaries})
 
 
 def get_model_run_id(cfg: PipelineConfig, model_type: str | None = None) -> str | None:

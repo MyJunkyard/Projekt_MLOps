@@ -126,8 +126,9 @@ def _select_runs(
         max_results: Cap when no explicit ``run_id`` is given.
 
     Returns:
-        The selected MLflow run objects, newest-first. Promotion runs (tag
-        ``kind=promotion``) are left out unless addressed by ``run_id``.
+        The selected MLflow run objects, newest-first. Promotion and
+        monitoring runs (any ``kind`` tag) are left out unless addressed by
+        ``run_id``.
     """
     if run_id is not None:
         run = client.get_run(run_id)
@@ -142,8 +143,8 @@ def _select_runs(
         max_results=max_results,
         order_by=["attributes.start_time DESC"],
     )
-    # Promotion runs (``promote``) record a decision, not a model.
-    return [r for r in runs if r.data.tags.get("kind") != "promotion"]
+    # Promotion and monitoring runs record a decision or a report, not a model.
+    return [r for r in runs if "kind" not in r.data.tags]
 
 
 def _format_row(run, metric_names: Sequence[str]) -> dict[str, str]:

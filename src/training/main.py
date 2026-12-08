@@ -4,7 +4,8 @@ Orchestrates: load features → fit the configured model (strategy-specific)
 → score on val → log to MLflow (primary run: challenger alias, champion
 when ``mlflow.promote_to_production``) → val-split residual
 analysis (gated on ``evaluation.run_analysis_after_train``) → baselines
-(registered, never promoted) → summary. The only place in the training
+(registered, never promoted) → drift report on the primary run (gated on
+``monitoring.run_after_train``) → summary. The only place in the training
 package that knows the run order.
 
 One runner per ``temporal.strategy``:
@@ -43,6 +44,7 @@ from src.config.models import PipelineConfig
 from src.evaluation.analysis import run_analysis
 from src.evaluation.diagnose import diagnose_split
 from src.evaluation.reporting import log_evaluation_results
+from src.monitoring.main import monitor
 from src.training.baselines import (
     PersistenceModel,
     SeasonalNaiveModel,
@@ -228,6 +230,29 @@ def _attach_val_diagnostics(cfg: PipelineConfig, outcome: TrainOutcome) -> None:
         )
     except Exception as exc:
         logger.warning("Could not attach val diagnostics: %s", exc)
+
+
+def _monitor_after_train(cfg: PipelineConfig, run_id: str) -> None:
+    """Log a drift report on the run just trained (``monitoring.run_after_train``).
+
+    The report compares the run's training rows with the newest superset
+    days. Logging only: a monitoring error or a drift failure is a WARNING,
+    never a failed training run.
+    """
+    if not cfg.monitoring.run_after_train:
+        return
+    try:
+        result = monitor(cfg, run_id=run_id, log_to_run=True)
+    except Exception as exc:
+        logger.warning("Could not attach the drift report to run %s: %s", run_id, exc)
+        return
+    if result.failed:
+        logger.warning(
+            "Input drift: %s is %.0f%% out of range (monitoring.oor_share_fail %.0f%%)",
+            result.oor_family,
+            100 * result.oor_share_max,
+            100 * cfg.monitoring.oor_share_fail,
+        )
 
 
 def _require_bundle(loaded: Any, strategy: str) -> HorizonBundle:
@@ -722,6 +747,7 @@ def main() -> str:
 
     baselines = _train_baselines(cfg, outcome.baseline, naive_period)
     _attach_val_diagnostics(cfg, outcome)
+    _monitor_after_train(cfg, outcome.run_id)
 
     key = outcome.summary_metric
     logger.info(

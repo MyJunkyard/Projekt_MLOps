@@ -1,4 +1,1 @@
-"""monitoring — drift detection (empty placeholder).
-
-TODO: Stage 5 - drift detection against ``data.reference_path``.
-"""
+"""monitoring — input-drift reports with Evidently (``python -m src monitor``)."""

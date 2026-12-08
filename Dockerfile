@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.14-slim
 
 ENV PYTHONUNBUFFERED=1
 
@@ -10,6 +10,10 @@ WORKDIR /app
 # TODO: Stage 5 - add `deep` once /predict serves sequence models (lstm/tft);
 # until then they are refused, so torch would only bloat the image.
 ARG EXTRAS="models"
+# LightGBM's Linux wheel links the system OpenMP runtime (libgomp.so.1).
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
 COPY pyproject.toml README.md ./
 COPY src/ ./src/
 RUN pip install --no-cache-dir ".${EXTRAS:+[$EXTRAS]}"

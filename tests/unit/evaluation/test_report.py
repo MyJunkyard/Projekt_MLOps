@@ -196,6 +196,29 @@ class TestBuildReport:
         assert "baseline-persistence" not in table  # baselines left out
 
     @mock.patch("src.evaluation.report.mlflow")
+    def test_kind_tagged_runs_left_out(self, mock_mlflow, sample_config):
+        """Negative: promotion and monitoring runs are not training rows."""
+        client = mock_mlflow.MlflowClient.return_value
+        client.get_experiment_by_name.return_value = mock.MagicMock(
+            experiment_id="exp-1"
+        )
+        promotion = _fake_run("p1", "promote-xgboost", {}, {"mae": 1.0})
+        promotion.data.tags["kind"] = "promotion"
+        monitoring = _fake_run("m1", "monitor-xgboost", {}, {"drift_share": 0.1})
+        monitoring.data.tags["kind"] = "monitoring"
+        client.search_runs.return_value = [
+            _fake_run("r1", "arm-a", {}, {"mae": 0.5}),
+            promotion,
+            monitoring,
+        ]
+
+        table = build_report(sample_config)
+
+        assert "arm-a" in table
+        assert "promote-xgboost" not in table
+        assert "monitor-xgboost" not in table
+
+    @mock.patch("src.evaluation.report.mlflow")
     def test_experiment_missing_returns_note(self, mock_mlflow, sample_config):
         """Negative: a missing experiment returns a note, does not raise."""
         client = mock_mlflow.MlflowClient.return_value
