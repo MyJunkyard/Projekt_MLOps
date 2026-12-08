@@ -1,9 +1,9 @@
 """The experiment configs under ``configs/series_*`` (the run book).
 
-Every runnable config must validate; configs of one resolution must share
-one feature superset (only ``features.select`` / model / strategy differ),
-``run_tags`` must link each run to its EXPERIMENTS.md entry, and file names
-must match the ``exp_id`` tag.
+Every runnable config must validate; configs of one resolution and superset
+directory must share one feature superset (only ``features.select`` / model /
+strategy differ), ``run_tags`` must link each run to its EXPERIMENTS.md entry,
+and file names must match the ``exp_id`` tag.
 """
 
 import re
@@ -52,16 +52,17 @@ class TestExperimentConfigsValidate:
 
 
 def test_one_superset_per_resolution():
-    """Positive: configs of a resolution share a materialisation hash.
+    """Positive: configs sharing a superset share its materialisation hash.
 
-    So one featurise serves every experiment at that resolution.
+    So one featurise serves every experiment at that resolution and superset
+    directory. A series that changes the feature content itself (Series G:
+    ENTSO-E publication lags) points at its own ``data.superset_dir``.
     """
-    hashes: dict[str, set[str]] = {}
+    hashes: dict[tuple[str, str], set[str]] = {}
     for path in RUNNABLE:
         cfg = load_config(str(path))
-        hashes.setdefault(cfg.temporal.resolution, set()).add(
-            compute_materialisation_hash(cfg)
-        )
+        key = (cfg.temporal.resolution, cfg.data.superset_dir)
+        hashes.setdefault(key, set()).add(compute_materialisation_hash(cfg))
     assert hashes and all(len(h) == 1 for h in hashes.values()), hashes
 
 

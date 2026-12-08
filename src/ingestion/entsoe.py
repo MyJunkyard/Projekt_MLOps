@@ -747,7 +747,7 @@ def ingest_prices(
 
 
 def map_generation_sources(
-    gen_df: pd.DataFrame, sources: Sequence[str]
+    gen_df: pd.DataFrame, sources: Sequence[str], *, require_all: bool = False
 ) -> pd.DataFrame:
     """Map entsoe-py per-PSR-type columns to ``{source}_mw`` columns.
 
@@ -765,6 +765,10 @@ def map_generation_sources(
             type (MultiIndex columns are flattened to their first level
             first).
         sources: Generation source names (keys of ``PSR_TYPE_PATTERNS``).
+        require_all: Sum a timestamp only when every matching column has a
+            value (NaN otherwise). The default sums whatever is present,
+            which suits complete history; the information store needs the
+            strict form, so a partly published hour is not taken as known.
 
     Returns:
         A DataFrame indexed like ``gen_df`` with one float
@@ -792,7 +796,8 @@ def map_generation_sources(
             if any(pattern in str(col).lower() for pattern in patterns)
         ]
         if matching:
-            out[f"{source}_mw"] = gen_df[matching].sum(axis=1)
+            min_count = len(matching) if require_all else 0
+            out[f"{source}_mw"] = gen_df[matching].sum(axis=1, min_count=min_count)
         else:
             logger.warning(
                 "No ENTSO-E generation column matches source %r "
@@ -802,6 +807,56 @@ def map_generation_sources(
             )
             out[f"{source}_mw"] = np.nan
     return out
+
+
+def download_generation_psr(
+    entsoe: EntsoeConfig,
+    start: pd.Timestamp | None = None,
+    end: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Download actual generation per production type at its native resolution.
+
+    Queries ``query_generation`` for the bidding zone in calendar-year chunks
+    (seven years in one call time out). The columns are entsoe-py's per
+    PSR-type columns, unmapped (:func:`map_generation_sources` maps them).
+
+    Args:
+        entsoe: ``EntsoeConfig`` with ``bidding_zone`` and the window dates.
+        start: Range start (defaults to the ingest window start).
+        end: Range end, inclusive (defaults to the ingest window end).
+
+    Returns:
+        The per-PSR-type frame indexed by tz-aware UTC timestamps (hourly or
+        quarter-hourly, as published).
+
+    Raises:
+        InvalidBiddingZoneError: If ``bidding_zone`` is not a known ENTSO-E
+            Area code (raised before any network I/O).
+        MissingApiKeyError: If no key is configured.
+        ValueError: If a query fails.
+    """
+    bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
+    api_key = _require_api_key()
+    # Query bounds in the area tz (see download_entsoe_data): entsoe-py
+    # truncates in area tz internally; chunks come back normalized to UTC.
+    area_tz = _resolve_area_tz(bidding_zone)
+    start, end = query_bounds_for(entsoe, start, end, area_tz)
+    client = EntsoeClient(api_key=api_key)
+    logger.info(
+        "Downloading ENTSO-E generation mix for '%s' from %s to %s "
+        "(year-chunked)",
+        bidding_zone,
+        start,
+        end,
+    )
+    return query_in_year_chunks(
+        lambda a, b: client.query_generation(bidding_zone, start=a, end=b),
+        start,
+        end,
+        area_tz,
+        "generation",
+        bidding_zone,
+    )
 
 
 def download_generation_mix(
@@ -837,31 +892,7 @@ def download_generation_mix(
             ``data.entsoe.allow_synthetic``). Query failures raise plain
             ``ValueError`` and must propagate.
     """
-    bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-    api_key = _require_api_key()
-    # Query bounds in the area tz (see download_entsoe_data): callers pass
-    # UTC min/max, but entsoe-py truncates in area tz internally. Returned
-    # chunks are normalized to UTC at our boundary below.
-    area_tz = _resolve_area_tz(bidding_zone)
-    start, end = query_bounds_for(entsoe, start, end, area_tz)
-
-    client = EntsoeClient(api_key=api_key)
-    logger.info(
-        "Downloading ENTSO-E generation mix for '%s' from %s to %s "
-        "(year-chunked)",
-        bidding_zone,
-        start,
-        end,
-    )
-
-    gen_df = query_in_year_chunks(
-        lambda a, b: client.query_generation(bidding_zone, start=a, end=b),
-        start,
-        end,
-        area_tz,
-        "generation",
-        bidding_zone,
-    )
+    gen_df = download_generation_psr(entsoe, start, end)
 
     mapped = map_generation_sources(gen_df, sources)
     mapped = mapped.reset_index().rename(columns={"index": "timestamp"})

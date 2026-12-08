@@ -308,6 +308,14 @@ serving:
       week_of_year: [1, 53]
       is_holiday: [0, 1]
       is_workday: [0, 1]
+  # Inputs of the day-ahead forecast (WS4). `python -m src store fetch` writes
+  # every value it learns into store_dir: the hour it describes x the time it
+  # was fetched (actuals and forecast vintages never overwrite each other).
+  forecast:
+    store_dir: data/store/
+    weather_past_days: null       # forecast-API recent past; null = from the feature lookback (<= 70)
+    weather_forecast_days: 2      # days after today collected per fetch (0..15; stored, not model inputs yet)
+    max_stale_hours: 6            # an ENTSO-E series may end this far before its cutoff
 
 monitoring:
   # Input-drift report (`make monitor`): Evidently HTML + MLflow metrics.

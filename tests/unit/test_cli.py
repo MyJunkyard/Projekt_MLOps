@@ -94,3 +94,36 @@ class TestMonitorCommand:
                 cli.main(["monitor"])
         assert exit_info.value.code == cli.DRIFT_EXIT_CODE == 2
         monitor.assert_called_once_with(run_id=None, model_type=None)
+
+
+class TestStoreFetchCommand:
+    """``python -m src store fetch [--actuals] [--weather] [--days N]``."""
+
+    def test_both_sides_by_default(self):
+        """Positive: no flag fetches actuals and weather; success exits normally."""
+        with patch.object(cli, "store_fetch_main") as fetch:
+            fetch.return_value.failed = False
+            cli.main(["store", "fetch"])
+        fetch.assert_called_once_with(actuals=True, weather=True, days=None)
+
+    def test_one_side_and_days(self):
+        """Positive: --actuals --days 2 is the availability probe."""
+        with patch.object(cli, "store_fetch_main") as fetch:
+            fetch.return_value.failed = False
+            cli.main(["store", "fetch", "--actuals", "--days", "2"])
+        fetch.assert_called_once_with(actuals=True, weather=False, days=2)
+
+    def test_failed_group_exits_with_code_4(self):
+        """Negative: a failed request group fails the command."""
+        with patch.object(cli, "store_fetch_main") as fetch:
+            fetch.return_value.failed = True
+            with pytest.raises(SystemExit) as exit_info:
+                cli.main(["store", "fetch"])
+        assert exit_info.value.code == cli.FETCH_FAILED_EXIT_CODE == 4
+
+    def test_store_needs_a_subcommand(self):
+        """Negative: bare ``store`` is a usage error."""
+        with patch.object(cli, "store_fetch_main") as fetch:
+            with pytest.raises(SystemExit):
+                cli.main(["store"])
+        fetch.assert_not_called()

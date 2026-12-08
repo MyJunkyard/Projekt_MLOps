@@ -26,6 +26,7 @@ from src.config.models import (
     ModelConfig,
     MonitoringConfig,
     PipelineConfig,
+    ServingForecastConfig,
     TemporalConfig,
 )
 
@@ -883,7 +884,6 @@ class TestMlflowRunTags:
             )
 
 
-
 class TestMlflowPromotion:
     """``mlflow.challenger_alias`` and ``mlflow.promotion``."""
 
@@ -964,6 +964,48 @@ class TestMonitoringConfig:
         """Negative: typos fail at load."""
         with pytest.raises(ValidationError):
             MonitoringConfig(window_days=7)
+
+
+class TestServingForecastConfig:
+    """``serving.forecast`` — the information store and its fetch window."""
+
+    def test_defaults(self):
+        """Positive: data/store/, derived past days, 2 days ahead, 6 h stale."""
+        forecast = PipelineConfig.model_validate(_minimal_raw()).serving.forecast
+        assert forecast == ServingForecastConfig()
+        assert forecast.store_dir == "data/store/"
+        assert forecast.weather_past_days is None
+        assert forecast.weather_forecast_days == 2
+        assert forecast.max_stale_hours == 6
+
+    def test_custom_values(self):
+        """Positive: every key is configurable from YAML."""
+        raw = _minimal_raw()
+        raw["serving"] = {
+            "forecast": {
+                "store_dir": "x/",
+                "weather_past_days": 10,
+                "weather_forecast_days": 0,
+                "max_stale_hours": 0,
+            }
+        }
+        forecast = PipelineConfig.model_validate(raw).serving.forecast
+        assert (forecast.weather_past_days, forecast.weather_forecast_days) == (10, 0)
+
+    @pytest.mark.parametrize(
+        "bad",
+        [
+            {"weather_past_days": 0},
+            {"weather_past_days": 71},
+            {"weather_forecast_days": 16},
+            {"max_stale_hours": -1},
+            {"past_days": 3},
+        ],
+    )
+    def test_bounds_and_unknown_keys(self, bad):
+        """Negative: what the forecast API cannot serve, and typos, fail at load."""
+        with pytest.raises(ValidationError):
+            ServingForecastConfig(**bad)
 
 
 # ---------------------------------------------------------------------------

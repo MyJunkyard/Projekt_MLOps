@@ -16,7 +16,7 @@
 # commands.
 # =============================================================================
 
-.PHONY: init ingest featurise train evaluate promote monitor report report-dm serve test lint lock all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env check-config check-params
+.PHONY: init ingest featurise train evaluate promote monitor store-fetch report report-dm serve test lint lock all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env check-config check-params
 
 # --- Setup ---
 
@@ -94,6 +94,13 @@ promote: check-config
 # Exits 2 when monitoring.oor_share_fail is reached.
 monitor: check-config
 	python -m src --config $(CONFIG) monitor $(if $(RUN_ID),--run-id $(RUN_ID)) $(if $(MODEL_TYPE),--model-type $(MODEL_TYPE))
+
+# Information store of the day-ahead forecast inputs (src/store/): ENTSO-E
+# actuals and Open-Meteo forecast vintages into serving.forecast.store_dir.
+# ONLY=actuals|weather fetches one side; DAYS=N only the last N days (the
+# availability probe). Exits 4 when a request group failed.
+store-fetch: check-config
+	python -m src --config $(CONFIG) store fetch $(if $(ONLY),--$(ONLY)) $(if $(DAYS),--days $(DAYS))
 
 # --- Cross-run comparison (WS6): read the tracking store, print a table ---
 

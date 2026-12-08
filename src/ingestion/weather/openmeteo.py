@@ -33,6 +33,44 @@ MAX_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 2.0
 
 
+def get_json_with_retries(url: str, params: dict, location: str) -> dict:
+    """GET an Open-Meteo endpoint, retrying transient failures.
+
+    Args:
+        url: Endpoint URL.
+        params: Query parameters.
+        location: Location name (for logs and errors only).
+
+    Returns:
+        The decoded JSON body.
+
+    Raises:
+        RuntimeError: If all ``MAX_ATTEMPTS`` attempts fail.
+    """
+    last_error: Exception | None = None
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        try:
+            response = requests.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
+            response.raise_for_status()
+            payload: dict = response.json()
+            return payload
+        except requests.RequestException as exc:
+            last_error = exc
+            logger.warning(
+                "Open-Meteo request attempt %d/%d failed for %s: %s",
+                attempt,
+                MAX_ATTEMPTS,
+                location,
+                exc,
+            )
+            if attempt < MAX_ATTEMPTS:
+                time.sleep(RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
+    raise RuntimeError(
+        f"Open-Meteo download failed for {location!r} after "
+        f"{MAX_ATTEMPTS} attempts: {last_error}"
+    ) from last_error
+
+
 def download_weather(
     location: str,
     variables: Sequence[str],
@@ -69,41 +107,16 @@ def download_weather(
         "timezone": "UTC",
     }
 
-    last_error: Exception | None = None
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        try:
-            response = requests.get(
-                ARCHIVE_URL,
-                params=params,
-                timeout=REQUEST_TIMEOUT_SECONDS,
-            )
-            response.raise_for_status()
-            payload = response.json()
-            break
-        except requests.RequestException as exc:
-            last_error = exc
-            logger.warning(
-                "Open-Meteo request attempt %d/%d failed for %s: %s",
-                attempt,
-                MAX_ATTEMPTS,
-                location,
-                exc,
-            )
-            if attempt < MAX_ATTEMPTS:
-                time.sleep(RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
-    else:
-        raise RuntimeError(
-            f"Open-Meteo download failed for {location!r} after "
-            f"{MAX_ATTEMPTS} attempts: {last_error}"
-        ) from last_error
-
-    return _parse_archive_response(payload, location, variables)
+    payload = get_json_with_retries(ARCHIVE_URL, params, location)
+    return parse_hourly_response(payload, location, variables)
 
 
-def _parse_archive_response(
+def parse_hourly_response(
     payload: dict, location: str, variables: Sequence[str]
 ) -> pd.DataFrame:
-    """Parse an Open-Meteo archive JSON payload into the weather schema.
+    """Parse an Open-Meteo hourly JSON payload into the weather schema.
+
+    The archive and the forecast endpoints answer in the same shape.
 
     Args:
         payload: Decoded JSON response body.

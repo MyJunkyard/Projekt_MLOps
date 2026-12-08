@@ -11,6 +11,9 @@ Usage: ``python -m src <command>`` with one of:
 - ``promote``   — challenger → champion promotion gate (src.training.promote)
 - ``monitor``   — input-drift report for the champion (src.monitoring.main);
                   exits with code 2 on severe drift
+- ``store fetch`` — fetch ENTSO-E actuals and Open-Meteo forecast vintages
+                  into the information store (src.store.main); exits with
+                  code 4 when a request group failed
 
 A global ``--config PATH`` (before the command) selects the config file
 for every stage — e.g. an experiment config under ``configs/`` — without
@@ -31,6 +34,7 @@ from src.evaluation.report import main as report_main
 from src.features.main import main as featurise_main
 from src.ingestion.main import main as ingest_main
 from src.monitoring.main import main as monitor_main
+from src.store.main import fetch_main as store_fetch_main
 from src.training.main import main as train_main
 from src.training.promote import main as promote_main
 
@@ -142,11 +146,37 @@ def build_parser() -> argparse.ArgumentParser:
         "(default: serving.default_model_type).",
     )
 
+    store_parser = subparsers.add_parser(
+        "store", help="Information store of the day-ahead forecast inputs."
+    )
+    store_commands = store_parser.add_subparsers(dest="store_command", required=True)
+    fetch_parser = store_commands.add_parser(
+        "fetch",
+        help="Fetch ENTSO-E actuals and Open-Meteo forecast vintages "
+        "(both unless one is named).",
+    )
+    fetch_parser.add_argument(
+        "--actuals", action="store_true", help="Fetch the ENTSO-E actuals."
+    )
+    fetch_parser.add_argument(
+        "--weather", action="store_true", help="Fetch the weather vintages."
+    )
+    fetch_parser.add_argument(
+        "--days",
+        type=int,
+        default=None,
+        help="Only the last N days (availability probe) instead of the "
+        "feature lookback.",
+    )
+
     return parser
 
 
 #: Exit code of ``monitor`` when a family's out-of-range share reaches the threshold.
 DRIFT_EXIT_CODE = 2
+
+#: Exit code of ``store fetch`` when a request group failed.
+FETCH_FAILED_EXIT_CODE = 4
 
 
 COMMANDS = {
@@ -163,10 +193,11 @@ COMMANDS = {
 def main(argv: list[str] | None = None) -> None:
     """Parse the command line and dispatch to the selected stage's entry point.
 
-    ``evaluate``, ``report``, ``promote`` and ``monitor`` take options,
-    passed through as keywords (or ``argv``) so the other stages keep their
-    zero-arg signatures. ``monitor`` exits with :data:`DRIFT_EXIT_CODE` when
-    its result failed.
+    ``evaluate``, ``report``, ``promote``, ``monitor`` and ``store fetch``
+    take options, passed through as keywords (or ``argv``) so the other
+    stages keep their zero-arg signatures. ``monitor`` exits with
+    :data:`DRIFT_EXIT_CODE` when its result failed, ``store fetch`` with
+    :data:`FETCH_FAILED_EXIT_CODE` when a request group failed.
 
     Args:
         argv: Arguments to parse (default: ``sys.argv[1:]``).
@@ -185,6 +216,15 @@ def main(argv: list[str] | None = None) -> None:
         result = monitor_main(run_id=args.run_id, model_type=args.model_type)
         if result.failed:
             sys.exit(DRIFT_EXIT_CODE)
+    elif args.command == "store":
+        both = not (args.actuals or args.weather)
+        summary = store_fetch_main(
+            actuals=args.actuals or both,
+            weather=args.weather or both,
+            days=args.days,
+        )
+        if summary.failed:
+            sys.exit(FETCH_FAILED_EXIT_CODE)
     elif args.command == "report":
         report_main(
             argv=[

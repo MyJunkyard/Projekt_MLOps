@@ -1172,6 +1172,39 @@ class ServingValidationConfig(_Strict):
         return value
 
 
+#: Most days after today the Open-Meteo forecast API returns (it serves 16
+#: days counting today).
+MAX_WEATHER_FORECAST_DAYS = 15
+
+#: Longest usable ``past_days`` of the Open-Meteo forecast API. The API
+#: accepts 92, but values older than about 70 days come back null.
+MAX_WEATHER_PAST_DAYS = 70
+
+
+class ServingForecastConfig(_Strict):
+    """``serving.forecast`` — inputs of the day-ahead ``/forecast`` endpoint.
+
+    ``store_dir`` is the information store: every actual and forecast the
+    server fetches, keyed by the hour it describes and the time it was
+    learned (``src.store``). ``python -m src store fetch`` fills it with the
+    ENTSO-E actuals of the feature lookback and the Open-Meteo forecast API's
+    recent past (``weather_past_days``, ``null`` = derived from the lookback)
+    plus ``weather_forecast_days`` days ahead (collected, not yet model
+    inputs). ``max_stale_hours`` bounds how far a late ENTSO-E series may be
+    behind its cutoff before ``/forecast`` refuses (it also widens the fetch
+    lookback).
+    """
+
+    store_dir: str = "data/store/"
+    weather_past_days: Annotated[
+        int, Field(ge=1, le=MAX_WEATHER_PAST_DAYS)
+    ] | None = None
+    weather_forecast_days: Annotated[
+        int, Field(ge=0, le=MAX_WEATHER_FORECAST_DAYS)
+    ] = 2
+    max_stale_hours: NonNegativeInt = 6
+
+
 class ServingConfig(_Strict):
     """``serving`` — HTTP API settings and request-validation policy."""
 
@@ -1179,6 +1212,7 @@ class ServingConfig(_Strict):
     default_model_type: str = "xgboost"
     model_alias: str = "champion"
     validation: ServingValidationConfig = ServingValidationConfig()
+    forecast: ServingForecastConfig = ServingForecastConfig()
 
 
 class MonitoringConfig(_Strict):

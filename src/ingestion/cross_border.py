@@ -82,6 +82,51 @@ def _flow_query(
     return query
 
 
+def download_flow_direction(
+    entsoe: EntsoeConfig,
+    origin: str,
+    target: str,
+    start: pd.Timestamp | None = None,
+    end: pd.Timestamp | None = None,
+) -> pd.DataFrame:
+    """Download one direction of a physical flow at its native resolution.
+
+    Unlike :func:`download_cross_border_flows`, nothing is averaged or
+    netted: the information store decides when an hour is complete.
+
+    Args:
+        entsoe: ``EntsoeConfig`` (bidding zone = the query bounds' timezone).
+        origin: Exporting area code.
+        target: Importing area code.
+        start: Range start (defaults to the ingest window start).
+        end: Range end, inclusive (defaults to the ingest window end).
+
+    Returns:
+        A one-column frame indexed by tz-aware UTC timestamps (empty when
+        ENTSO-E has no data in the range).
+
+    Raises:
+        InvalidBiddingZoneError: If an area code is unknown.
+        MissingApiKeyError: If no key is configured.
+        ValueError: If a query fails.
+    """
+    bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
+    origin = _resolve_bidding_zone(origin)
+    target = _resolve_bidding_zone(target)
+    client = EntsoeClient(api_key=_require_api_key())
+    area_tz = _resolve_area_tz(bidding_zone)
+    start, end = query_bounds_for(entsoe, start, end, area_tz)
+    return query_in_year_chunks(
+        _flow_query(client, origin, target),
+        start,
+        end,
+        area_tz,
+        "cross-border flow",
+        f"{origin}->{target}",
+        skip_empty_chunks=True,
+    )
+
+
 def download_cross_border_flows(
     entsoe: EntsoeConfig,
     neighbours: Sequence[str],

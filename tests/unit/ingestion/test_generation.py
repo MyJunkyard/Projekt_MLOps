@@ -56,6 +56,15 @@ def _entsoe_cfg(tmp_start="2024-01-01") -> EntsoeConfig:
 
 
 class TestMapGenerationSources:
+    def test_require_all_needs_every_matching_column(self):
+        """Negative: with require_all a missing production type voids the hour."""
+        frame = _psr_frame(2)
+        frame.loc[frame.index[1], "Wind Offshore"] = np.nan
+        strict = map_generation_sources(frame, ["wind"], require_all=True)
+        lenient = map_generation_sources(frame, ["wind"])
+        assert np.isnan(strict["wind_mw"].iloc[1])
+        assert lenient["wind_mw"].iloc[1] == frame["Wind Onshore"].iloc[1]
+
     def test_maps_all_sources(self):
         mapped = map_generation_sources(_psr_frame(), _SOURCES)
         # Column order follows the requested source order
