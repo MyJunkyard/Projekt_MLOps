@@ -42,8 +42,8 @@ classifiers = [
 # --- Production dependencies ---
 # Packages required to run the MLOps pipeline and serve the API in production.
 dependencies = [
-    "pandas>=2.0,<3",
-    "numpy>=1.24,<3",
+    "pandas>=3.0,<4",
+    "numpy>=2.3.3,<3",
     "pyarrow>=14",
     "pyyaml>=6.0",
     "scikit-learn>=1.3,<2",

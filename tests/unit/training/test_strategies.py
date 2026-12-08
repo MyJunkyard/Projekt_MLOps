@@ -207,9 +207,8 @@ class TestBaselinesMultiStep:
         preds = persistence_call.kwargs["predictions"]
         assert len(preds) == 48 * len(val)
         history = bundle.history
-        for origin_date, group in zip(
-            val.origin_dates, np.split(preds, len(val)), strict=True
-        ):
+        groups = [preds.iloc[i * 48 : (i + 1) * 48] for i in range(len(val))]
+        for origin_date, group in zip(val.origin_dates, groups, strict=True):
             previous = pd.Timestamp(origin_date) - pd.Timedelta(days=1)
             expected = [history.loc[(previous, s)] for s in group["slot"]]
             np.testing.assert_allclose(group["y_pred"], expected)

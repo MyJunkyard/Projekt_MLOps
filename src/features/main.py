@@ -889,6 +889,8 @@ def build_features(
             row is dropped as NaN.
     """
     raw = df.sort_values("timestamp").reset_index(drop=True)
+    # The output contract is ns; pandas infers us for frames built from strings.
+    raw["timestamp"] = raw["timestamp"].dt.as_unit("ns")
     declared = _base_specs(raw, target_col, features.external)
     resolution = temporal.resolution if temporal is not None else "hourly"
 
