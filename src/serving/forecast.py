@@ -1,7 +1,8 @@
 """serving/forecast.py — The day-ahead forecast of one delivery day.
 
-``python -m src forecast --date D`` (and, in WS4 step 7, ``POST /forecast``)
-runs one forecast end to end:
+``python -m src forecast --date D`` runs one forecast end to end; the API's
+``POST /forecast`` runs steps 2–6 on a saved snapshot
+(:func:`forecast_snapshot`):
 
 1. **Inputs** — a live snapshot from the information store (after a fresh
    ``store fetch``) or an archive snapshot from the training raw store
@@ -489,6 +490,28 @@ def run_forecast(
     else:
         snapshot = build_archive_snapshot(cfg, served.run_cfg, day)
     save_snapshot(snapshot, forecast.inputs_dir)
+    return forecast_snapshot(cfg, served, snapshot)
+
+
+def forecast_snapshot(
+    cfg: PipelineConfig, served: ServedModel, snapshot: InputSnapshot
+) -> ForecastResult:
+    """Coverage → forecast → log, on an input snapshot.
+
+    Args:
+        cfg: Server config (``serving.forecast``).
+        served: The model.
+        snapshot: The inputs of ``snapshot.delivery_date``.
+
+    Returns:
+        The :class:`ForecastResult` (also written to the log).
+
+    Raises:
+        UnservableModelError: For a model outside the served scope.
+        MissingInputsError: If the inputs do not cover the model's needs.
+    """
+    check_servable(served)
+    forecast = cfg.serving.forecast
     coverage = check_coverage(
         snapshot,
         served.run_cfg,

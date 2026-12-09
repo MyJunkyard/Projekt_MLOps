@@ -1,10 +1,10 @@
 """Pure validation helpers for the serving boundary.
 
 The model-specific feature contract comes from the champion run's
-``features_schema.json`` MLflow artifact.  Validation remains usable when
-that optional metadata is unavailable: name validation is then skipped,
-while request shape, row limits, finite values, and configured ranges are
-still enforced.
+``features_schema.json`` MLflow artifact (``serving.registry.ServedModel``
+carries its feature columns). Without expected names, name validation is
+skipped while request shape, row limits, finite values, and configured
+ranges are still enforced.
 """
 
 from __future__ import annotations
@@ -14,13 +14,9 @@ import math
 from collections.abc import Mapping, Sequence
 from datetime import datetime
 from numbers import Real
-from pathlib import Path
 from typing import Any
 
 import pandas as pd
-
-from src.common.schema import FeatureSchema
-from src.common.schema_artifact import read_feature_schema
 
 MODULE_LOGGER_NAME = "src.serving.validation"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -28,45 +24,6 @@ logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 class PredictionInputError(ValueError):
     """Raised when prediction rows violate the serving contract."""
-
-
-def load_feature_schema(
-    run_id: str, artifact_root: str | Path | None = None
-) -> FeatureSchema | None:
-    """Load the feature schema attached to a training run (non-fatal).
-
-    Delegates to :func:`src.common.schema_artifact.read_feature_schema` — the
-    single reader of ``config/features_schema.json`` (the run's resolved
-    subset schema) — and adds serving's policy on top:
-    metadata problems never prevent API startup, so every failure (absent,
-    corrupt, unreachable) degrades to ``None`` with a warning and name
-    validation is skipped.
-
-    Args:
-        run_id: MLflow run that produced the registered model version.
-        artifact_root: Optional local directory containing
-            ``config/features_schema.json`` (tests / offline deployments).
-
-    Returns:
-        Parsed schema, or ``None`` after a warning.
-    """
-    try:
-        schema = read_feature_schema(run_id, artifact_root=artifact_root)
-    except Exception as exc:  # noqa: BLE001 - metadata must never stop startup
-        logger.warning(
-            "could not load feature schema for run %s: %s; "
-            "serving will skip feature-name validation",
-            run_id,
-            exc,
-        )
-        return None
-    if schema is None:
-        logger.warning(
-            "no feature schema for run %s; serving will skip feature-name "
-            "validation",
-            run_id,
-        )
-    return schema
 
 
 def _is_finite_number(value: Any) -> bool:

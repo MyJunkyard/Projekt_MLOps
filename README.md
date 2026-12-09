@@ -145,15 +145,17 @@ Expected response when a model is registered (one entry per
 `mlflow.supported_model_types`):
 
 ```json
-{"status": "ok", "models": {"xgboost": {"loaded": true, "version": "1"}, "...": {}}}
+{"status": "ok", "models": {"xgboost": {"loaded": true, "version": "32",
+  "run_id": "...", "strategy": "shared",
+  "predict": "servable", "forecast": "servable"}, "...": {}}}
 ```
 
 If no model is registered yet, the API starts in degraded mode
-(`"status": "degraded"`, `"loaded": false`). A champion the API cannot serve
-yet is listed with an `"unsupported"` reason instead of being loaded:
-sequence models (LSTM, TFT — they need a history window per request) and
-multi-output models (the `direct` strategy's ensemble). Requests for them
-return HTTP 400; serving them is Stage-5 work (`docs/bugfix_tft_plan.md`).
+(`"status": "degraded"`, `"loaded": false`). `predict` / `forecast` give,
+per endpoint, either `"servable"` or why the champion is refused there:
+multi-output models (the `direct` strategy) are served by `/forecast` only;
+sequence models (LSTM, TFT) by neither yet (Stage 5,
+`docs/bugfix_tft_plan.md`). Refused requests return HTTP 400.
 
 **Rebuilding images after Dockerfile changes:**
 
@@ -187,10 +189,27 @@ Once a model is trained and registered (see below), the API at **http://localhos
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/health` | Health check — confirms model is loaded and shows version |
+| GET | `/health` | Health check — per model: version, strategy, which endpoints serve it |
+| POST | `/forecast` | Day-ahead prices of one delivery day (default tomorrow) from its saved input snapshot |
 | POST | `/predict` | Send feature vectors, receive price predictions |
+| POST | `/admin/reload` | Reload the champions after `python -m src promote` |
 | GET | `/docs` | Interactive Swagger UI (auto-generated) |
 | GET | `/redoc` | Alternative API documentation (ReDoc) |
+
+**Example forecast request:** the API computes the forecast from the
+day's input snapshot, which `python -m src forecast --date D` (live inputs,
+run before the 12:00 gate closure) or `... --inputs archive` (backfills)
+writes under `data/serving/inputs/`; without it the answer is HTTP 503
+naming that command.
+
+```bash
+curl -X POST http://localhost:8000/forecast   -H "Content-Type: application/json" -d '{"delivery_date": "2026-12-10"}'
+```
+
+The response lists one point per market hour (23/24/25 on DST days) with the
+model version and the inputs it used (`builder`, `decision_time`, and the
+`stale_hours` of inputs that were late and featurised at their last known
+hour).
 
 **Example prediction request:**
 

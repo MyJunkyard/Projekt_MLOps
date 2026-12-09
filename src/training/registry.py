@@ -362,7 +362,7 @@ def log_to_mlflow(
             # Log straight to the canonical artifact path. log_text(...,
             # artifact_file=...) writes to the exact relative path (no basename
             # suffixing), so this lands at config/features_schema.json - the fixed
-            # path read_feature_schema (and serving's load_feature_schema) always
+            # path read_feature_schema always
             # looks up. No temp file is needed: unlike log_artifact, which needs a
             # real local file to copy and appends its basename, log_text takes a
             # destination path.

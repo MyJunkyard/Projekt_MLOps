@@ -1,9 +1,10 @@
-"""Synthetic day-ahead inputs shared by the serving tests.
+"""Synthetic day-ahead inputs and models shared by the serving tests.
 
-A raw store of hourly prices and load plus one weather location, and a
-config whose enabled leaves read all three, so the input snapshot, the
-coverage check and the forecast path can be tested without the network or
-the real data.
+A raw store of hourly prices and load plus one weather location, a config
+whose enabled leaves read all three, and deterministic linear stand-in models
+reading every feature, so the input snapshot, the coverage check, the
+forecast path and the API can be tested without the network, MLflow or the
+real data.
 """
 
 from pathlib import Path
@@ -11,9 +12,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.common.schema import FeatureSchema
 from src.config.models import PipelineConfig
+from src.features.main import build_features
 from src.ingestion.weather.cache import _weather_cache
 from src.ingestion.weather.openmeteo import SOURCE_OPEN_METEO
+from src.serving.registry import ServedModel
+from src.training.ensemble import DirectEnsemble
+from src.training.horizon import HORIZON_STEP_COL
 
 TZ = "Europe/Warsaw"
 START = pd.Timestamp("2024-01-01 00:00", tz="UTC")
@@ -108,3 +114,67 @@ def write_raw_store(raw_dir: Path) -> Path:
         window=(START, END),
     )
     return raw_dir
+
+
+class Linear:
+    """A fixed linear model over named columns (plus an offset)."""
+
+    def __init__(self, columns: list[str], offset: float = 0.0) -> None:
+        self.columns = list(columns)
+        self.weights = np.linspace(0.001, 0.01, len(self.columns))
+        self.offset = offset
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        values = X[self.columns].to_numpy(dtype=float)
+        return values @ self.weights + self.offset
+
+
+def run_config(cfg: PipelineConfig, strategy: str, horizon: int) -> PipelineConfig:
+    """``cfg`` trained with ``strategy`` and ``horizon``."""
+    return cfg.model_copy(
+        update={
+            "temporal": cfg.temporal.model_copy(
+                update={"strategy": strategy, "horizon": horizon}
+            )
+        }
+    )
+
+
+def full_features(run_cfg: PipelineConfig) -> tuple[pd.DataFrame, FeatureSchema]:
+    """The features of the whole synthetic history (what evaluate reads)."""
+    return build_features(
+        raw_frame(),
+        run_cfg.features,
+        run_cfg.data.target_col,
+        temporal=run_cfg.temporal,
+        weather={"warsaw": weather_frame()},
+        drop_na=False,
+        tz=TZ,
+    )
+
+
+def served_model(
+    tmp_path: Path, strategy: str = "shared", horizon: int = 24
+) -> ServedModel:
+    """A served linear model of ``strategy`` over the synthetic features."""
+    run_cfg = run_config(serving_config(tmp_path), strategy, horizon)
+    _, schema = full_features(run_cfg)
+    base = schema.feature_names()
+    if strategy == "shared":
+        feature_cols = [*base, HORIZON_STEP_COL]
+        model = Linear(feature_cols)
+    elif strategy == "direct":
+        feature_cols = base
+        model = DirectEnsemble([Linear(base, offset=h) for h in range(horizon)])
+    else:
+        feature_cols = base
+        model = Linear(base)
+    return ServedModel(
+        model_type="xgboost",
+        version="7",
+        run_id="run-1",
+        model=model,
+        run_cfg=run_cfg,
+        schema=schema.subset(base),
+        feature_cols=feature_cols,
+    )
