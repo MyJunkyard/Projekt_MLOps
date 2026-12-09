@@ -11,9 +11,10 @@ Usage: ``python -m src <command>`` with one of:
 - ``promote``   — challenger → champion promotion gate (src.training.promote)
 - ``monitor``   — input-drift report for the champion (src.monitoring.main);
                   exits with code 2 on severe drift
-- ``store fetch`` — fetch ENTSO-E actuals and Open-Meteo forecast vintages
-                  into the information store (src.store.main); exits with
-                  code 4 when a request group failed
+- ``store fetch`` — fetch ENTSO-E actuals, Open-Meteo forecast vintages and
+                  ENTSO-E day-ahead forecasts into the information store
+                  (src.store.main); exits with code 4 when a request group
+                  failed
 - ``forecast``  — day-ahead forecast of one delivery day by the champion
                   (src.serving.forecast); exits with code 3 when its inputs
                   are incomplete
@@ -157,14 +158,19 @@ def build_parser() -> argparse.ArgumentParser:
     store_commands = store_parser.add_subparsers(dest="store_command", required=True)
     fetch_parser = store_commands.add_parser(
         "fetch",
-        help="Fetch ENTSO-E actuals and Open-Meteo forecast vintages "
-        "(both unless one is named).",
+        help="Fetch ENTSO-E actuals, Open-Meteo forecast vintages and ENTSO-E "
+        "day-ahead forecasts (all unless some are named).",
     )
     fetch_parser.add_argument(
         "--actuals", action="store_true", help="Fetch the ENTSO-E actuals."
     )
     fetch_parser.add_argument(
         "--weather", action="store_true", help="Fetch the weather vintages."
+    )
+    fetch_parser.add_argument(
+        "--forecasts",
+        action="store_true",
+        help="Fetch the ENTSO-E day-ahead load and wind/solar forecasts.",
     )
     fetch_parser.add_argument(
         "--days",
@@ -266,10 +272,11 @@ def main(argv: list[str] | None = None) -> None:
             sys.stderr.write(f"{exc}\n")
             sys.exit(FORECAST_INPUTS_EXIT_CODE)
     elif args.command == "store":
-        both = not (args.actuals or args.weather)
+        every = not (args.actuals or args.weather or args.forecasts)
         summary = store_fetch_main(
-            actuals=args.actuals or both,
-            weather=args.weather or both,
+            actuals=args.actuals or every,
+            weather=args.weather or every,
+            forecasts=args.forecasts or every,
             days=args.days,
         )
         if summary.failed:

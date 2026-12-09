@@ -292,7 +292,8 @@ serving:
     log_dir: data/serving/forecasts/  # served forecasts, one parquet per delivery day
     weather_past_days: null       # forecast-API recent past; null = from the feature lookback (<= 70)
     weather_forecast_days: 2      # days after today collected per fetch (0..15; stored, not model inputs yet)
-    max_stale_hours: 6            # an ENTSO-E series may end this far before its cutoff
+    max_stale_hours: 6            # an observed series (ENTSO-E, weather) may end this far before its cutoff
+    collect_entsoe_forecasts: true  # store fetch also collects ENTSO-E day-ahead load + wind/solar forecasts
 
 monitoring:
   # Input-drift report (`make monitor`): Evidently HTML + MLflow metrics.

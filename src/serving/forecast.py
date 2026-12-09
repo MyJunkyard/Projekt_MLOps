@@ -461,8 +461,8 @@ def run_forecast(
         delivery_date: ``D``.
         inputs: ``live`` (information store) or ``archive`` (training raw
             store).
-        fetch: With live inputs, run ``store fetch`` first (a failing request
-            group is logged; coverage then decides).
+        fetch: With live inputs, fetch the model's inputs into the store
+            first (a failing request group is logged; coverage then decides).
         decision_time: Live inputs as of this time (default now, capped at
             ``D``'s origin).
         store: The information store (default ``serving.forecast.store_dir``).
@@ -480,7 +480,8 @@ def run_forecast(
     if inputs == "live":
         store = store or InformationStore(forecast.store_dir)
         if fetch:
-            summary = run_fetch(cfg, store, fetch_groups(cfg))
+            # The model inputs only: the ENTSO-E forecasts are not features yet.
+            summary = run_fetch(cfg, store, fetch_groups(cfg, forecasts=False))
             if summary.failed:
                 logger.warning(
                     "store fetch had failed groups: %s",

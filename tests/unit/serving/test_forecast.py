@@ -334,6 +334,8 @@ class TestRunForecast:
             fetch.return_value.log = pd.DataFrame({"status": ["error"], "group": ["x"]})
             run_forecast(cfg, served, D, inputs="live")
         fetch.assert_called_once()
+        groups = [g.name for g in fetch.call_args.args[2]]
+        assert not any(name.startswith("forecast:") for name in groups)
 
 
 class TestTomorrow:

@@ -100,6 +100,8 @@ class TestFetchWindow:
         assert window.end == pd.Timestamp("2026-12-09 22:00Z")
         assert window.start < NOW - pd.Timedelta(days=1)
         assert window.weather_past_days >= 1
+        # ENTSO-E forecasts from the start of today (local) = 23:00 UTC before.
+        assert window.forecast_start == pd.Timestamp("2026-12-07 23:00Z")
 
     def test_days_override(self, sample_config):
         """Positive: the probe asks for the last N days only."""
@@ -136,7 +138,27 @@ class TestFetchGroups:
         assert "generation" in names
         assert {"cross_border:CZ", "cross_border:SK"} <= set(names)
         assert {"weather:warsaw", "weather:gdansk"} <= set(names)
-        assert [g.name for g in fetch_groups(cfg, weather=False)] == names[:4]
+        assert names[-2:] == ["forecast:load", "forecast:wind_solar"]
+        assert [
+            g.name for g in fetch_groups(cfg, weather=False, forecasts=False)
+        ] == names[:4]
+
+    def test_entsoe_forecasts_are_forecast_kind(self, sample_config):
+        """Positive: the forecasts are stored as vintages, never as actuals."""
+        groups = {g.name: g for g in fetch_groups(sample_config)}
+        for name in ("forecast:load", "forecast:wind_solar"):
+            assert (groups[name].kind, groups[name].source) == (
+                KIND_FORECAST,
+                "entsoe",
+            )
+
+    def test_entsoe_forecasts_can_be_left_out(self, sample_config):
+        """Negative: --forecasts off, or collection disabled in the config."""
+        names = [g.name for g in fetch_groups(sample_config, forecasts=False)]
+        assert not any(name.startswith("forecast:") for name in names)
+        sample_config.serving.forecast.collect_entsoe_forecasts = False
+        names = [g.name for g in fetch_groups(sample_config)]
+        assert not any(name.startswith("forecast:") for name in names)
 
     def test_disabled_leaves_have_no_groups(self, sample_config):
         """Negative: no weather group without weather.level."""
@@ -319,3 +341,40 @@ class TestDownloadGroups:
         ):
             frame = group.download(fetch_window(cfg, NOW))
         assert frame.set_index("timestamp")["wind_mw"].dropna().tolist() == [11.0]
+
+    def test_load_forecast_group_keeps_complete_hours(self, sample_config):
+        """Positive: quarter-hourly forecast -> hourly means of complete hours."""
+        index = pd.date_range("2026-12-08 23:00", periods=6, freq="15min", tz="UTC")
+        raw = pd.DataFrame({"load_mw": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]}, index=index)
+        group = [g for g in fetch_groups(sample_config) if g.name == "forecast:load"]
+        window = fetch_window(sample_config, NOW)
+        with mock.patch.object(
+            store_fetch, "download_load_forecast", return_value=raw
+        ) as download:
+            frame = group[0].download(window)
+        download.assert_called_once_with(
+            sample_config.data.entsoe, window.forecast_start, window.end
+        )
+        assert frame["load_mw"].tolist() == [2.5]
+
+    def test_wind_solar_forecast_group_maps_sources(self, sample_config):
+        """Positive: wind = onshore + offshore, an hour missing one type dropped."""
+        index = pd.date_range("2026-12-08 23:00", periods=2, freq="h", tz="UTC")
+        psr = pd.DataFrame(
+            {
+                "Solar": [0.0, 5.0],
+                "Wind Onshore": [10.0, 20.0],
+                "Wind Offshore": [1.0, np.nan],
+            },
+            index=index,
+        )
+        group = [
+            g for g in fetch_groups(sample_config) if g.name == "forecast:wind_solar"
+        ]
+        with mock.patch.object(
+            store_fetch, "download_wind_solar_forecast", return_value=psr
+        ):
+            frame = group[0].download(fetch_window(sample_config, NOW))
+        frame = frame.set_index("timestamp")
+        assert frame["wind_mw"].dropna().tolist() == [11.0]
+        assert frame["solar_mw"].tolist() == [0.0, 5.0]

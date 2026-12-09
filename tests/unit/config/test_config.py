@@ -979,6 +979,7 @@ class TestServingForecastConfig:
         assert forecast.weather_past_days is None
         assert forecast.weather_forecast_days == 2
         assert forecast.max_stale_hours == 6
+        assert forecast.collect_entsoe_forecasts is True
 
     def test_custom_values(self):
         """Positive: every key is configurable from YAML."""

@@ -16,8 +16,13 @@ of ``features.external.generation`` → ``{source}_mw_lag{L}h``) before they
 can become model features; the
 raw current-hour values never reach the feature superset.
 
-TODO: download the ENTSO-E day-ahead generation *forecast* as an alternative
-to the lagged actuals, for a like-for-like comparison (EXP-005).
+The day-ahead load forecast (article 6.1.B) and wind/solar forecast
+(14.1.D) are downloaded by :func:`download_load_forecast` and
+:func:`download_wind_solar_forecast` for the information store
+(``src.store``), which collects them as vintages.
+
+TODO: Stage 5 - day-ahead forecast features (load, wind/solar) trained on the
+collected vintages, as an alternative to the lagged actuals (EXP-005).
 """
 
 import logging
@@ -855,6 +860,99 @@ def download_generation_psr(
         end,
         area_tz,
         "generation",
+        bidding_zone,
+    )
+
+
+def download_load_forecast(
+    entsoe: EntsoeConfig, start: pd.Timestamp, end: pd.Timestamp
+) -> pd.DataFrame:
+    """Download the day-ahead total load forecast (6.1.B) at its native resolution.
+
+    The platform returns only the latest version of a forecast; the caller's
+    fetch time is its vintage.
+
+    Args:
+        entsoe: ``EntsoeConfig`` with ``bidding_zone``.
+        start: Range start (tz-aware).
+        end: Range end, inclusive (tz-aware).
+
+    Returns:
+        A frame indexed by tz-aware UTC timestamps with one ``load_mw``
+        column (hourly or quarter-hourly, as published).
+
+    Raises:
+        InvalidBiddingZoneError: If ``bidding_zone`` is not a known ENTSO-E
+            Area code (raised before any network I/O).
+        MissingApiKeyError: If no key is configured.
+        ValueError: If the query fails or returns no data.
+    """
+    bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
+    api_key = _require_api_key()
+    area_tz = _resolve_area_tz(bidding_zone)
+    start, end = _entsoe_query_bounds(start, end, area_tz)
+    client = EntsoeClient(api_key=api_key)
+    logger.info(
+        "Downloading ENTSO-E day-ahead load forecast for '%s' from %s to %s",
+        bidding_zone,
+        start,
+        end,
+    )
+    forecast = query_in_year_chunks(
+        lambda a, b: client.query_load_forecast(bidding_zone, start=a, end=b),
+        start,
+        end,
+        area_tz,
+        "load forecast",
+        bidding_zone,
+    )
+    return pd.DataFrame(
+        {LOAD_COLUMN: _normalize_load_series(forecast).to_numpy(dtype=float)},
+        index=forecast.index,
+    )
+
+
+def download_wind_solar_forecast(
+    entsoe: EntsoeConfig, start: pd.Timestamp, end: pd.Timestamp
+) -> pd.DataFrame:
+    """Download the day-ahead wind and solar forecast (14.1.D) per production type.
+
+    The platform returns only the latest version of a forecast; the caller's
+    fetch time is its vintage.
+
+    Args:
+        entsoe: ``EntsoeConfig`` with ``bidding_zone``.
+        start: Range start (tz-aware).
+        end: Range end, inclusive (tz-aware).
+
+    Returns:
+        entsoe-py's per-PSR-type frame (``Solar``, ``Wind Onshore``, …)
+        indexed by tz-aware UTC timestamps, unmapped
+        (:func:`map_generation_sources` maps it).
+
+    Raises:
+        InvalidBiddingZoneError: If ``bidding_zone`` is not a known ENTSO-E
+            Area code (raised before any network I/O).
+        MissingApiKeyError: If no key is configured.
+        ValueError: If the query fails or returns no data.
+    """
+    bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
+    api_key = _require_api_key()
+    area_tz = _resolve_area_tz(bidding_zone)
+    start, end = _entsoe_query_bounds(start, end, area_tz)
+    client = EntsoeClient(api_key=api_key)
+    logger.info(
+        "Downloading ENTSO-E day-ahead wind/solar forecast for '%s' from %s to %s",
+        bidding_zone,
+        start,
+        end,
+    )
+    return query_in_year_chunks(
+        lambda a, b: client.query_wind_and_solar_forecast(bidding_zone, start=a, end=b),
+        start,
+        end,
+        area_tz,
+        "wind/solar forecast",
         bidding_zone,
     )
 

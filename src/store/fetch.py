@@ -11,6 +11,14 @@ after today:
   the weather features read plus ``serving.forecast.weather_forecast_days``
   ahead. Stored whole as ``forecast`` values of source
   ``openmeteo_forecast``, never as actuals.
+- **ENTSO-E day-ahead forecasts** (with
+  ``serving.forecast.collect_entsoe_forecasts``): the total load forecast
+  (6.1.B) and the wind/solar forecast (14.1.D) from today to the end of the
+  delivery day. Stored whole as ``forecast`` values of source ``entsoe``
+  under the actuals' series names (``load_mw``, ``wind_mw``, ``solar_mw``);
+  the ``kind`` keeps them apart. The platform keeps only the latest version,
+  so each fetch is a vintage. Collected for future features, not model
+  inputs yet.
 
 An hour of an ENTSO-E series is stored only once it is **complete**: all of
 its quarter-hours for quarter-hourly data (:func:`complete_hours`), and every
@@ -20,8 +28,9 @@ statistic of the availability study) honest. Nothing is filled, synthesised
 or dropped as a row: missing values are simply not stored.
 
 Every request group (prices and load, generation, each neighbour's flow,
-each weather location) is fetched and stored on its own, and its outcome is
-written to the fetch log; one failing group does not stop the others.
+each weather location, each ENTSO-E forecast) is fetched and stored on its
+own, and its outcome is written to the fetch log; one failing group does not
+stop the others.
 """
 
 from __future__ import annotations
@@ -42,6 +51,8 @@ from src.ingestion.entsoe import (
     PRICE_COLUMN,
     download_entsoe_data,
     download_generation_psr,
+    download_load_forecast,
+    download_wind_solar_forecast,
     map_generation_sources,
     redact_api_key,
 )
@@ -138,6 +149,8 @@ class FetchWindow:
         start: First UTC hour of the ENTSO-E queries.
         end: Last UTC hour (the end of ``delivery_date``: prices are known a
             day ahead; actuals simply stop at the present).
+        forecast_start: First UTC hour of the ENTSO-E forecast queries (the
+            start of today, local).
         weather_past_days: ``past_days`` of the forecast-API request.
         weather_forecast_days: Days after today of the forecast-API request.
     """
@@ -147,6 +160,7 @@ class FetchWindow:
     end: pd.Timestamp
     weather_past_days: int
     weather_forecast_days: int
+    forecast_start: pd.Timestamp
 
 
 def fetch_window(
@@ -193,6 +207,7 @@ def fetch_window(
         end=end,
         weather_past_days=min(past_days, 70),
         weather_forecast_days=forecast.weather_forecast_days,
+        forecast_start=day_start_utc([delivery - _ONE_DAY], tz)[0],
     )
 
 
@@ -298,16 +313,58 @@ def _weather_group(cfg: PipelineConfig, location: str) -> FetchGroup:
     )
 
 
+#: Generation sources of the ENTSO-E wind/solar forecast.
+FORECAST_SOURCES = ("wind", "solar")
+
+#: Name prefix of the ENTSO-E forecast groups (in the fetch log).
+FORECAST_GROUP_PREFIX = "forecast:"
+
+
+def _load_forecast_group(cfg: PipelineConfig) -> FetchGroup:
+    """The day-ahead total load forecast."""
+
+    def download(window: FetchWindow) -> pd.DataFrame:
+        raw = download_load_forecast(cfg.data.entsoe, window.forecast_start, window.end)
+        return _wide(complete_hours(raw))
+
+    return FetchGroup(
+        f"{FORECAST_GROUP_PREFIX}load", KIND_FORECAST, SOURCE_ENTSOE, download
+    )
+
+
+def _wind_solar_forecast_group(cfg: PipelineConfig) -> FetchGroup:
+    """The day-ahead wind and solar forecast (every production type complete)."""
+
+    def download(window: FetchWindow) -> pd.DataFrame:
+        psr = download_wind_solar_forecast(
+            cfg.data.entsoe, window.forecast_start, window.end
+        )
+        mapped = map_generation_sources(
+            complete_hours(psr), FORECAST_SOURCES, require_all=True
+        )
+        return _wide(mapped)
+
+    return FetchGroup(
+        f"{FORECAST_GROUP_PREFIX}wind_solar", KIND_FORECAST, SOURCE_ENTSOE, download
+    )
+
+
 def fetch_groups(
-    cfg: PipelineConfig, *, actuals: bool = True, weather: bool = True
+    cfg: PipelineConfig,
+    *,
+    actuals: bool = True,
+    weather: bool = True,
+    forecasts: bool = True,
 ) -> list[FetchGroup]:
     """The request groups the config's enabled leaves need.
 
     Args:
         cfg: Pipeline config.
-        actuals: Include the ENTSO-E groups.
+        actuals: Include the ENTSO-E actuals groups.
         weather: Include the weather groups (only when ``weather.level`` is
             enabled).
+        forecasts: Include the ENTSO-E forecast groups (only with
+            ``serving.forecast.collect_entsoe_forecasts``).
 
     Returns:
         The groups, prices first.
@@ -324,6 +381,8 @@ def fetch_groups(
         groups.extend(
             _weather_group(cfg, loc) for loc in cfg.features.weather.locations
         )
+    if forecasts and cfg.serving.forecast.collect_entsoe_forecasts:
+        groups.extend([_load_forecast_group(cfg), _wind_solar_forecast_group(cfg)])
     return groups
 
 

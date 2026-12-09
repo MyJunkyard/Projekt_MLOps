@@ -46,6 +46,7 @@ from src.common.clock import market_tz  # noqa: E402
 from src.config.loader import load_config  # noqa: E402
 from src.ingestion.manifest import SOURCE_ENTSOE  # noqa: E402
 from src.store import KIND_ACTUAL, InformationStore  # noqa: E402
+from src.store.fetch import FORECAST_GROUP_PREFIX  # noqa: E402
 
 #: A check is observed when the probe fetched at most this long before it.
 CHECK_TOLERANCE = pd.Timedelta(minutes=20)
@@ -82,8 +83,12 @@ def _hours(delta: pd.Series) -> pd.Series:
 
 
 def _probe_days(log: pd.DataFrame, tz: str) -> pd.DataFrame:
-    """Fetch times of successful ENTSO-E fetches with their local date."""
-    ok = log[(log["source"] == SOURCE_ENTSOE) & (log["status"] == "ok")]
+    """Fetch times of successful ENTSO-E actuals fetches with their local date."""
+    ok = log[
+        (log["source"] == SOURCE_ENTSOE)
+        & (log["status"] == "ok")
+        & ~log["group"].astype(str).str.startswith(FORECAST_GROUP_PREFIX)
+    ]
     times = pd.DataFrame(
         {"fetch": pd.to_datetime(ok["knowledge_time"], utc=True).drop_duplicates()}
     ).sort_values("fetch")

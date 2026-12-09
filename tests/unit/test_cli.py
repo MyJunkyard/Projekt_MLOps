@@ -97,21 +97,34 @@ class TestMonitorCommand:
 
 
 class TestStoreFetchCommand:
-    """``python -m src store fetch [--actuals] [--weather] [--days N]``."""
+    """``python -m src store fetch`` with its part flags and ``--days``."""
 
-    def test_both_sides_by_default(self):
-        """Positive: no flag fetches actuals and weather; success exits normally."""
+    def test_everything_by_default(self):
+        """Positive: no flag fetches all three; success exits normally."""
         with patch.object(cli, "store_fetch_main") as fetch:
             fetch.return_value.failed = False
             cli.main(["store", "fetch"])
-        fetch.assert_called_once_with(actuals=True, weather=True, days=None)
+        fetch.assert_called_once_with(
+            actuals=True, weather=True, forecasts=True, days=None
+        )
+
+    def test_forecasts_only(self):
+        """Positive: --forecasts collects the ENTSO-E forecasts alone."""
+        with patch.object(cli, "store_fetch_main") as fetch:
+            fetch.return_value.failed = False
+            cli.main(["store", "fetch", "--forecasts"])
+        fetch.assert_called_once_with(
+            actuals=False, weather=False, forecasts=True, days=None
+        )
 
     def test_one_side_and_days(self):
         """Positive: --actuals --days 2 is the availability probe."""
         with patch.object(cli, "store_fetch_main") as fetch:
             fetch.return_value.failed = False
             cli.main(["store", "fetch", "--actuals", "--days", "2"])
-        fetch.assert_called_once_with(actuals=True, weather=False, days=2)
+        fetch.assert_called_once_with(
+            actuals=True, weather=False, forecasts=False, days=2
+        )
 
     def test_failed_group_exits_with_code_4(self):
         """Negative: a failed request group fails the command."""

@@ -1193,8 +1193,11 @@ class ServingForecastConfig(_Strict):
     inputs). ``inputs_dir`` holds the per-delivery-day input snapshots
     (``src.serving.inputs``): the information set a forecast was made from;
     ``log_dir`` the forecasts served from them (``src.serving.forecast``).
-    ``max_stale_hours`` bounds how far a late ENTSO-E series may be behind
-    its cutoff before ``/forecast`` refuses (it also widens the lookback).
+    ``max_stale_hours`` bounds how far a late observed series (an ENTSO-E
+    actual or the weather) may be behind its cutoff before ``/forecast``
+    refuses (it also widens the lookback). ``collect_entsoe_forecasts`` adds
+    the ENTSO-E day-ahead load and wind/solar forecasts to ``store fetch``
+    (collected as vintages, not yet model inputs).
     """
 
     store_dir: str = "data/store/"
@@ -1207,6 +1210,7 @@ class ServingForecastConfig(_Strict):
         int, Field(ge=0, le=MAX_WEATHER_FORECAST_DAYS)
     ] = 2
     max_stale_hours: NonNegativeInt = 6
+    collect_entsoe_forecasts: bool = True
 
 
 class ServingConfig(_Strict):

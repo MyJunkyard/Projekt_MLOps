@@ -96,9 +96,10 @@ monitor: check-config
 	python -m src --config $(CONFIG) monitor $(if $(RUN_ID),--run-id $(RUN_ID)) $(if $(MODEL_TYPE),--model-type $(MODEL_TYPE))
 
 # Information store of the day-ahead forecast inputs (src/store/): ENTSO-E
-# actuals and Open-Meteo forecast vintages into serving.forecast.store_dir.
-# ONLY=actuals|weather fetches one side; DAYS=N only the last N days (the
-# availability probe). Exits 4 when a request group failed.
+# actuals, Open-Meteo forecast vintages and ENTSO-E day-ahead forecasts into
+# serving.forecast.store_dir. ONLY=actuals|weather|forecasts fetches one part;
+# DAYS=N only the last N days (the availability probe). Exits 4 when a
+# request group failed.
 store-fetch: check-config
 	python -m src --config $(CONFIG) store fetch $(if $(ONLY),--$(ONLY)) $(if $(DAYS),--days $(DAYS))
 
