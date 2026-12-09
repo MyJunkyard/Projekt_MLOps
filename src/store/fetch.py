@@ -28,6 +28,7 @@ from __future__ import annotations
 
 import logging
 import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -368,6 +369,43 @@ def _log_entry(
     return entry
 
 
+def _fetch_group(
+    group: FetchGroup,
+    window: FetchWindow,
+    store: InformationStore,
+    clock: Clock,
+    attempts: int,
+    pause_seconds: float,
+) -> tuple[pd.DataFrame, int, pd.Timestamp]:
+    """Download and store one group, retrying a failed download.
+
+    Returns:
+        ``(records, rows written, knowledge time)``.
+
+    Raises:
+        Exception: The last download error after ``attempts`` tries.
+    """
+    for attempt in range(1, max(attempts, 1) + 1):
+        try:
+            frame = group.download(window)
+            break
+        except Exception as exc:  # noqa: BLE001 - retried, then re-raised
+            if attempt >= attempts:
+                raise
+            logger.warning(
+                "store fetch %s attempt %d/%d failed (%s); retrying in %.0f s",
+                group.name,
+                attempt,
+                attempts,
+                redact_api_key(f"{type(exc).__name__}: {exc}"),
+                pause_seconds,
+            )
+            time.sleep(pause_seconds)
+    knowledge_time = as_utc(clock())
+    records = to_records(frame, group.kind, group.source, knowledge_time)
+    return records, store.append(records), knowledge_time
+
+
 def run_fetch(
     cfg: PipelineConfig,
     store: InformationStore,
@@ -375,11 +413,14 @@ def run_fetch(
     *,
     days: int | None = None,
     clock: Clock = utc_now,
+    attempts: int = 2,
+    retry_pause_seconds: float = 10.0,
 ) -> FetchSummary:
     """Download every group, store what is new, and log the outcome.
 
     The ``knowledge_time`` of a group's records is the clock reading right
-    after its download returned.
+    after its download returned. A failing group is retried (ENTSO-E answers
+    transient 5xx, e.g. 599, every few runs); its last error is logged.
 
     Args:
         cfg: Pipeline config.
@@ -387,6 +428,8 @@ def run_fetch(
         groups: Request groups (:func:`fetch_groups`).
         days: Window override (:func:`fetch_window`).
         clock: Current-time source.
+        attempts: Tries per group (>= 1).
+        retry_pause_seconds: Pause before a retry.
 
     Returns:
         The :class:`FetchSummary`.
@@ -405,10 +448,9 @@ def run_fetch(
     entries = []
     for group in groups:
         try:
-            frame = group.download(window)
-            knowledge_time = as_utc(clock())
-            records = to_records(frame, group.kind, group.source, knowledge_time)
-            written = store.append(records)
+            records, written, knowledge_time = _fetch_group(
+                group, window, store, clock, attempts, retry_pause_seconds
+            )
         except Exception as exc:  # noqa: BLE001 - one group must not stop the rest
             message = redact_api_key(f"{type(exc).__name__}: {exc}")
             logger.error("store fetch %s failed: %s", group.name, message)

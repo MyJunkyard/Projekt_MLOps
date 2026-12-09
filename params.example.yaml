@@ -289,6 +289,7 @@ serving:
   forecast:
     store_dir: data/store/
     inputs_dir: data/serving/inputs/  # per-delivery-day input snapshots (live/ and archive/)
+    log_dir: data/serving/forecasts/  # served forecasts, one parquet per delivery day
     weather_past_days: null       # forecast-API recent past; null = from the feature lookback (<= 70)
     weather_forecast_days: 2      # days after today collected per fetch (0..15; stored, not model inputs yet)
     max_stale_hours: 6            # an ENTSO-E series may end this far before its cutoff

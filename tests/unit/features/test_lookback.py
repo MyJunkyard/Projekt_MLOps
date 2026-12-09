@@ -108,8 +108,8 @@ class TestWeatherHistoryHours:
         """Negative: disabled weather needs no history."""
         assert weather_history_hours(_features()) == 0
 
-    def test_staleness_never_widens_the_weather(self):
-        """Negative: the weather reach ignores the ENTSO-E stale shift."""
+    def test_staleness_widens_the_weather_too(self):
+        """Positive: a stale weather leaf is read that much further back."""
         features = _features(
             weather={
                 "level": {
@@ -119,6 +119,6 @@ class TestWeatherHistoryHours:
                 }
             }
         )
-        assert required_history_hours(
-            features, stale_hours=6
-        ) == required_history_hours(features)
+        assert required_history_hours(features, stale_hours=6) == (
+            required_history_hours(features) + 6
+        )

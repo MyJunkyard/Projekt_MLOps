@@ -117,10 +117,12 @@ def _observed_series(
         if weather.derivative.enabled:
             derivative = weather.derivative
             spans.append(_max(derivative.smooth_windows) + _max(derivative.order))
-        # The weather is never stale: the forecast API covers every past hour.
         groups.append(
             _ObservedSeries(
-                weather.availability_lag_hours, 0, spans, weather.level.seasonal
+                weather.availability_lag_hours,
+                stale_hours,
+                spans,
+                weather.level.seasonal,
             )
         )
     return groups
@@ -137,8 +139,8 @@ def required_history_hours(
         features: The feature tree (only enabled leaves count).
         temporal: Resolution (period length of the seasonal lags); hourly when
             ``None``.
-        stale_hours: Extra delay of the ENTSO-E series (the bounded stale shift
-            of the serving path); the weather is never stale.
+        stale_hours: Extra delay of the observed series (the bounded stale
+            shift of the serving path).
 
     Returns:
         The longest reach over the enabled leaves plus :data:`MARGIN_HOURS`.

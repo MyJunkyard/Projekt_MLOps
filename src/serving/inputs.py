@@ -21,10 +21,11 @@ Two builders produce the same snapshot:
   backfills and the parity test against evaluate.
 
 :func:`check_coverage` then compares every series a model needs with its
-cutoff. A late ENTSO-E series within ``serving.forecast.max_stale_hours`` is
-reported as stale (the forecast path featurises its leaf with a longer lag,
-so nothing is invented); a later one, incomplete prices or late weather
-raise :class:`MissingInputsError`, which the API answers with 503.
+cutoff. A late observed series (ENTSO-E actual or weather) within
+``serving.forecast.max_stale_hours`` is reported as stale (the forecast path
+featurises its leaf with a longer lag, so nothing is invented); a later one
+or incomplete prices raise :class:`MissingInputsError`, which the API
+answers with 503.
 
 Snapshots are written to ``serving.forecast.inputs_dir/{builder}/{D}.parquet``
 (series as columns, weather as ``{location}__{variable}``) plus ``{D}.json``
@@ -518,9 +519,11 @@ def check_coverage(
 
     A series is ``k`` hours behind when its newest value is ``k`` hours before
     its cutoff (or the cutoff hour itself is missing and the hours before
-    exist). The price must be complete up to 23:00 of ``D - 1`` and the
-    weather up to its cutoff; an ENTSO-E actual may be up to
-    ``max_stale_hours`` behind (its leaf is then stale by its worst series).
+    exist). The price must be complete up to 23:00 of ``D - 1``. An observed
+    series (ENTSO-E actual or weather) may be up to ``max_stale_hours``
+    behind: its leaf is then stale by its worst series. Before the 12:00
+    origin the weather always is, since a forecast-API hour counts as observed
+    only once it has ended plus the weather lag.
 
     Args:
         snapshot: The input snapshot.
@@ -554,7 +557,7 @@ def check_coverage(
         if hours == 0:
             continue
         last = known.index.max()
-        if cutoff.leaf in (TARGET_LEAF, WEATHER_LEAF) or hours > max_stale_hours:
+        if cutoff.leaf == TARGET_LEAF or hours > max_stale_hours:
             missing[name] = (
                 f"last value {last}, needed {cutoff.cutoff} ({hours} h behind)"
             )

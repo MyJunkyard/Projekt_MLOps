@@ -127,3 +127,39 @@ class TestStoreFetchCommand:
             with pytest.raises(SystemExit):
                 cli.main(["store"])
         fetch.assert_not_called()
+
+
+class TestForecastCommand:
+    """``python -m src forecast`` with its options."""
+
+    def test_defaults(self):
+        """Positive: tomorrow, default type, live inputs with a fetch."""
+        with patch.object(cli, "forecast_main") as forecast:
+            cli.main(["forecast"])
+        forecast.assert_called_once_with(
+            delivery_date=None, model_type=None, inputs="live", fetch=True
+        )
+
+    def test_backfill_flags(self):
+        """Positive: an archive backfill of one day."""
+        with patch.object(cli, "forecast_main") as forecast:
+            argv = ["forecast", "--date", "2026-11-15", "--inputs", "archive"]
+            cli.main([*argv, "--no-fetch"])
+        forecast.assert_called_once_with(
+            delivery_date="2026-11-15", model_type=None, inputs="archive", fetch=False
+        )
+
+    def test_missing_inputs_exit_with_code_3(self):
+        """Negative: incomplete inputs -> retryable exit code."""
+        error = cli.MissingInputsError({"load_mw": "7 h behind"})
+        with patch.object(cli, "forecast_main", side_effect=error):
+            with pytest.raises(SystemExit) as exit_info:
+                cli.main(["forecast"])
+        assert exit_info.value.code == cli.FORECAST_INPUTS_EXIT_CODE == 3
+
+    def test_unknown_inputs_rejected(self):
+        """Negative: only live and archive inputs exist."""
+        with patch.object(cli, "forecast_main") as forecast:
+            with pytest.raises(SystemExit):
+                cli.main(["forecast", "--inputs", "guess"])
+        forecast.assert_not_called()

@@ -173,7 +173,9 @@ class TestRunFetch:
             ),
             _stub_group("ok", KIND_ACTUAL, self._frame([1.0, 2.0])),
         ]
-        summary = run_fetch(sample_config, store, groups, clock=_clock())
+        summary = run_fetch(
+            sample_config, store, groups, clock=_clock(), retry_pause_seconds=0
+        )
         assert summary.failed
         log = store.read_fetch_log().set_index("group")
         assert log.loc["broken", "status"] == "error"
@@ -188,7 +190,9 @@ class TestRunFetch:
             _stub_group("a", KIND_ACTUAL, self._frame([1.0])),
             _stub_group("w", KIND_FORECAST, self._frame([5.0])),
         ]
-        summary = run_fetch(sample_config, store, groups, clock=_clock())
+        summary = run_fetch(
+            sample_config, store, groups, clock=_clock(), retry_pause_seconds=0
+        )
         assert not summary.failed
         times = store.read().groupby("kind")["knowledge_time"].first()
         assert times[KIND_ACTUAL] == NOW + pd.Timedelta(seconds=1)
@@ -208,8 +212,75 @@ class TestRunFetch:
             store,
             [_stub_group("a", KIND_ACTUAL, self._frame([1.0, 2.0]))],
             clock=_clock(NOW + pd.Timedelta(minutes=15)),
+            retry_pause_seconds=0,
         )
         assert summary.log["rows_written"].tolist() == [1]
+
+
+class _Flaky:
+    """A download that fails ``failures`` times, then returns ``frame``."""
+
+    def __init__(self, failures: int, frame: pd.DataFrame) -> None:
+        self.failures, self.frame, self.calls = failures, frame, 0
+
+    def __call__(self, _window):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise ValueError("599 Server Error")
+        return self.frame
+
+
+class TestRetry:
+    """A transient ENTSO-E error is retried once."""
+
+    def _frame(self):
+        hours = pd.date_range("2026-12-08 05:00", periods=2, freq="h", tz="UTC")
+        return pd.DataFrame({"timestamp": hours, "load_mw": [1.0, 2.0]})
+
+    def test_one_failure_then_success(self, sample_config, tmp_path):
+        """Positive: the second attempt stores the data."""
+        flaky = _Flaky(1, self._frame())
+        group = FetchGroup("flows", KIND_ACTUAL, "stub", flaky)
+        summary = run_fetch(
+            sample_config,
+            InformationStore(tmp_path / "store"),
+            [group],
+            clock=_clock(),
+            retry_pause_seconds=0,
+        )
+        assert not summary.failed
+        assert flaky.calls == 2
+        assert summary.log["rows_written"].tolist() == [2]
+
+    def test_persistent_failure_is_logged(self, sample_config, tmp_path):
+        """Negative: after the last attempt the group is an error."""
+        flaky = _Flaky(5, self._frame())
+        group = FetchGroup("flows", KIND_ACTUAL, "stub", flaky)
+        summary = run_fetch(
+            sample_config,
+            InformationStore(tmp_path / "store"),
+            [group],
+            clock=_clock(),
+            attempts=3,
+            retry_pause_seconds=0,
+        )
+        assert summary.failed
+        assert flaky.calls == 3
+        assert "599" in summary.log["error"].iloc[0]
+
+    def test_empty_answer_still_logs_its_knowledge_time(self, sample_config, tmp_path):
+        """Positive: a group with no rows still records when it was fetched."""
+        group = FetchGroup(
+            "empty", KIND_ACTUAL, "stub", lambda _w: pd.DataFrame(columns=["timestamp"])
+        )
+        summary = run_fetch(
+            sample_config,
+            InformationStore(tmp_path / "store"),
+            [group],
+            clock=_clock(),
+            retry_pause_seconds=0,
+        )
+        assert summary.log["knowledge_time"].notna().all()
 
 
 class TestDownloadGroups:

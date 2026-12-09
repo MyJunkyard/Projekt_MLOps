@@ -16,7 +16,7 @@
 # commands.
 # =============================================================================
 
-.PHONY: init ingest featurise train evaluate promote monitor store-fetch report report-dm serve test lint lock all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env check-config check-params
+.PHONY: init ingest featurise train evaluate promote monitor store-fetch forecast report report-dm serve test lint lock all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env check-config check-params
 
 # --- Setup ---
 
@@ -101,6 +101,12 @@ monitor: check-config
 # availability probe). Exits 4 when a request group failed.
 store-fetch: check-config
 	python -m src --config $(CONFIG) store fetch $(if $(ONLY),--$(ONLY)) $(if $(DAYS),--days $(DAYS))
+
+# Day-ahead forecast (src/serving/forecast.py) of DATE (default tomorrow) by
+# the champion of MODEL_TYPE. INPUTS=archive backfills from the training raw
+# store; NO_FETCH=1 uses the store as it is. Exits 3 on incomplete inputs.
+forecast: check-config
+	python -m src --config $(CONFIG) forecast $(if $(DATE),--date $(DATE)) $(if $(MODEL_TYPE),--model-type $(MODEL_TYPE)) $(if $(INPUTS),--inputs $(INPUTS)) $(if $(NO_FETCH),--no-fetch)
 
 # --- Cross-run comparison (WS6): read the tracking store, print a table ---
 

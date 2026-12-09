@@ -14,6 +14,9 @@ Usage: ``python -m src <command>`` with one of:
 - ``store fetch`` — fetch ENTSO-E actuals and Open-Meteo forecast vintages
                   into the information store (src.store.main); exits with
                   code 4 when a request group failed
+- ``forecast``  — day-ahead forecast of one delivery day by the champion
+                  (src.serving.forecast); exits with code 3 when its inputs
+                  are incomplete
 
 A global ``--config PATH`` (before the command) selects the config file
 for every stage — e.g. an experiment config under ``configs/`` — without
@@ -34,6 +37,8 @@ from src.evaluation.report import main as report_main
 from src.features.main import main as featurise_main
 from src.ingestion.main import main as ingest_main
 from src.monitoring.main import main as monitor_main
+from src.serving.forecast import main as forecast_main
+from src.serving.inputs import MissingInputsError
 from src.store.main import fetch_main as store_fetch_main
 from src.training.main import main as train_main
 from src.training.promote import main as promote_main
@@ -169,7 +174,39 @@ def build_parser() -> argparse.ArgumentParser:
         "feature lookback.",
     )
 
+    forecast_parser = subparsers.add_parser(
+        "forecast",
+        help="Day-ahead forecast of one delivery day (exit code 3 on missing inputs).",
+    )
+    forecast_parser.add_argument(
+        "--date",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Delivery day (default: tomorrow, market time).",
+    )
+    forecast_parser.add_argument(
+        "--model-type",
+        default=None,
+        help="Registered model (default: serving.default_model_type).",
+    )
+    forecast_parser.add_argument(
+        "--inputs",
+        choices=["live", "archive"],
+        default="live",
+        help="live: the information store; archive: the training raw store "
+        "(backfills).",
+    )
+    forecast_parser.add_argument(
+        "--no-fetch",
+        action="store_true",
+        help="Live inputs without a store fetch first.",
+    )
+
     return parser
+
+
+#: Exit code of ``forecast`` when its inputs are incomplete (retry later).
+FORECAST_INPUTS_EXIT_CODE = 3
 
 
 #: Exit code of ``monitor`` when a family's out-of-range share reaches the threshold.
@@ -193,11 +230,12 @@ COMMANDS = {
 def main(argv: list[str] | None = None) -> None:
     """Parse the command line and dispatch to the selected stage's entry point.
 
-    ``evaluate``, ``report``, ``promote``, ``monitor`` and ``store fetch``
-    take options, passed through as keywords (or ``argv``) so the other
+    ``evaluate``, ``report``, ``promote``, ``monitor``, ``store fetch`` and
+    ``forecast`` take options, passed through as keywords (or ``argv``) so the other
     stages keep their zero-arg signatures. ``monitor`` exits with
     :data:`DRIFT_EXIT_CODE` when its result failed, ``store fetch`` with
-    :data:`FETCH_FAILED_EXIT_CODE` when a request group failed.
+    :data:`FETCH_FAILED_EXIT_CODE` when a request group failed, ``forecast``
+    with :data:`FORECAST_INPUTS_EXIT_CODE` when its inputs are incomplete.
 
     Args:
         argv: Arguments to parse (default: ``sys.argv[1:]``).
@@ -216,6 +254,17 @@ def main(argv: list[str] | None = None) -> None:
         result = monitor_main(run_id=args.run_id, model_type=args.model_type)
         if result.failed:
             sys.exit(DRIFT_EXIT_CODE)
+    elif args.command == "forecast":
+        try:
+            forecast_main(
+                delivery_date=args.date,
+                model_type=args.model_type,
+                inputs=args.inputs,
+                fetch=not args.no_fetch,
+            )
+        except MissingInputsError as exc:
+            sys.stderr.write(f"{exc}\n")
+            sys.exit(FORECAST_INPUTS_EXIT_CODE)
     elif args.command == "store":
         both = not (args.actuals or args.weather)
         summary = store_fetch_main(

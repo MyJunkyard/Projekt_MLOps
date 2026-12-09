@@ -1191,13 +1191,15 @@ class ServingForecastConfig(_Strict):
     recent past (``weather_past_days``, ``null`` = derived from the lookback)
     plus ``weather_forecast_days`` days ahead (collected, not yet model
     inputs). ``inputs_dir`` holds the per-delivery-day input snapshots
-    (``src.serving.inputs``): the information set a forecast was made from.
+    (``src.serving.inputs``): the information set a forecast was made from;
+    ``log_dir`` the forecasts served from them (``src.serving.forecast``).
     ``max_stale_hours`` bounds how far a late ENTSO-E series may be behind
     its cutoff before ``/forecast`` refuses (it also widens the lookback).
     """
 
     store_dir: str = "data/store/"
     inputs_dir: str = "data/serving/inputs/"
+    log_dir: str = "data/serving/forecasts/"
     weather_past_days: Annotated[
         int, Field(ge=1, le=MAX_WEATHER_PAST_DAYS)
     ] | None = None

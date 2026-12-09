@@ -16,9 +16,7 @@ from src.config.models import PipelineConfig
 from src.features import lookback
 from src.features.main import build_features
 from src.ingestion.manifest import SOURCE_ENTSOE
-from src.ingestion.weather.cache import _weather_cache
 from src.ingestion.weather.forecast import SOURCE_OPEN_METEO_FORECAST
-from src.ingestion.weather.openmeteo import SOURCE_OPEN_METEO
 from src.serving import inputs as inputs_module
 from src.serving.inputs import (
     MissingInputsError,
@@ -32,94 +30,15 @@ from src.serving.inputs import (
     series_cutoffs,
 )
 from src.store import KIND_ACTUAL, KIND_FORECAST, InformationStore, to_records
-
-TZ = "Europe/Warsaw"
-D = pd.Timestamp("2024-02-15")
-START = pd.Timestamp("2024-01-01 00:00", tz="UTC")
-END = pd.Timestamp("2024-02-20 23:00", tz="UTC")
-NEEDED = ["load_mw", "price_eur_mwh", "warsaw__temperature_2m"]
-
-
-def _config(tmp_path) -> PipelineConfig:
-    return PipelineConfig.model_validate(
-        {
-            "data": {
-                "raw_path": str(tmp_path / "raw"),
-                "target_col": "price_eur_mwh",
-                "train_end": "2024-01-20",
-                "val_end": "2024-02-01",
-            },
-            "features": {
-                "calendar": {"basic": {"enabled": True}},
-                "target": {
-                    "recent": {"enabled": True, "hours": [0, 1, 23]},
-                    "rolling": {"enabled": True, "windows": [24, 168]},
-                    "seasonal": {"enabled": True, "weekly": True},
-                },
-                "external": {
-                    "load": {
-                        "enabled": True,
-                        "availability_lag_hours": 1,
-                        "rolling_windows": [24],
-                    },
-                    "relative": {"enabled": True, "windows": [72]},
-                },
-                "weather": {
-                    "locations": ["warsaw"],
-                    "variables": ["temperature_2m"],
-                    "level": {"enabled": True, "rolling_windows": [24]},
-                },
-            },
-            "model": {"type": "sklearn.dummy.DummyRegressor"},
-            "serving": {
-                "forecast": {
-                    "store_dir": str(tmp_path / "store"),
-                    "inputs_dir": str(tmp_path / "inputs"),
-                    "max_stale_hours": 6,
-                }
-            },
-        }
-    )
-
-
-def _hours() -> pd.DatetimeIndex:
-    return pd.date_range(START, END, freq="h", tz="UTC", unit="ns")
-
-
-def _raw_frame() -> pd.DataFrame:
-    hours = _hours()
-    t = np.arange(len(hours), dtype=float)
-    return pd.DataFrame(
-        {
-            "timestamp": hours,
-            "price_eur_mwh": 80 + 20 * np.sin(t / 24 * 2 * np.pi) + t / 100,
-            "load_mw": 15000 + 2000 * np.cos(t / 24 * 2 * np.pi) + (t % 7) * 10,
-        }
-    )
-
-
-def _weather_frame() -> pd.DataFrame:
-    hours = _hours()
-    t = np.arange(len(hours), dtype=float)
-    return pd.DataFrame(
-        {"timestamp": hours, "temperature_2m": 2 + 5 * np.sin(t / 24 * 2 * np.pi)}
-    )
-
-
-@pytest.fixture
-def raw_store(tmp_path):
-    """The training raw store: prices + load CSV and the weather cache."""
-    raw_dir = tmp_path / "raw"
-    raw_dir.mkdir()
-    _raw_frame().to_csv(raw_dir / "entsoe_prices.csv", index=False)
-    _weather_cache(raw_dir).write(
-        "warsaw",
-        _weather_frame(),
-        SOURCE_OPEN_METEO,
-        ["temperature_2m"],
-        window=(START, END),
-    )
-    return raw_dir
+from tests.unit.serving._synthetic import (
+    END,
+    NEEDED,
+    TZ,
+    D,
+    raw_frame,
+    weather_frame,
+)
+from tests.unit.serving._synthetic import serving_config as _config
 
 
 def _with_placeholders(frame: pd.DataFrame, columns: list[str]) -> pd.DataFrame:
@@ -169,10 +88,10 @@ class TestArchiveSnapshot:
         cfg = _config(tmp_path)
         full = _features_of_d(
             cfg,
-            _raw_frame()[_raw_frame()["timestamp"] < day_start_utc([D], TZ)[0]].pipe(
+            raw_frame()[raw_frame()["timestamp"] < day_start_utc([D], TZ)[0]].pipe(
                 _with_placeholders, ["price_eur_mwh", "load_mw"]
             ),
-            _weather_frame(),
+            weather_frame(),
         )
         snapshot = build_archive_snapshot(cfg, cfg, D)
         mine = _features_of_d(
@@ -216,10 +135,10 @@ def _fill_store(
 ) -> InformationStore:
     """Store actuals up to ``actual_end`` and one weather vintage, at ``knowledge``."""
     store = InformationStore(cfg.serving.forecast.store_dir)
-    raw = _raw_frame()
+    raw = raw_frame()
     raw.loc[raw["timestamp"] > actual_end, "load_mw"] = np.nan
     store.append(to_records(raw, KIND_ACTUAL, SOURCE_ENTSOE, knowledge))
-    weather = _weather_frame().rename(
+    weather = weather_frame().rename(
         columns={"temperature_2m": "warsaw__temperature_2m"}
     )
     store.append(
@@ -271,7 +190,7 @@ class TestLiveSnapshot:
         """Positive: a 1 h hole is filled like ingest; the edge is not extended."""
         cfg = _config(tmp_path)
         store = InformationStore(cfg.serving.forecast.store_dir)
-        raw = _raw_frame()
+        raw = raw_frame()
         raw.loc[raw["timestamp"] == pd.Timestamp("2024-02-13 12:00Z"), "load_mw"] = (
             np.nan
         )
@@ -367,9 +286,14 @@ class TestCoverage:
         with pytest.raises(MissingInputsError, match="price_eur_mwh"):
             check_coverage(snapshot, cfg, NEEDED, 6)
 
-    def test_late_weather_is_missing(self, tmp_path, raw_store):
-        """Negative: weather is never stale-shifted."""
+    def test_late_weather_within_the_bound_is_stale(self, tmp_path, raw_store):
+        """Positive: weather 1 h behind (always so before the origin) is shifted."""
         cfg, snapshot = self._snapshot(tmp_path, raw_store, weather="2024-02-14 08:00Z")
+        assert check_coverage(snapshot, cfg, NEEDED, 6).stale_hours == {"weather": 1}
+
+    def test_late_weather_beyond_the_bound_is_missing(self, tmp_path, raw_store):
+        """Negative: weather 9 h behind with a 6 h bound names the series."""
+        cfg, snapshot = self._snapshot(tmp_path, raw_store, weather="2024-02-14 00:00Z")
         with pytest.raises(MissingInputsError, match="warsaw__temperature_2m"):
             check_coverage(snapshot, cfg, NEEDED, 6)
 
