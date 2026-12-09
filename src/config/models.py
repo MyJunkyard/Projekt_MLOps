@@ -1190,12 +1190,14 @@ class ServingForecastConfig(_Strict):
     ENTSO-E actuals of the feature lookback and the Open-Meteo forecast API's
     recent past (``weather_past_days``, ``null`` = derived from the lookback)
     plus ``weather_forecast_days`` days ahead (collected, not yet model
-    inputs). ``max_stale_hours`` bounds how far a late ENTSO-E series may be
-    behind its cutoff before ``/forecast`` refuses (it also widens the fetch
-    lookback).
+    inputs). ``inputs_dir`` holds the per-delivery-day input snapshots
+    (``src.serving.inputs``): the information set a forecast was made from.
+    ``max_stale_hours`` bounds how far a late ENTSO-E series may be behind
+    its cutoff before ``/forecast`` refuses (it also widens the lookback).
     """
 
     store_dir: str = "data/store/"
+    inputs_dir: str = "data/serving/inputs/"
     weather_past_days: Annotated[
         int, Field(ge=1, le=MAX_WEATHER_PAST_DAYS)
     ] | None = None

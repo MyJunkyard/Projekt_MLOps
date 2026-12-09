@@ -456,6 +456,12 @@ def _run_external(
 #: Raw generation columns the residual series subtract from the load.
 _RES_COLUMNS = ("wind_mw", "solar_mw")
 
+#: Raw series each derived residual series is computed from.
+DERIVED_SERIES_SOURCES: dict[str, tuple[str, ...]] = {
+    RESIDUAL_LOAD_COLUMN: (LOAD_COLUMN, *_RES_COLUMNS),
+    RES_SHARE_COLUMN: (LOAD_COLUMN, *_RES_COLUMNS),
+}
+
 #: Lower bound of the rolling MAD of each residual series
 #: (``external.residual_relative``): 1 MW, and 0.1 percentage point of share.
 _RESIDUAL_SCALE_FLOORS = {RESIDUAL_LOAD_COLUMN: 1.0, RES_SHARE_COLUMN: 1e-3}

@@ -74,14 +74,14 @@ class TestRequiredHistoryHours:
         assert required_history_hours(load(1), stale_hours=6) == base + 6
 
     def test_seasonal_lags_count_whole_periods(self):
-        """Positive: a weekly same-slot lag needs eight days at hourly."""
+        """Positive: a weekly same-slot lag needs seven days at hourly."""
         features = _features(target={"seasonal": {"enabled": True, "weekly": True}})
-        assert required_history_hours(features) == 8 * 24 + MARGIN_HOURS
+        assert required_history_hours(features) == 7 * 24 + MARGIN_HOURS
         weekly = required_history_hours(
             _features(target={"seasonal": {"enabled": True, "extra_periods": [2]}}),
             TemporalConfig(resolution="weekly", horizon=4),
         )
-        assert weekly == 3 * 7 * 24 + MARGIN_HOURS
+        assert weekly == 2 * 7 * 24 + MARGIN_HOURS
 
     def test_disabled_leaves_do_not_count(self):
         """Negative: a disabled 672 h leaf adds nothing."""
@@ -98,11 +98,11 @@ class TestWeatherHistoryHours:
     """The weather group alone (the forecast API's past_days)."""
 
     def test_weekly_seasonal_weather(self):
-        """Positive: the weekly same-slot weather lag needs eight days."""
+        """Positive: the weekly same-slot weather lag needs seven days."""
         features = _features(
             weather={"level": {"enabled": True, "rolling_windows": [24]}}
         )
-        assert weather_history_hours(features) == 8 * 24 + MARGIN_HOURS
+        assert weather_history_hours(features) == 7 * 24 + MARGIN_HOURS
 
     def test_no_weather(self):
         """Negative: disabled weather needs no history."""

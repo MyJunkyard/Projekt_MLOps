@@ -198,8 +198,13 @@ class InformationStore:
         valid_start: pd.Timestamp | str | None = None,
         valid_end: pd.Timestamp | str | None = None,
         knowledge_until: pd.Timestamp | str | None = None,
+        min_age: pd.Timedelta | None = None,
     ) -> pd.DataFrame:
         """Every stored version matching the filters (both time ends inclusive).
+
+        ``min_age`` keeps only values received at least that long after their
+        hour started: with ``1 h + publication lag`` the past hours of a
+        forecast vintage (stand-ins for observations), never its forecasts.
 
         Returns:
             Store records sorted by the version key (empty with the store
@@ -220,6 +225,9 @@ class InformationStore:
             mask &= (records["valid_time"] <= as_utc(valid_end)).to_numpy()
         if until is not None:
             mask &= (records["knowledge_time"] <= until).to_numpy()
+        if min_age is not None:
+            age = records["knowledge_time"] - records["valid_time"]
+            mask &= (age >= min_age).to_numpy()
         return validate_records(records.loc[mask])
 
     def as_of(
@@ -231,8 +239,12 @@ class InformationStore:
         series: Sequence[str] | None = None,
         valid_start: pd.Timestamp | str | None = None,
         valid_end: pd.Timestamp | str | None = None,
+        min_age: pd.Timedelta | None = None,
     ) -> pd.DataFrame:
         """What was known at ``knowledge_time`` (``None`` = everything stored).
+
+        ``min_age`` as in :meth:`read`: the newest version among those old
+        enough, e.g. the newest vintage that had already seen the hour.
 
         Returns:
             One row per ``(series, kind, source, valid_time)``: the version
@@ -245,6 +257,7 @@ class InformationStore:
             valid_start=valid_start,
             valid_end=valid_end,
             knowledge_until=knowledge_time,
+            min_age=min_age,
         )
         if records.empty:
             return records

@@ -974,6 +974,7 @@ class TestServingForecastConfig:
         forecast = PipelineConfig.model_validate(_minimal_raw()).serving.forecast
         assert forecast == ServingForecastConfig()
         assert forecast.store_dir == "data/store/"
+        assert forecast.inputs_dir == "data/serving/inputs/"
         assert forecast.weather_past_days is None
         assert forecast.weather_forecast_days == 2
         assert forecast.max_stale_hours == 6

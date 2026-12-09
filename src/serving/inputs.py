@@ -1,0 +1,653 @@
+"""serving/inputs.py — The information set of one day-ahead forecast.
+
+An :class:`InputSnapshot` holds every raw value the features of delivery day
+``D`` may read: the hourly price, load, generation and flow series and the
+weather per location, from ``D``'s feature lookback up to each series'
+**nominal cutoff** (``common.clock``: 23:00 of ``D - 1`` for the price, the
+publication cutoff of each actual). Nothing after a cutoff is ever in a
+snapshot, so a forecast cannot use more than the model was trained with.
+
+Two builders produce the same snapshot:
+
+- :func:`build_live_snapshot` — from the information store (``src.store``),
+  as known at the decision time: the newest ENTSO-E actuals and, per hour,
+  the newest Open-Meteo forecast-API vintage fetched after that hour ended
+  (plus the weather lag). Those past hours stand in for observations; a
+  vintage's forecast hours never do. Short gaps inside a series are filled
+  the way the training ingest fills them; nothing is filled past a series'
+  last value.
+- :func:`build_archive_snapshot` — cut from the training raw store
+  (``data/raw/entsoe_prices.csv`` and the weather archive cache), for
+  backfills and the parity test against evaluate.
+
+:func:`check_coverage` then compares every series a model needs with its
+cutoff. A late ENTSO-E series within ``serving.forecast.max_stale_hours`` is
+reported as stale (the forecast path featurises its leaf with a longer lag,
+so nothing is invented); a later one, incomplete prices or late weather
+raise :class:`MissingInputsError`, which the API answers with 503.
+
+Snapshots are written to ``serving.forecast.inputs_dir/{builder}/{D}.parquet``
+(series as columns, weather as ``{location}__{variable}``) plus ``{D}.json``
+(the metadata): the record of what each forecast was made from.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+import pandas as pd
+
+from src.common.clock import cutoff_utc, day_start_utc, market_tz, origin_utc
+from src.common.schema import FeatureSchema
+from src.config.models import PipelineConfig
+from src.features.lookback import required_history_hours
+from src.features.main import DERIVED_SERIES_SOURCES, load_raw_data
+from src.ingestion.manifest import SOURCE_ENTSOE
+from src.ingestion.weather import load_weather_cache
+from src.ingestion.weather.forecast import SOURCE_OPEN_METEO_FORECAST
+from src.ingestion.weather.naming import (
+    parse_weather_feature_name,
+    weather_feature_name,
+)
+from src.store import KIND_ACTUAL, KIND_FORECAST, InformationStore
+from src.store.model import as_utc
+
+MODULE_LOGGER_NAME = "src.serving.inputs"
+logger = logging.getLogger(MODULE_LOGGER_NAME)
+
+Builder = Literal["live", "archive"]
+
+#: ``leaf`` of the price series in :class:`SeriesCutoff`.
+TARGET_LEAF = "target"
+#: ``leaf`` of every weather series.
+WEATHER_LEAF = "weather"
+
+_ONE_HOUR = pd.Timedelta(hours=1)
+_RAW_FILE = "entsoe_prices.csv"
+
+
+class MissingInputsError(RuntimeError):
+    """The information set lacks inputs the model needs.
+
+    Attributes:
+        missing: ``{series: what is missing}``.
+    """
+
+    def __init__(self, missing: Mapping[str, str]) -> None:
+        self.missing = dict(missing)
+        detail = "; ".join(
+            f"{name}: {why}" for name, why in sorted(self.missing.items())
+        )
+        super().__init__(f"missing forecast inputs — {detail}")
+
+
+# ---------------------------------------------------------------------------
+# Cutoffs and window
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SeriesCutoff:
+    """The last hour of a raw series a forecast for ``D`` may read.
+
+    Attributes:
+        series: Raw series name (``load_mw``, ``warsaw__temperature_2m``, …).
+        leaf: Feature leaf that reads it (``load``, ``generation``,
+            ``cross_border``, :data:`TARGET_LEAF` or :data:`WEATHER_LEAF`).
+        cutoff: UTC start of that hour.
+    """
+
+    series: str
+    leaf: str
+    cutoff: pd.Timestamp
+
+
+def series_cutoffs(
+    run_cfg: PipelineConfig, delivery_date: pd.Timestamp
+) -> dict[str, SeriesCutoff]:
+    """The nominal cutoff of every raw series the run's enabled leaves read.
+
+    Args:
+        run_cfg: The model's run config (features, zone, target).
+        delivery_date: Delivery day ``D``.
+
+    Returns:
+        ``{series: SeriesCutoff}``: the price (23:00 of ``D - 1``), each
+        enabled external leaf's raw columns (its publication cutoff) and,
+        with ``weather.level``, every location × variable.
+    """
+    tz = market_tz(run_cfg.data.entsoe.bidding_zone)
+    dates = pd.DatetimeIndex([pd.Timestamp(delivery_date)])
+    out = {
+        run_cfg.data.target_col: SeriesCutoff(
+            run_cfg.data.target_col,
+            TARGET_LEAF,
+            day_start_utc(dates, tz)[0] - _ONE_HOUR,
+        )
+    }
+    for name, leaf in run_cfg.features.external.leaves().items():
+        if not leaf.enabled:
+            continue
+        cutoff = cutoff_utc(dates, tz, leaf.availability_lag_hours)[0]
+        for column in leaf.raw_columns():
+            out[column] = SeriesCutoff(column, name, cutoff)
+    weather = run_cfg.features.weather
+    if weather.level.enabled:
+        cutoff = cutoff_utc(dates, tz, weather.availability_lag_hours)[0]
+        for location in weather.locations:
+            for variable in weather.variables:
+                column = weather_feature_name(variable, location)
+                out[column] = SeriesCutoff(column, WEATHER_LEAF, cutoff)
+    return out
+
+
+def snapshot_start(
+    run_cfg: PipelineConfig, delivery_date: pd.Timestamp, max_stale_hours: int
+) -> pd.Timestamp:
+    """First UTC hour of ``D``'s snapshot: the feature lookback before ``D``.
+
+    Args:
+        run_cfg: The model's run config.
+        delivery_date: Delivery day ``D``.
+        max_stale_hours: The stale-shift bound (widens the lookback).
+
+    Returns:
+        ``00:00 local of D`` minus :func:`required_history_hours`.
+    """
+    tz = market_tz(run_cfg.data.entsoe.bidding_zone)
+    day_start = day_start_utc(pd.DatetimeIndex([pd.Timestamp(delivery_date)]), tz)[0]
+    hours = required_history_hours(run_cfg.features, run_cfg.temporal, max_stale_hours)
+    return day_start - hours * _ONE_HOUR
+
+
+# ---------------------------------------------------------------------------
+# The snapshot
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class InputSnapshot:
+    """The raw inputs of one forecast.
+
+    Attributes:
+        delivery_date: Delivery day ``D`` (tz-naive midnight).
+        builder: ``live`` or ``archive``.
+        raw: Hourly frame on a complete UTC grid from the window start to
+            23:00 local of ``D - 1``: ``timestamp``, the price and the raw
+            external columns (NaN after each cutoff and where unknown).
+        weather: Per location, ``timestamp`` + the weather variables.
+        meta: Decision time, sources, window and cutoffs (JSON-serialisable).
+    """
+
+    delivery_date: pd.Timestamp
+    builder: Builder
+    raw: pd.DataFrame
+    weather: dict[str, pd.DataFrame] = field(default_factory=dict)
+    meta: dict[str, Any] = field(default_factory=dict)
+
+    def series(self, name: str) -> pd.Series:
+        """One raw or weather series indexed by UTC hour."""
+        if name in self.raw.columns:
+            return self.raw.set_index("timestamp")[name]
+        location, variable = parse_weather_feature_name(name)
+        frame = self.weather.get(location)
+        if frame is None or variable not in frame.columns:
+            return pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC"))
+        return frame.set_index("timestamp")[variable]
+
+
+def _hour_grid(start: pd.Timestamp, end: pd.Timestamp) -> pd.DatetimeIndex:
+    """Every UTC hour from ``start`` to ``end`` (both inclusive)."""
+    return pd.date_range(start, end, freq="h", tz="UTC", unit="ns", name="timestamp")
+
+
+def _clip(frame: pd.DataFrame, cutoffs: Mapping[str, SeriesCutoff]) -> pd.DataFrame:
+    """Blank every value after its series' cutoff (``timestamp`` indexed)."""
+    out = frame.copy()
+    for column in out.columns:
+        if column in cutoffs:
+            out.loc[out.index > cutoffs[column].cutoff, column] = np.nan
+    return out
+
+
+def fill_short_gaps(series: pd.Series, max_gap: int, method: str) -> pd.Series:
+    """Fill runs of at most ``max_gap`` missing hours *between* known values.
+
+    The rule of the training ingest (``ingestion.validation.fill_gaps``),
+    applied per series and never past its last value: the ragged edge stays
+    missing, so a late series is seen as late.
+
+    Args:
+        series: Hourly values on a complete grid.
+        max_gap: Longest run of missing hours to fill.
+        method: ``ffill`` or ``interpolate`` (``data.fill_method``).
+
+    Returns:
+        The series with its short inner gaps filled.
+
+    Raises:
+        ValueError: If ``method`` is unknown.
+    """
+    if method not in {"ffill", "interpolate"}:
+        raise ValueError(f"unsupported fill method {method!r}")
+    missing = series.isna()
+    if not missing.any():
+        return series
+    run = (missing != missing.shift()).cumsum()
+    run_length = missing.groupby(run).transform("sum")
+    known = series.notna()
+    inside = known.cummax() & known[::-1].cummax()[::-1]
+    fillable = missing & inside & (run_length <= max_gap)
+    filled = series.ffill() if method == "ffill" else series.interpolate("linear")
+    return series.where(~fillable, filled)
+
+
+def _finish(
+    raw: pd.DataFrame,
+    weather: dict[str, pd.DataFrame],
+    delivery_date: pd.Timestamp,
+    builder: Builder,
+    run_cfg: PipelineConfig,
+    start: pd.Timestamp,
+    meta: dict[str, Any],
+) -> InputSnapshot:
+    """Clip to the cutoffs, record the last hour per series, build the snapshot."""
+    cutoffs = series_cutoffs(run_cfg, delivery_date)
+    raw = _clip(raw, cutoffs)
+    weather = {
+        location: _clip(
+            frame.rename(
+                columns={c: weather_feature_name(c, location) for c in frame.columns}
+            ),
+            cutoffs,
+        ).rename(columns=lambda c: parse_weather_feature_name(c)[1])
+        for location, frame in weather.items()
+    }
+    snapshot = InputSnapshot(
+        delivery_date=pd.Timestamp(delivery_date).normalize(),
+        builder=builder,
+        raw=raw.reset_index(),
+        weather={loc: frame.reset_index() for loc, frame in weather.items()},
+    )
+    last = {}
+    for name in cutoffs:
+        values = snapshot.series(name).dropna()
+        last[name] = None if values.empty else values.index.max().isoformat()
+    snapshot.meta = {
+        "delivery_date": snapshot.delivery_date.date().isoformat(),
+        "builder": builder,
+        "origin_utc": origin_utc(
+            pd.DatetimeIndex([snapshot.delivery_date]),
+            market_tz(run_cfg.data.entsoe.bidding_zone),
+        )[0].isoformat(),
+        "window_start": start.isoformat(),
+        "cutoffs": {name: c.cutoff.isoformat() for name, c in cutoffs.items()},
+        "last_hour": last,
+        **meta,
+    }
+    return snapshot
+
+
+def _window_end(run_cfg: PipelineConfig, delivery_date: pd.Timestamp) -> pd.Timestamp:
+    """23:00 local of ``D - 1`` in UTC: the last hour any series may reach."""
+    return series_cutoffs(run_cfg, delivery_date)[run_cfg.data.target_col].cutoff
+
+
+def build_archive_snapshot(
+    cfg: PipelineConfig, run_cfg: PipelineConfig, delivery_date: pd.Timestamp
+) -> InputSnapshot:
+    """``D``'s snapshot cut from the training raw store and the weather archive.
+
+    Args:
+        cfg: Server config (``data.raw_path``, ``serving.forecast``).
+        run_cfg: The model's run config (features, target, zone).
+        delivery_date: Delivery day ``D``.
+
+    Returns:
+        The ``archive`` snapshot (weather source: the Open-Meteo archive).
+
+    Raises:
+        FileNotFoundError: If the raw CSV is missing.
+        ValueError: If the weather cache does not cover the window.
+    """
+    start = snapshot_start(run_cfg, delivery_date, cfg.serving.forecast.max_stale_hours)
+    end = _window_end(run_cfg, delivery_date)
+    cutoffs = series_cutoffs(run_cfg, delivery_date)
+    columns = [c for c in cutoffs if cutoffs[c].leaf != WEATHER_LEAF]
+    raw_path = Path(cfg.data.raw_path) / _RAW_FILE
+    stored = load_raw_data(str(raw_path))
+    missing = [c for c in columns if c not in stored.columns]
+    for column in missing:
+        stored[column] = np.nan
+    stored = stored.set_index("timestamp").sort_index()
+    raw = stored.loc[start:end, columns].reindex(_hour_grid(start, end))
+    weather = {}
+    area = run_cfg.features.weather
+    if area.level.enabled:
+        for location in area.locations:
+            frame = load_weather_cache(
+                cfg.data.raw_path,
+                location,
+                start,
+                cutoffs[weather_feature_name(area.variables[0], location)].cutoff,
+                area.variables,
+                allow_synthetic=area.allow_synthetic,
+            )
+            weather[location] = frame.set_index("timestamp")[area.variables].reindex(
+                _hour_grid(start, end)
+            )
+    logger.info(
+        "Archive snapshot for %s: %s .. %s from %s",
+        pd.Timestamp(delivery_date).date(),
+        start,
+        end,
+        raw_path,
+    )
+    return _finish(
+        raw,
+        weather,
+        delivery_date,
+        "archive",
+        run_cfg,
+        start,
+        {"weather_source": "openmeteo_archive", "raw_path": str(raw_path)},
+    )
+
+
+def _store_frame(records: pd.DataFrame, grid: pd.DatetimeIndex) -> pd.DataFrame:
+    """As-of records → wide frame (one column per series) on ``grid``."""
+    if records.empty:
+        return pd.DataFrame(index=grid)
+    wide = records.pivot(index="valid_time", columns="series", values="value")
+    wide.columns.name = None
+    return wide.reindex(grid)
+
+
+def build_live_snapshot(
+    cfg: PipelineConfig,
+    run_cfg: PipelineConfig,
+    delivery_date: pd.Timestamp,
+    decision_time: pd.Timestamp | None = None,
+    store: InformationStore | None = None,
+) -> InputSnapshot:
+    """``D``'s snapshot from the information store, as known at the decision time.
+
+    Args:
+        cfg: Server config (``serving.forecast``).
+        run_cfg: The model's run config (features, target, zone, gap filling).
+        delivery_date: Delivery day ``D``.
+        decision_time: When the forecast is made; ``None`` = now, but never
+            later than ``D``'s origin (12:00 local of ``D - 1``).
+        store: The store (default: ``serving.forecast.store_dir``).
+
+    Returns:
+        The ``live`` snapshot (weather source: forecast-API vintages).
+    """
+    forecast = cfg.serving.forecast
+    store = store or InformationStore(forecast.store_dir)
+    tz = market_tz(run_cfg.data.entsoe.bidding_zone)
+    origin = origin_utc(pd.DatetimeIndex([pd.Timestamp(delivery_date)]), tz)[0]
+    now = pd.Timestamp.now(tz="UTC")
+    when = min(as_utc(decision_time) if decision_time is not None else now, origin)
+    start = snapshot_start(run_cfg, delivery_date, forecast.max_stale_hours)
+    end = _window_end(run_cfg, delivery_date)
+    grid = _hour_grid(start, end)
+    cutoffs = series_cutoffs(run_cfg, delivery_date)
+    actual_names = [c for c in cutoffs if cutoffs[c].leaf != WEATHER_LEAF]
+    actuals = store.as_of(
+        when,
+        kind=KIND_ACTUAL,
+        source=SOURCE_ENTSOE,
+        series=actual_names,
+        valid_start=start,
+        valid_end=end,
+    )
+    raw = _store_frame(actuals, grid).reindex(columns=actual_names)
+    data = run_cfg.data
+    for column in raw.columns:
+        raw[column] = fill_short_gaps(
+            raw[column], data.max_gap_periods, data.fill_method
+        )
+    weather = {}
+    area = run_cfg.features.weather
+    if area.level.enabled:
+        names = [
+            weather_feature_name(v, loc)
+            for loc in area.locations
+            for v in area.variables
+        ]
+        vintages = store.as_of(
+            when,
+            kind=KIND_FORECAST,
+            source=SOURCE_OPEN_METEO_FORECAST,
+            series=names,
+            valid_start=start,
+            valid_end=end,
+            # Only hours the vintage had seen end (plus the weather lag): its
+            # forecast hours are never taken for observations.
+            min_age=_ONE_HOUR * (1 + area.availability_lag_hours),
+        )
+        wide = _store_frame(vintages, grid).reindex(columns=names)
+        for location in area.locations:
+            weather[location] = wide[
+                [weather_feature_name(v, location) for v in area.variables]
+            ].rename(columns=lambda c: parse_weather_feature_name(c)[1])
+        knowledge = vintages["knowledge_time"].max() if len(vintages) else None
+    else:
+        knowledge = None
+    logger.info(
+        "Live snapshot for %s as of %s: %s .. %s",
+        pd.Timestamp(delivery_date).date(),
+        when,
+        start,
+        end,
+    )
+    return _finish(
+        raw,
+        weather,
+        delivery_date,
+        "live",
+        run_cfg,
+        start,
+        {
+            "weather_source": SOURCE_OPEN_METEO_FORECAST,
+            "decision_time": when.isoformat(),
+            "actuals_known_until": (
+                actuals["knowledge_time"].max().isoformat() if len(actuals) else None
+            ),
+            "weather_vintage": None if knowledge is None else knowledge.isoformat(),
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Coverage
+# ---------------------------------------------------------------------------
+
+
+def required_series(schema: FeatureSchema, feature_cols: Iterable[str]) -> list[str]:
+    """The raw series the given feature columns are derived from.
+
+    Args:
+        schema: The run's feature schema (``derived_from`` per column).
+        feature_cols: The model's feature columns (``horizon_step`` and other
+            columns without sources are ignored).
+
+    Returns:
+        Sorted raw series names; derived series (residual load, RES share)
+        are replaced by the raw series they are computed from.
+    """
+    names: set[str] = set()
+    for column in feature_cols:
+        spec = schema.columns.get(column)
+        if spec is None:
+            continue
+        for source in spec.derived_from:
+            names.update(DERIVED_SERIES_SOURCES.get(source, (source,)))
+    return sorted(names)
+
+
+@dataclass(frozen=True)
+class Coverage:
+    """How complete a snapshot is for a model.
+
+    Attributes:
+        stale_hours: ``{leaf: hours}`` for external leaves behind their
+            cutoff but within the bound (the stale shift to apply).
+        behind_hours: ``{series: hours behind its cutoff}`` for every needed
+            series (0 = complete).
+    """
+
+    stale_hours: dict[str, int]
+    behind_hours: dict[str, int]
+
+
+def check_coverage(
+    snapshot: InputSnapshot,
+    run_cfg: PipelineConfig,
+    series: Sequence[str],
+    max_stale_hours: int,
+) -> Coverage:
+    """Compare every needed series with its cutoff.
+
+    A series is ``k`` hours behind when its newest value is ``k`` hours before
+    its cutoff (or the cutoff hour itself is missing and the hours before
+    exist). The price must be complete up to 23:00 of ``D - 1`` and the
+    weather up to its cutoff; an ENTSO-E actual may be up to
+    ``max_stale_hours`` behind (its leaf is then stale by its worst series).
+
+    Args:
+        snapshot: The input snapshot.
+        run_cfg: The model's run config.
+        series: Raw series the model's features need (:func:`required_series`).
+        max_stale_hours: The stale-shift bound.
+
+    Returns:
+        The :class:`Coverage`.
+
+    Raises:
+        MissingInputsError: Naming every series that is incomplete beyond the
+            rules above.
+    """
+    cutoffs = series_cutoffs(run_cfg, snapshot.delivery_date)
+    missing: dict[str, str] = {}
+    behind: dict[str, int] = {}
+    stale: dict[str, int] = {}
+    for name in sorted(set(series)):
+        if name not in cutoffs:
+            missing[name] = "not an input of the run's enabled leaves"
+            continue
+        cutoff = cutoffs[name]
+        values = snapshot.series(name)
+        known = values.loc[: cutoff.cutoff].dropna()
+        if known.empty:
+            missing[name] = f"no values up to {cutoff.cutoff}"
+            continue
+        hours = int((cutoff.cutoff - known.index.max()) / _ONE_HOUR)
+        behind[name] = hours
+        if hours == 0:
+            continue
+        last = known.index.max()
+        if cutoff.leaf in (TARGET_LEAF, WEATHER_LEAF) or hours > max_stale_hours:
+            missing[name] = (
+                f"last value {last}, needed {cutoff.cutoff} ({hours} h behind)"
+            )
+        else:
+            stale[cutoff.leaf] = max(stale.get(cutoff.leaf, 0), hours)
+    if missing:
+        logger.error(
+            "Forecast inputs for %s incomplete: %s",
+            snapshot.delivery_date.date(),
+            missing,
+        )
+        raise MissingInputsError(missing)
+    if stale:
+        logger.warning(
+            "Forecast inputs for %s are stale (hours behind per leaf): %s",
+            snapshot.delivery_date.date(),
+            stale,
+        )
+    return Coverage(stale_hours=stale, behind_hours=behind)
+
+
+# ---------------------------------------------------------------------------
+# Persistence
+# ---------------------------------------------------------------------------
+
+
+def snapshot_paths(
+    inputs_dir: str | Path, builder: str, delivery_date: pd.Timestamp
+) -> tuple[Path, Path]:
+    """``(parquet, json)`` paths of a snapshot."""
+    stem = pd.Timestamp(delivery_date).date().isoformat()
+    directory = Path(inputs_dir) / builder
+    return directory / f"{stem}.parquet", directory / f"{stem}.json"
+
+
+def save_snapshot(snapshot: InputSnapshot, inputs_dir: str | Path) -> Path:
+    """Write the snapshot (parquet + JSON metadata), replacing an older one.
+
+    Returns:
+        The parquet path.
+    """
+    parquet, meta = snapshot_paths(inputs_dir, snapshot.builder, snapshot.delivery_date)
+    parquet.parent.mkdir(parents=True, exist_ok=True)
+    frame = snapshot.raw.set_index("timestamp")
+    for location, weather in snapshot.weather.items():
+        renamed = weather.set_index("timestamp").rename(
+            columns=lambda c, loc=location: weather_feature_name(c, loc)
+        )
+        frame = frame.join(renamed, how="outer")
+    frame.reset_index().to_parquet(parquet, index=False)
+    meta.write_text(json.dumps(snapshot.meta, indent=2), encoding="utf-8")
+    logger.info("Saved %s input snapshot: %s", snapshot.builder, parquet)
+    return parquet
+
+
+def load_snapshot(
+    inputs_dir: str | Path, builder: str, delivery_date: pd.Timestamp
+) -> InputSnapshot:
+    """Read a snapshot written by :func:`save_snapshot`.
+
+    Raises:
+        FileNotFoundError: If the snapshot does not exist.
+    """
+    parquet, meta = snapshot_paths(inputs_dir, builder, delivery_date)
+    if not parquet.exists():
+        raise FileNotFoundError(
+            f"no {builder} input snapshot for {pd.Timestamp(delivery_date).date()} "
+            f"({parquet}) — build it with `python -m src forecast --date "
+            f"{pd.Timestamp(delivery_date).date()}`"
+        )
+    frame = pd.read_parquet(parquet)
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True).dt.as_unit("ns")
+    weather_cols: dict[str, list[str]] = {}
+    raw_cols = ["timestamp"]
+    for column in frame.columns.drop("timestamp"):
+        try:
+            location, _ = parse_weather_feature_name(column)
+        except ValueError:
+            raw_cols.append(column)
+        else:
+            weather_cols.setdefault(location, []).append(column)
+    weather = {
+        location: frame[["timestamp", *columns]].rename(
+            columns=lambda c: (
+                c if c == "timestamp" else parse_weather_feature_name(c)[1]
+            )
+        )
+        for location, columns in weather_cols.items()
+    }
+    return InputSnapshot(
+        delivery_date=pd.Timestamp(delivery_date).normalize(),
+        builder=builder,  # type: ignore[arg-type]
+        raw=frame[raw_cols],
+        weather=weather,
+        meta=json.loads(meta.read_text(encoding="utf-8")),
+    )

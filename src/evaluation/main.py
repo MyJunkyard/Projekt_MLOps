@@ -48,9 +48,8 @@ from src.training.baselines import target_lookup  # noqa: E402
 from src.training.horizon import (  # noqa: E402
     HORIZON_STEP_COL,
     long_predictions,
+    predict_origins,
     score_steps,
-    stack_shared,
-    unstack_shared,
 )
 from src.training.loader import (  # noqa: E402
     build_horizon_bundle,
@@ -94,13 +93,8 @@ def _score_multi_step(
     base_cols = [c for c in feature_cols if c != HORIZON_STEP_COL]
     bundle = build_horizon_bundle(frame, base_cols, schema.subset(base_cols), run_cfg)
     test = bundle.parts[2]
-    if strategy == "direct":
-        Y_pred = np.asarray(model.predict_steps(test.X_steps), dtype=float)
-    elif strategy == "shared":
-        X_stacked, _ = stack_shared(test.X_steps, test.Y)
-        Y_pred = unstack_shared(
-            model.predict(X_stacked[feature_cols]), len(test), horizon
-        )
+    if strategy in ("direct", "shared"):
+        Y_pred = predict_origins(model, strategy, test.X_steps, feature_cols)
     elif strategy == "native":
         samples = build_sequence_samples(
             bundle, 2, int(model.encoder_length), cfg.data.target_col

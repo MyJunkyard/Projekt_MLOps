@@ -35,6 +35,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -332,17 +333,30 @@ def stack_shared(
         ``(X_stacked, y_stacked)`` with ``n * H`` rows ordered by step then
         origin; ``X_stacked`` gains an integer ``horizon_step`` column (1..H).
     """
-    parts_x = [
-        X.reset_index(drop=True).assign(**{HORIZON_STEP_COL: h})
-        for h, X in enumerate(X_steps, start=1)
-    ]
     parts_y = [
         Y[f"y_h{h}"].reset_index(drop=True) for h in range(1, len(X_steps) + 1)
     ]
     return (
-        pd.concat(parts_x, ignore_index=True),
+        stack_shared_features(X_steps),
         pd.concat(parts_y, ignore_index=True).rename("y"),
     )
+
+
+def stack_shared_features(X_steps: Sequence[pd.DataFrame]) -> pd.DataFrame:
+    """The feature half of :func:`stack_shared` (no targets needed).
+
+    Args:
+        X_steps: The H per-step feature frames (``n`` rows each).
+
+    Returns:
+        ``n * H`` rows ordered by step then origin, with an integer
+        ``horizon_step`` column (1..H).
+    """
+    parts = [
+        X.reset_index(drop=True).assign(**{HORIZON_STEP_COL: h})
+        for h, X in enumerate(X_steps, start=1)
+    ]
+    return pd.concat(parts, ignore_index=True)
 
 
 def unstack_shared(
@@ -350,6 +364,43 @@ def unstack_shared(
 ) -> np.ndarray:
     """Inverse of :func:`stack_shared` for predictions: ``(n*H,) -> (n, H)``."""
     return np.asarray(y_stacked_pred, dtype=float).reshape(horizon, n_origins).T
+
+
+def predict_origins(
+    model: Any,
+    strategy: str,
+    X_steps: Sequence[pd.DataFrame],
+    feature_cols: Sequence[str],
+) -> np.ndarray:
+    """Forecast every step of every origin with a tabular multi-step model.
+
+    The one dispatch from the per-step feature frames to an ``(n, H)``
+    forecast, shared by evaluation and the day-ahead serving path.
+
+    Args:
+        model: ``DirectEnsemble`` (``direct``) or a single model trained on
+            the stacked dataset (``shared``); target transforms are inside.
+        strategy: ``"direct"`` or ``"shared"``.
+        X_steps: The H per-step feature frames of ``n`` origins.
+        feature_cols: The model's input columns in training order (with
+            ``horizon_step`` for ``shared``).
+
+    Returns:
+        ``(n, H)`` forecasts.
+
+    Raises:
+        ValueError: For another strategy (``native`` models take sequence
+            samples; ``single_step`` predicts rows).
+    """
+    horizon = len(X_steps)
+    n_origins = len(X_steps[0]) if horizon else 0
+    if strategy == "direct":
+        return np.asarray(model.predict_steps(X_steps), dtype=float)
+    if strategy == "shared":
+        stacked = stack_shared_features(X_steps)
+        y_stacked = model.predict(stacked[list(feature_cols)])
+        return unstack_shared(y_stacked, n_origins, horizon)
+    raise ValueError(f"predict_origins needs direct or shared, got {strategy!r}")
 
 
 def with_horizon_step(schema: FeatureSchema) -> FeatureSchema:

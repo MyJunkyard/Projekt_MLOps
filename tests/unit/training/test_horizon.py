@@ -18,6 +18,7 @@ from src.training.horizon import (
     assemble_grid,
     lead0_steps,
     long_predictions,
+    predict_origins,
     score_steps,
     source_offset,
     split_grid,
@@ -210,6 +211,47 @@ class TestStackShared:
         out = with_horizon_step(schema)
         assert out.feature_names() == ["f", HORIZON_STEP_COL]
         assert out.columns[HORIZON_STEP_COL].family == "horizon"
+
+
+class _StepSum:
+    """A shared model: f + 100 * horizon_step (records its input columns)."""
+
+    def predict(self, X):
+        self.columns = list(X.columns)
+        return (X["f"] + 100 * X[HORIZON_STEP_COL]).to_numpy(dtype=float)
+
+
+class _Direct:
+    """A direct ensemble stub: step h predicts h * f."""
+
+    def predict_steps(self, X_steps):
+        return np.column_stack(
+            [h * X["f"].to_numpy() for h, X in enumerate(X_steps, start=1)]
+        )
+
+
+class TestPredictOrigins:
+    """One dispatch from per-step frames to an (n, H) forecast."""
+
+    X_STEPS = [pd.DataFrame({"f": [1.0, 2.0]}), pd.DataFrame({"f": [3.0, 4.0]})]
+
+    def test_shared_stacks_and_unstacks(self):
+        """Positive: origins in rows, steps in columns, training column order."""
+        model = _StepSum()
+        out = predict_origins(model, "shared", self.X_STEPS, ["f", HORIZON_STEP_COL])
+        np.testing.assert_array_equal(out, [[101.0, 203.0], [102.0, 204.0]])
+        assert model.columns == ["f", HORIZON_STEP_COL]
+
+    def test_direct_uses_predict_steps(self):
+        """Positive: the ensemble's own per-step models."""
+        out = predict_origins(_Direct(), "direct", self.X_STEPS, ["f"])
+        np.testing.assert_array_equal(out, [[1.0, 6.0], [2.0, 8.0]])
+
+    @pytest.mark.parametrize("strategy", ["native", "single_step"])
+    def test_other_strategies_rejected(self, strategy):
+        """Negative: sequence and single-step models have their own paths."""
+        with pytest.raises(ValueError, match="direct or shared"):
+            predict_origins(_Direct(), strategy, self.X_STEPS, ["f"])
 
 
 class TestScoreSteps:

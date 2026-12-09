@@ -52,7 +52,7 @@ def _seasonal_hours(seasonal: SeasonalConfig, resolution: str) -> int:
     """Hours back from 00:00 of ``D`` to the start of the oldest same-slot period.
 
     A lag of ``k`` periods reads the period starting ``k`` periods before the
-    period of ``D``; one extra period covers the last slot of a period.
+    period of ``D`` (DST days are covered by :data:`MARGIN_HOURS`).
     """
     period_hours = 24 * DAYS_PER_PERIOD[resolution]
     lags = list(seasonal.extra_periods)
@@ -62,7 +62,7 @@ def _seasonal_hours(seasonal: SeasonalConfig, resolution: str) -> int:
         lags.append(_WEEK_DAYS // DAYS_PER_PERIOD[resolution])
     if not lags:
         return 0
-    return (max(lags) + 1) * period_hours
+    return max(lags) * period_hours
 
 
 def _cutoff_hours(publication_lag_hours: int, stale_hours: int) -> int:
