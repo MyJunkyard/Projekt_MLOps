@@ -369,6 +369,7 @@ def forecast_day(
         weather=weather or None,
         drop_na=False,
         tz=tz,
+        forecasts=snapshot.forecasts if run_cfg.features.forecast.enabled else None,
     )
     values = predict_day(served, frame, day)
     points = to_market_hours(day, layout, values, tz)
@@ -480,8 +481,17 @@ def run_forecast(
     if inputs == "live":
         store = store or InformationStore(forecast.store_dir)
         if fetch:
-            # The model inputs only: the ENTSO-E forecasts are not features yet.
-            summary = run_fetch(cfg, store, fetch_groups(cfg, forecasts=False))
+            # What the served model reads: its own feature tree (lookback,
+            # leaves, forecast inputs), without the forecast collection.
+            fetch_cfg = cfg.model_copy(
+                update={
+                    "features": served.run_cfg.features,
+                    "temporal": served.run_cfg.temporal,
+                }
+            )
+            summary = run_fetch(
+                fetch_cfg, store, fetch_groups(fetch_cfg, collect=False)
+            )
             if summary.failed:
                 logger.warning(
                     "store fetch had failed groups: %s",

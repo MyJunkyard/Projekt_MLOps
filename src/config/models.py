@@ -68,6 +68,18 @@ WeatherVariable = Literal[
     "precipitation",
 ]
 
+#: Weather variables of the day-ahead forecast leaf (``features.forecast.weather``):
+#: the ones JMA GSM archives in the Open-Meteo Previous Runs API since 2016.
+ForecastWeatherVariable = Literal[
+    "temperature_2m",
+    "cloud_cover",
+    "precipitation",
+    "wind_speed_10m",
+]
+
+#: Weather models of the Previous Runs API the forecast leaf may pin.
+ForecastWeatherModel = Literal["jma_gsm"]
+
 #: ENTSO-E generation sources mapped to ``*_mw`` columns.
 GenerationSource = Literal["wind", "solar", "coal", "gas", "nuclear", "hydro"]
 
@@ -901,6 +913,111 @@ class FeatureSelection(_Strict):
         return self
 
 
+class ForecastWeatherConfig(FeatureLeaf):
+    """``features.forecast.weather`` — weather forecasts for the target hour.
+
+    Family ``forecast.weather`` (``forecastable``, target-aligned): per
+    location of ``features.weather.locations`` the Open-Meteo Previous Runs
+    value ``{variable}_previous_day{lead_days}`` of the pinned ``model`` —
+    the value predicted ``lead_days`` × 24 h before the hour, so every hour
+    of the delivery day was forecast before the 12:00 D−1 origin. Training
+    and serving read the same field. ``wind_cube`` adds the cubed 10 m wind
+    (needs ``wind_speed_10m``); ``solar_proxy`` adds clear-sky irradiance ×
+    a cloud-cover factor (needs ``cloud_cover``).
+    """
+
+    model: ForecastWeatherModel = "jma_gsm"
+    lead_days: Annotated[int, Field(ge=2, le=7)] = 2
+    variables: list[ForecastWeatherVariable] = [
+        "temperature_2m",
+        "cloud_cover",
+        "precipitation",
+        "wind_speed_10m",
+    ]
+    wind_cube: bool = True
+    solar_proxy: bool = True
+
+    @field_validator("variables")
+    @classmethod
+    def _dedupe_sort(cls, v: list[Any]) -> list[Any]:
+        """Dedupe and sort: the values are a set, order carries no meaning."""
+        return _unique_sorted(v)
+
+    @model_validator(mode="after")
+    def _derived_need_their_variable(self) -> "ForecastWeatherConfig":
+        """The wind cube needs the wind, the solar proxy the cloud cover."""
+        if self.wind_cube and "wind_speed_10m" not in self.variables:
+            raise ValueError("features.forecast.weather.wind_cube needs wind_speed_10m")
+        if self.solar_proxy and "cloud_cover" not in self.variables:
+            raise ValueError("features.forecast.weather.solar_proxy needs cloud_cover")
+        return self
+
+
+class ForecastLoadConfig(FeatureLeaf):
+    """``features.forecast.load`` — the ENTSO-E day-ahead load forecast (6.1.B).
+
+    Family ``forecast.load`` (``forecastable``, target-aligned): the forecast
+    for the target hour, and its deviation from the actual load's mean over
+    ``dev_window_hours`` ending ``dev_gap_hours`` before the hour (known at
+    the origin; at least 24 h so the window never reaches past the cutoff).
+    """
+
+    dev_window_hours: PositiveInt = 168
+    dev_gap_hours: Annotated[int, Field(ge=24)] = 48
+
+
+class ForecastImpliedConfig(FeatureLeaf):
+    """``features.forecast.implied`` — implied wind/solar generation forecast.
+
+    Family ``forecast.implied`` (``forecastable``, target-aligned): the
+    location-mean forecast wind cube and solar proxy of
+    ``forecast.weather`` times a trailing **capacity factor** — observed
+    wind/solar MW over the same forecast proxy, summed over
+    ``cf_window_hours`` ending ``cf_gap_hours`` before the hour (known at
+    the origin; dividing by past forecasts also absorbs the model's bias).
+    Columns: implied wind and solar MW, both capacity factors, and the
+    implied residual load (the ``forecast.load`` forecast, else the load one
+    week earlier, minus implied wind and solar) as a deviation from the
+    residual load's trailing mean (the ``forecast.load`` window and gap).
+    """
+
+    cf_window_hours: PositiveInt = 672
+    cf_gap_hours: Annotated[int, Field(ge=24)] = 48
+
+
+class ForecastConfig(_Strict):
+    """``features.forecast`` — day-ahead forecasts for the target hour.
+
+    The families are ``forecastable`` and target-aligned: a step reads the
+    forecast for its own target hour. Only lead 0 (the first delivery day)
+    is served, because a target-aligned value for ``D + 1`` would be a
+    forecast made after the origin (:class:`PipelineConfig` validates the
+    horizon). TODO: Stage 5 - lead-indexed vintages for longer horizons.
+    """
+
+    weather: ForecastWeatherConfig = ForecastWeatherConfig()
+    load: ForecastLoadConfig = ForecastLoadConfig()
+    implied: ForecastImpliedConfig = ForecastImpliedConfig()
+
+    @property
+    def enabled(self) -> bool:
+        """Whether any forecast leaf is enabled."""
+        return self.weather.enabled or self.load.enabled or self.implied.enabled
+
+    @model_validator(mode="after")
+    def _implied_needs_weather(self) -> "ForecastConfig":
+        """The implied generation is built from the weather forecast proxies."""
+        weather = self.weather
+        if self.implied.enabled and not (
+            weather.enabled and weather.wind_cube and weather.solar_proxy
+        ):
+            raise ValueError(
+                "features.forecast.implied needs features.forecast.weather enabled "
+                "with wind_cube and solar_proxy"
+            )
+        return self
+
+
 #: Feature config keys that no longer exist, with where their content lives.
 _LEGACY_FEATURE_KEYS: dict[str, str] = {
     "lags": "features.target.recent (hours) and features.target.rolling (windows)",
@@ -927,7 +1044,29 @@ class FeaturesConfig(_Strict):
     weather: WeatherConfig = WeatherConfig()
     target: TargetConfig = TargetConfig()
     external: ExternalConfig = ExternalConfig()
+    forecast: ForecastConfig = ForecastConfig()
     select: FeatureSelection | None = None
+
+    @model_validator(mode="after")
+    def _forecasts_need_actuals(self) -> "FeaturesConfig":
+        """Forecast leaves compare with actuals the external leaves acquire."""
+        forecast, external = self.forecast, self.external
+        if (forecast.load.enabled or forecast.implied.enabled) and not (
+            external.load.enabled
+        ):
+            raise ValueError(
+                "features.forecast.load / implied need features.external.load "
+                "enabled (the actual load of their deviation)"
+            )
+        if forecast.implied.enabled and not (
+            external.generation.enabled
+            and {"wind", "solar"} <= set(external.generation.sources)
+        ):
+            raise ValueError(
+                "features.forecast.implied needs features.external.generation "
+                "enabled with the wind and solar sources (its capacity factors)"
+            )
+        return self
 
     @model_validator(mode="before")
     @classmethod
@@ -1312,6 +1451,37 @@ class PipelineConfig(_Strict):
                 f"model.target_transform.window_hours ({transform.window_hours}) "
                 f"must equal features.target.scale.window_hours "
                 f"({scale.window_hours})"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _forecast_features_lead_zero(self) -> "PipelineConfig":
+        """Forecast features are served for the first delivery day only.
+
+        A target-aligned forecast for ``D + 1`` would be read from a row whose
+        forecast was made after the origin.
+
+        Raises:
+            ValueError: For a non-hourly resolution, the ``native`` strategy, or
+                a multi-step horizon beyond 24 hours.
+        """
+        if not self.features.forecast.enabled:
+            return self
+        temporal = self.temporal
+        if temporal.resolution != "hourly":
+            raise ValueError(
+                "features.forecast.* needs temporal.resolution: hourly"
+            )
+        if temporal.strategy == "native":
+            raise ValueError(
+                "features.forecast.* is not supported with temporal.strategy: "
+                "native yet (sequence models)"
+            )
+        if temporal.strategy != "single_step" and temporal.horizon > 24:
+            raise ValueError(
+                f"features.forecast.* needs temporal.horizon <= 24 (got "
+                f"{temporal.horizon}): a forecast for a later delivery day is "
+                "not known at the origin in its target-aligned form"
             )
         return self
 

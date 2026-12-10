@@ -123,6 +123,22 @@ FAMILIES: dict[str, FamilySpec] = {
         "external.residual features as (value - rolling median) / rolling MAD "
         "of their series at the cutoff",
     ),
+    # Day-ahead forecasts for the target hour (lead 0; target-aligned).
+    "forecast.weather": FamilySpec(
+        "forecastable",
+        "weather forecasts for the target hour per location (Open-Meteo "
+        "Previous Runs, pinned model and lead): variables, wind cube, solar proxy",
+    ),
+    "forecast.load": FamilySpec(
+        "forecastable",
+        "ENTSO-E day-ahead load forecast for the target hour and its deviation "
+        "from the actual load's trailing mean",
+    ),
+    "forecast.implied": FamilySpec(
+        "forecastable",
+        "implied wind/solar generation forecast (forecast proxy x trailing "
+        "capacity factor) and the implied residual-load deviation",
+    ),
     # Produced by temporal.strategy, not by a features.* leaf.
     "horizon": FamilySpec("known_future", "forecast step 1..H of a shared model"),
 }

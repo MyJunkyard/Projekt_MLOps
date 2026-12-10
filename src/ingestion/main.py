@@ -16,6 +16,7 @@ from src.config import load_config
 from src.ingestion.cache import clip_to_window
 from src.ingestion.cross_border import ingest_cross_border_flows
 from src.ingestion.entsoe import ingest_generation_mix, ingest_prices
+from src.ingestion.forecasts.cache import ingest_forecast_inputs
 from src.ingestion.manifest import (
     ensure_consistent_sources,
     save_raw_data,
@@ -234,6 +235,13 @@ def main():
         )
     else:
         logger.debug("weather.level disabled — skipping weather ingest")
+
+    # Day-ahead forecasts for the target hour (features.forecast.*): the
+    # training history of the forecast leaves, cached for featurise.
+    if cfg.features.forecast.enabled:
+        run_sources.update(
+            ingest_forecast_inputs(cfg, raw_path, window.start, window.end)
+        )
 
     # Source-consistency gate: all-synthetic runs are a
     # valid offline mode; any real+synthetic mix poisons training and is

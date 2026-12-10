@@ -184,6 +184,32 @@ features:
     residual_relative:
       enabled: true
       window_hours: 672                 # 28 days
+  # Day-ahead forecasts FOR the target hour (forecastable, target-aligned;
+  # lead 0 only: hourly, horizon <= 24, not native). Off by default: enabling
+  # needs `make ingest` (forecast caches) and a new superset. Series H / EXP-033.
+  forecast:
+    # Open-Meteo Previous Runs: {variable}_previous_day{lead_days} of the pinned
+    # model, at every features.weather.locations; + 10 m wind cube, solar proxy.
+    weather:
+      enabled: false
+      model: jma_gsm                    # archived since 2016 (training = serving source)
+      lead_days: 2                      # 2 = every hour of D forecast before the origin
+      variables: [cloud_cover, precipitation, temperature_2m, wind_speed_10m]
+      wind_cube: true
+      solar_proxy: true
+    # ENTSO-E day-ahead load forecast (6.1.B) and its deviation from the actual
+    # load's mean over dev_window_hours ending dev_gap_hours before the hour.
+    load:
+      enabled: false
+      dev_window_hours: 168
+      dev_gap_hours: 48
+    # Implied wind/solar MW = forecast proxy x trailing capacity factor
+    # (observed MW / forecast proxy over cf_window_hours ending cf_gap_hours
+    # before the hour), and the implied residual-load deviation.
+    implied:
+      enabled: false
+      cf_window_hours: 672
+      cf_gap_hours: 48
   # The columns THIS run trains on: {families: [...], columns: [...]}.
   # Families are exact leaf names from src/common/families.py (e.g.
   # calendar.basic, target.seasonal, weather.level, external.generation);

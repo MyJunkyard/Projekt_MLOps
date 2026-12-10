@@ -160,15 +160,18 @@ def _content_view(cfg: PipelineConfig) -> dict[str, Any]:
     (its market clock defines delivery days, slots and origins) and the
     ``FEATURE_SEMANTICS_VERSION`` of the feature code.
     ``features.select`` is excluded by design: it chooses what a run trains
-    on, not what the superset contains.
+    on, not what the superset contains. ``features.forecast`` is excluded
+    while none of its leaves is enabled, so adding that area left existing
+    supersets' hashes unchanged.
     """
+    exclude = {"select"} if cfg.features.forecast.enabled else {"select", "forecast"}
     return {
         "feature_semantics_version": FEATURE_SEMANTICS_VERSION,
         "target_col": cfg.data.target_col,
         "bidding_zone": cfg.data.entsoe.bidding_zone,
         "resolution": cfg.temporal.resolution,
         "target_aggregation": cfg.temporal.effective_target_aggregation,
-        "features": cfg.features.model_dump(exclude={"select"}),
+        "features": cfg.features.model_dump(exclude=exclude),
     }
 
 

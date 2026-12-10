@@ -20,6 +20,13 @@ after today:
   so each fetch is a vintage. Collected for future features, not model
   inputs yet.
 
+- **Forecast-feature inputs** of the config's ``features.forecast`` leaves:
+  per location the Open-Meteo Previous Runs values of the pinned model and
+  lead (source ``openmeteo_previous_runs_{model}_day{lead}``), from the
+  lookback start to the end of the delivery day, and the ENTSO-E load
+  forecast. Hours the API would fill from a fresher run (the
+  ``previous_day{N}`` run does not exist yet) are not stored.
+
 An hour of an ENTSO-E series is stored only once it is **complete**: all of
 its quarter-hours for quarter-hourly data (:func:`complete_hours`), and every
 production type of a generation source. A partly published hour therefore
@@ -55,6 +62,12 @@ from src.ingestion.entsoe import (
     download_wind_solar_forecast,
     map_generation_sources,
     redact_api_key,
+)
+from src.ingestion.forecasts.previous_runs import (
+    download_previous_runs,
+    model_last_run,
+    previous_runs_source,
+    proper_lead_hours,
 )
 from src.ingestion.manifest import SOURCE_ENTSOE
 from src.ingestion.weather.forecast import (
@@ -105,9 +118,11 @@ def native_step(index: pd.DatetimeIndex) -> pd.Timedelta:
 def complete_hours(frame: pd.DataFrame) -> pd.DataFrame:
     """Hourly means of the hours each column has completely.
 
-    A column's step is its median spacing (:func:`native_step`); an hour is
-    complete when it holds ``1h / step`` values (4 for quarter-hourly data, 1
-    for hourly). Incomplete hours are left out, never averaged.
+    A column's step is its median spacing **per UTC day**
+    (:func:`native_step`), so a series that changes resolution (ENTSO-E moved
+    series from hourly to 15 min) keeps both parts; an hour is complete when
+    it holds ``1h / step`` values (4 for quarter-hourly data, 1 for hourly).
+    Incomplete hours are left out, never averaged.
 
     Args:
         frame: Values indexed by tz-aware UTC timestamps (any columns).
@@ -122,9 +137,16 @@ def complete_hours(frame: pd.DataFrame) -> pd.DataFrame:
         values = values[~values.index.duplicated(keep="last")].sort_index()
         if values.empty:
             continue
-        expected = max(1, round(_ONE_HOUR / native_step(values.index)))
+        days = values.index.floor("D")
+        per_day = {
+            day: max(1, round(_ONE_HOUR / native_step(part.index)))
+            for day, part in values.groupby(days)
+        }
         grouped = values.groupby(values.index.floor("h"))
         means, counts = grouped.mean(), grouped.count()
+        expected = pd.Series(
+            [per_day[hour.floor("D")] for hour in counts.index], index=counts.index
+        )
         columns[column] = means[counts == expected]
     if not columns:
         empty = pd.DataFrame(columns=frame.columns, dtype=float)
@@ -349,22 +371,57 @@ def _wind_solar_forecast_group(cfg: PipelineConfig) -> FetchGroup:
     )
 
 
+def _previous_runs_group(cfg: PipelineConfig, location: str) -> FetchGroup:
+    """One location's Previous Runs forecasts (``forecast.weather``).
+
+    Only hours whose ``previous_day{N}`` run exists are kept: for later hours
+    the API serves the newest run, which training never saw.
+    """
+    leaf = cfg.features.forecast.weather
+
+    def download(window: FetchWindow) -> pd.DataFrame:
+        frame = download_previous_runs(
+            location,
+            leaf.variables,
+            leaf.model,
+            leaf.lead_days,
+            window.start,
+            window.end,
+        )
+        last_run, interval = model_last_run(leaf.model)
+        keep = proper_lead_hours(frame["timestamp"], leaf.lead_days, last_run, interval)
+        return frame.loc[keep].rename(
+            columns={v: weather_feature_name(v, location) for v in leaf.variables}
+        )
+
+    return FetchGroup(
+        f"{FORECAST_GROUP_PREFIX}previous_runs:{location}",
+        KIND_FORECAST,
+        previous_runs_source(leaf.model, leaf.lead_days),
+        download,
+    )
+
+
 def fetch_groups(
     cfg: PipelineConfig,
     *,
     actuals: bool = True,
     weather: bool = True,
     forecasts: bool = True,
+    collect: bool = True,
 ) -> list[FetchGroup]:
     """The request groups the config's enabled leaves need.
 
     Args:
-        cfg: Pipeline config.
+        cfg: Pipeline config (a model's features for a forecast run).
         actuals: Include the ENTSO-E actuals groups.
         weather: Include the weather groups (only when ``weather.level`` is
             enabled).
-        forecasts: Include the ENTSO-E forecast groups (only with
-            ``serving.forecast.collect_entsoe_forecasts``).
+        forecasts: Include the forecast groups: the inputs of the enabled
+            ``features.forecast`` leaves and, with ``collect``, the ENTSO-E
+            forecast collection.
+        collect: Include the ENTSO-E forecast collection (load, wind/solar;
+            only with ``serving.forecast.collect_entsoe_forecasts``).
 
     Returns:
         The groups, prices first.
@@ -381,8 +438,17 @@ def fetch_groups(
         groups.extend(
             _weather_group(cfg, loc) for loc in cfg.features.weather.locations
         )
-    if forecasts and cfg.serving.forecast.collect_entsoe_forecasts:
-        groups.extend([_load_forecast_group(cfg), _wind_solar_forecast_group(cfg)])
+    if forecasts:
+        leaves = cfg.features.forecast
+        if leaves.weather.enabled:
+            groups.extend(
+                _previous_runs_group(cfg, loc) for loc in cfg.features.weather.locations
+            )
+        collecting = collect and cfg.serving.forecast.collect_entsoe_forecasts
+        if collecting or leaves.load.enabled:
+            groups.append(_load_forecast_group(cfg))
+        if collecting:
+            groups.append(_wind_solar_forecast_group(cfg))
     return groups
 
 

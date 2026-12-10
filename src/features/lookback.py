@@ -18,6 +18,7 @@ from dataclasses import dataclass
 
 from src.common.clock import DAYS_PER_PERIOD, ORIGIN_LOCAL_HOUR
 from src.config.models import FeaturesConfig, SeasonalConfig, TemporalConfig
+from src.features.forecast import observed_history_hours
 
 #: Hours of history added to every reach: one day, for DST days and the
 #: hour boundaries of the cutoffs.
@@ -171,6 +172,8 @@ def required_history_hours(
         cutoff = _cutoff_hours(group.publication_lag_hours, group.stale_hours)
         reaches.append(cutoff + _max(group.spans))
         reaches.append(_seasonal_hours(group.seasonal, resolution))
+    # Forecast windows end a fixed gap before each hour of D (not at a cutoff).
+    reaches.append(observed_history_hours(features))
     return _max(reaches) + MARGIN_HOURS
 
 

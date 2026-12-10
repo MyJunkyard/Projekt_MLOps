@@ -89,8 +89,11 @@ from src.features.calendar import (
     add_holiday_proximity_features,
     add_long_weekend_feature,
 )
+from src.features.forecast import forecast_blocks
 from src.features.naming import make_rolling_name
 from src.features.resample import period_frame
+from src.ingestion.forecasts import ForecastInputs
+from src.ingestion.forecasts.cache import load_forecast_inputs
 from src.ingestion.weather import (
     load_weather_cache,
     weather_feature_name,
@@ -836,6 +839,30 @@ def _drop_nan_rows(df: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 
 
+def _run_forecast(
+    rows: pd.DataFrame,
+    features: FeaturesConfig,
+    forecasts: ForecastInputs,
+    declared: dict[str, ColumnSpec],
+    tz: str,
+) -> None:
+    """Forecast leaves ``forecast.weather`` / ``forecast.load`` / ``forecast.implied``.
+
+    Values for the target hour itself (``alignment="target"``; lead 0 only,
+    see ``features.forecast``).
+    """
+    for block in forecast_blocks(rows, features, forecasts, tz):
+        logger.info("Adding %s (%d columns)", block.family, len(block.columns))
+        _add_columns(
+            rows,
+            declared,
+            {name: (values, "target") for name, values in block.columns.items()},
+            block.family,
+            block.description,
+            derived_from=block.derived_from,
+        )
+
+
 def build_features(
     df: pd.DataFrame,
     features: FeaturesConfig,
@@ -844,6 +871,7 @@ def build_features(
     weather: dict[str, pd.DataFrame] | None = None,
     drop_na: bool = True,
     tz: str = DEFAULT_MARKET_TZ,
+    forecasts: ForecastInputs | None = None,
 ) -> tuple[pd.DataFrame, FeatureSchema]:
     """Build the period frame and every enabled feature leaf (pre-split).
 
@@ -858,7 +886,8 @@ def build_features(
     2. external leaves (at each leaf's publication cutoff);
     3. calendar leaves (of the target period);
     4. weather leaves (at the weather cutoff);
-    5. price-history leaves (prices up to the end of the day before).
+    5. forecast leaves (forecasts for the target hour);
+    6. price-history leaves (prices up to the end of the day before).
 
     The returned :class:`FeatureSchema` is the metadata counterpart of the
     frame (pinned equal to ``df.columns`` before return — drift fails fast).
@@ -882,6 +911,8 @@ def build_features(
         drop_na: Drop rows with any NaN (``True``, default) or keep them for
             superset materialisation (``False``).
         tz: Market timezone of the bidding zone.
+        forecasts: The forecast series of the ``forecast.*`` leaves
+            (``ingestion.forecasts``); required when one is enabled.
 
     Returns:
         A ``(df, schema)`` tuple: the featurised period frame and the
@@ -947,6 +978,14 @@ def build_features(
                 "pass it as `weather`."
             )
         rows = _run_weather(rows, features, weather, declared, resolution, tz)
+
+    if features.forecast.enabled:
+        if forecasts is None:
+            raise ValueError(
+                "features.forecast.* is enabled but no forecast inputs were "
+                "supplied — load them in features.main() and pass `forecasts`."
+            )
+        _run_forecast(rows, features, forecasts, declared, tz)
 
     weight_lag_hours = (
         features.external.load.availability_lag_hours
@@ -1019,6 +1058,13 @@ def main() -> None:
     else:
         logger.debug("Weather features disabled — no weather merge")
 
+    forecasts: ForecastInputs | None = None
+    if cfg.features.forecast.enabled:
+        logger.info("Loading the forecast caches (features.forecast)")
+        forecasts = load_forecast_inputs(
+            cfg, cfg.data.raw_path, df["timestamp"].min(), df["timestamp"].max()
+        )
+
     logger.info("Engineering features (superset: all enabled leaves, NaNs kept)")
     df, schema = build_features(
         df,
@@ -1028,6 +1074,7 @@ def main() -> None:
         weather=weather,
         drop_na=False,
         tz=market_tz(cfg.data.entsoe.bidding_zone),
+        forecasts=forecasts,
     )
 
     logger.debug("Superset columns after engineering: %s", list(df.columns))

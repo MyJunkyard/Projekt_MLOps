@@ -20,6 +20,13 @@ Two builders produce the same snapshot:
   (``data/raw/entsoe_prices.csv`` and the weather archive cache), for
   backfills and the parity test against evaluate.
 
+With ``features.forecast`` leaves, a snapshot also holds the forecasts *for*
+``D`` (:class:`~src.ingestion.forecasts.ForecastInputs`): the Previous Runs
+weather of the pinned model and lead and the day-ahead load forecast, from
+the lookback start to the end of ``D`` — from the training caches (archive)
+or the store's newest vintage at the decision time (live). A forecast has
+no cutoff and cannot be stale-shifted: every hour of ``D`` must be there.
+
 :func:`check_coverage` then compares every series a model needs with its
 cutoff. A late observed series (ENTSO-E actual or weather) within
 ``serving.forecast.max_stale_hours`` is reported as stale (the forecast path
@@ -28,8 +35,10 @@ or incomplete prices raise :class:`MissingInputsError`, which the API
 answers with 503.
 
 Snapshots are written to ``serving.forecast.inputs_dir/{builder}/{D}.parquet``
-(series as columns, weather as ``{location}__{variable}``) plus ``{D}.json``
-(the metadata): the record of what each forecast was made from.
+(series as columns, weather as ``{location}__{variable}``), the forecasts to
+``{D}.forecasts.parquet`` (``forecast:{location}__{variable}``,
+``forecast:load_mw``), plus ``{D}.json`` (the metadata): the record of what
+each forecast was made from.
 """
 
 from __future__ import annotations
@@ -46,9 +55,17 @@ import pandas as pd
 
 from src.common.clock import cutoff_utc, day_start_utc, market_tz, origin_utc
 from src.common.schema import FeatureSchema
-from src.config.models import PipelineConfig
+from src.config.models import LOAD_COLUMN, PipelineConfig
+from src.features.forecast import (
+    FORECAST_SERIES_PREFIX,
+    forecast_history_hours,
+    forecast_series,
+)
 from src.features.lookback import required_history_hours
 from src.features.main import DERIVED_SERIES_SOURCES, load_raw_data
+from src.ingestion.forecasts import ForecastInputs
+from src.ingestion.forecasts.cache import load_forecast_inputs
+from src.ingestion.forecasts.previous_runs import previous_runs_source
 from src.ingestion.manifest import SOURCE_ENTSOE
 from src.ingestion.weather import load_weather_cache
 from src.ingestion.weather.forecast import SOURCE_OPEN_METEO_FORECAST
@@ -184,6 +201,8 @@ class InputSnapshot:
             external columns (NaN after each cutoff and where unknown).
         weather: Per location, ``timestamp`` + the weather variables.
         meta: Decision time, sources, window and cutoffs (JSON-serialisable).
+        forecasts: The forecasts for ``D`` of the ``forecast.*`` leaves (from
+            the window start to the end of ``D``).
     """
 
     delivery_date: pd.Timestamp
@@ -191,9 +210,12 @@ class InputSnapshot:
     raw: pd.DataFrame
     weather: dict[str, pd.DataFrame] = field(default_factory=dict)
     meta: dict[str, Any] = field(default_factory=dict)
+    forecasts: ForecastInputs = field(default_factory=ForecastInputs)
 
     def series(self, name: str) -> pd.Series:
-        """One raw or weather series indexed by UTC hour."""
+        """One raw, weather or forecast (``forecast:…``) series by UTC hour."""
+        if name.startswith(FORECAST_SERIES_PREFIX):
+            return _forecast_series(self.forecasts, name)
         if name in self.raw.columns:
             return self.raw.set_index("timestamp")[name]
         location, variable = parse_weather_feature_name(name)
@@ -201,6 +223,32 @@ class InputSnapshot:
         if frame is None or variable not in frame.columns:
             return pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC"))
         return frame.set_index("timestamp")[variable]
+
+
+_EMPTY = pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC"))
+
+
+def _forecast_series(forecasts: ForecastInputs, name: str) -> pd.Series:
+    """A ``forecast:…`` series of the snapshot's forecasts by UTC hour."""
+    bare = name.removeprefix(FORECAST_SERIES_PREFIX)
+    if bare == LOAD_COLUMN:
+        load = forecasts.load
+        return _EMPTY if load is None else load.set_index("timestamp")[LOAD_COLUMN]
+    location, variable = parse_weather_feature_name(bare)
+    frame = forecasts.weather.get(location)
+    if frame is None or variable not in frame.columns:
+        return _EMPTY
+    return frame.set_index("timestamp")[variable]
+
+
+def delivery_day_hours(
+    run_cfg: PipelineConfig, delivery_date: pd.Timestamp
+) -> pd.DatetimeIndex:
+    """The UTC hours of delivery day ``D`` (23, 24 or 25)."""
+    tz = market_tz(run_cfg.data.entsoe.bidding_zone)
+    day = pd.Timestamp(delivery_date).normalize()
+    bounds = day_start_utc(pd.DatetimeIndex([day, day + pd.Timedelta(days=1)]), tz)
+    return _hour_grid(bounds[0], bounds[1] - _ONE_HOUR)
 
 
 def _hour_grid(start: pd.Timestamp, end: pd.Timestamp) -> pd.DatetimeIndex:
@@ -257,6 +305,7 @@ def _finish(
     run_cfg: PipelineConfig,
     start: pd.Timestamp,
     meta: dict[str, Any],
+    forecasts: ForecastInputs | None = None,
 ) -> InputSnapshot:
     """Clip to the cutoffs, record the last hour per series, build the snapshot."""
     cutoffs = series_cutoffs(run_cfg, delivery_date)
@@ -275,6 +324,7 @@ def _finish(
         builder=builder,
         raw=raw.reset_index(),
         weather={loc: frame.reset_index() for loc, frame in weather.items()},
+        forecasts=forecasts or ForecastInputs(),
     )
     last = {}
     for name in cutoffs:
@@ -343,6 +393,10 @@ def build_archive_snapshot(
             weather[location] = frame.set_index("timestamp")[area.variables].reindex(
                 _hour_grid(start, end)
             )
+    forecasts = None
+    if run_cfg.features.forecast.enabled:
+        day_end = delivery_day_hours(run_cfg, delivery_date)[-1]
+        forecasts = load_forecast_inputs(run_cfg, cfg.data.raw_path, start, day_end)
     logger.info(
         "Archive snapshot for %s: %s .. %s from %s",
         pd.Timestamp(delivery_date).date(),
@@ -358,6 +412,7 @@ def build_archive_snapshot(
         run_cfg,
         start,
         {"weather_source": "openmeteo_archive", "raw_path": str(raw_path)},
+        forecasts,
     )
 
 
@@ -442,6 +497,9 @@ def build_live_snapshot(
         knowledge = vintages["knowledge_time"].max() if len(vintages) else None
     else:
         knowledge = None
+    forecasts = None
+    if run_cfg.features.forecast.enabled:
+        forecasts = _live_forecasts(store, run_cfg, delivery_date, when, start)
     logger.info(
         "Live snapshot for %s as of %s: %s .. %s",
         pd.Timestamp(delivery_date).date(),
@@ -464,7 +522,54 @@ def build_live_snapshot(
             ),
             "weather_vintage": None if knowledge is None else knowledge.isoformat(),
         },
+        forecasts,
     )
+
+
+def _live_forecasts(
+    store: InformationStore,
+    run_cfg: PipelineConfig,
+    delivery_date: pd.Timestamp,
+    when: pd.Timestamp,
+    start: pd.Timestamp,
+) -> ForecastInputs:
+    """The forecast leaves' inputs: the newest store vintage known at ``when``."""
+    leaves = run_cfg.features.forecast
+    grid = _hour_grid(start, delivery_day_hours(run_cfg, delivery_date)[-1])
+    weather: dict[str, pd.DataFrame] = {}
+    if leaves.weather.enabled:
+        leaf = leaves.weather
+        locations = run_cfg.features.weather.locations
+        names = [
+            weather_feature_name(v, loc) for loc in locations for v in leaf.variables
+        ]
+        records = store.as_of(
+            when,
+            kind=KIND_FORECAST,
+            source=previous_runs_source(leaf.model, leaf.lead_days),
+            series=names,
+            valid_start=grid[0],
+            valid_end=grid[-1],
+        )
+        wide = _store_frame(records, grid).reindex(columns=names)
+        for location in locations:
+            columns = [weather_feature_name(v, location) for v in leaf.variables]
+            frame = wide[columns].rename(
+                columns=lambda c: parse_weather_feature_name(c)[1]
+            )
+            weather[location] = frame.reset_index()
+    load = None
+    if leaves.load.enabled:
+        records = store.as_of(
+            when,
+            kind=KIND_FORECAST,
+            source=SOURCE_ENTSOE,
+            series=[LOAD_COLUMN],
+            valid_start=grid[0],
+            valid_end=grid[-1],
+        )
+        load = _store_frame(records, grid).reindex(columns=[LOAD_COLUMN]).reset_index()
+    return ForecastInputs(weather=weather, load=load)
 
 
 # ---------------------------------------------------------------------------
@@ -543,6 +648,11 @@ def check_coverage(
     behind: dict[str, int] = {}
     stale: dict[str, int] = {}
     for name in sorted(set(series)):
+        if name.startswith(FORECAST_SERIES_PREFIX):
+            problem = _forecast_gap(snapshot, run_cfg, name)
+            if problem:
+                missing[name] = problem
+            continue
         if name not in cutoffs:
             missing[name] = "not an input of the run's enabled leaves"
             continue
@@ -565,7 +675,7 @@ def check_coverage(
             stale[cutoff.leaf] = max(stale.get(cutoff.leaf, 0), hours)
     if missing:
         logger.error(
-            "Forecast inputs for %s incomplete: %s",
+            "Inputs for the forecast of %s incomplete: %s",
             snapshot.delivery_date.date(),
             missing,
         )
@@ -577,6 +687,30 @@ def check_coverage(
             stale,
         )
     return Coverage(stale_hours=stale, behind_hours=behind)
+
+
+def _forecast_gap(
+    snapshot: InputSnapshot, run_cfg: PipelineConfig, name: str
+) -> str | None:
+    """Why a forecast series cannot be used, or ``None``.
+
+    Every hour of ``D`` must be present (a forecast cannot be stale-shifted).
+    The weather proxies the capacity factors divide by also need at least
+    half of their window before ``D``.
+    """
+    values = snapshot.series(name)
+    hours = delivery_day_hours(run_cfg, snapshot.delivery_date)
+    absent = int(values.reindex(hours).isna().sum())
+    if absent:
+        day = snapshot.delivery_date.date()
+        return f"{absent} of the {len(hours)} hours of {day} missing"
+    history = forecast_history_hours(run_cfg.features)
+    if history and name != forecast_series(LOAD_COLUMN):
+        window = _hour_grid(hours[0] - history * _ONE_HOUR, hours[0] - _ONE_HOUR)
+        present = int(values.reindex(window).notna().sum())
+        if present < history // 2:
+            return f"only {present} of the {history} hours of history before D"
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -591,6 +725,64 @@ def snapshot_paths(
     stem = pd.Timestamp(delivery_date).date().isoformat()
     directory = Path(inputs_dir) / builder
     return directory / f"{stem}.parquet", directory / f"{stem}.json"
+
+
+def _forecasts_path(parquet: Path) -> Path:
+    """The forecasts' parquet next to a snapshot's parquet."""
+    return parquet.with_suffix(".forecasts.parquet")
+
+
+def _forecasts_frame(forecasts: ForecastInputs) -> pd.DataFrame | None:
+    """The forecasts as one wide frame (``forecast:…`` columns), or ``None``."""
+    parts = []
+    for location, frame in forecasts.weather.items():
+        parts.append(
+            frame.set_index("timestamp").rename(
+                columns=lambda c, loc=location: forecast_series(
+                    weather_feature_name(c, loc)
+                )
+            )
+        )
+    if forecasts.load is not None:
+        parts.append(
+            forecasts.load.set_index("timestamp").rename(
+                columns={LOAD_COLUMN: forecast_series(LOAD_COLUMN)}
+            )
+        )
+    if not parts:
+        return None
+    return pd.concat(parts, axis=1).sort_index().reset_index()
+
+
+def _read_forecasts(path: Path) -> ForecastInputs:
+    """Inverse of :func:`_forecasts_frame`."""
+    if not path.exists():
+        return ForecastInputs()
+    frame = pd.read_parquet(path)
+    frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True).dt.as_unit("ns")
+    weather: dict[str, list[str]] = {}
+    load = None
+    for column in frame.columns.drop("timestamp"):
+        bare = column.removeprefix(FORECAST_SERIES_PREFIX)
+        if bare == LOAD_COLUMN:
+            load = frame[["timestamp", column]].rename(columns={column: LOAD_COLUMN})
+        else:
+            weather.setdefault(parse_weather_feature_name(bare)[0], []).append(column)
+    return ForecastInputs(
+        weather={
+            location: frame[["timestamp", *columns]].rename(
+                columns=lambda c: (
+                    c
+                    if c == "timestamp"
+                    else parse_weather_feature_name(
+                        c.removeprefix(FORECAST_SERIES_PREFIX)
+                    )[1]
+                )
+            )
+            for location, columns in weather.items()
+        },
+        load=load,
+    )
 
 
 def save_snapshot(snapshot: InputSnapshot, inputs_dir: str | Path) -> Path:
@@ -608,6 +800,12 @@ def save_snapshot(snapshot: InputSnapshot, inputs_dir: str | Path) -> Path:
         )
         frame = frame.join(renamed, how="outer")
     frame.reset_index().to_parquet(parquet, index=False)
+    forecasts = _forecasts_frame(snapshot.forecasts)
+    forecasts_path = _forecasts_path(parquet)
+    if forecasts is not None:
+        forecasts.to_parquet(forecasts_path, index=False)
+    elif forecasts_path.exists():
+        forecasts_path.unlink()
     meta.write_text(json.dumps(snapshot.meta, indent=2), encoding="utf-8")
     logger.info("Saved %s input snapshot: %s", snapshot.builder, parquet)
     return parquet
@@ -653,4 +851,5 @@ def load_snapshot(
         raw=frame[raw_cols],
         weather=weather,
         meta=json.loads(meta.read_text(encoding="utf-8")),
+        forecasts=_read_forecasts(_forecasts_path(parquet)),
     )

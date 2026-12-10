@@ -157,6 +157,37 @@ class TestMaterialisationHash:
             weighted
         )
 
+    def test_disabled_forecast_area_leaves_the_hash(self, tmp_path):
+        """Positive: settings of a disabled forecast area are not content."""
+        base = PipelineConfig.model_validate(_base_data(tmp_path))
+        tuned = PipelineConfig.model_validate(
+            {
+                **_base_data(tmp_path),
+                "features": {"forecast": {"load": {"dev_window_hours": 24}}},
+            }
+        )
+        assert compute_materialisation_hash(base) == compute_materialisation_hash(
+            tuned
+        )
+        assert "forecast" not in superset_module._content_view(base)["features"]
+
+    def test_enabled_forecast_leaf_changes_hash(self, tmp_path):
+        """Negative: an enabled forecast leaf is new content."""
+        load = {"external": {"load": {"enabled": True}}}
+        base = PipelineConfig.model_validate({**_base_data(tmp_path), "features": load})
+        enabled = PipelineConfig.model_validate(
+            {
+                **_base_data(tmp_path),
+                "features": {
+                    "external": {"load": {"enabled": True}},
+                    "forecast": {"load": {"enabled": True}},
+                },
+            }
+        )
+        assert compute_materialisation_hash(base) != compute_materialisation_hash(
+            enabled
+        )
+
     def test_feature_semantics_version_changes_hash(self, tmp_path, monkeypatch):
         """Negative: same config, new feature semantics = a stale superset."""
         cfg = PipelineConfig.model_validate({**_base_data(tmp_path), "features": {}})

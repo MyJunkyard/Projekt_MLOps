@@ -1014,6 +1014,102 @@ class TestServingForecastConfig:
 # ---------------------------------------------------------------------------
 # sequence models are not servable (planned for Stage 5)
 # ---------------------------------------------------------------------------
+class TestForecastFeatures:
+    """``features.forecast`` — leaves, dependencies, the lead-0 rule."""
+
+    @staticmethod
+    def _raw(forecast: dict, **extra) -> dict:
+        raw = _minimal_raw()
+        raw["features"] = {
+            "external": {
+                "load": {"enabled": True},
+                "generation": {"enabled": True, "sources": ["solar", "wind"]},
+            },
+            "forecast": forecast,
+        }
+        raw.update(extra)
+        return raw
+
+    _ALL = {
+        "weather": {"enabled": True},
+        "load": {"enabled": True},
+        "implied": {"enabled": True},
+    }
+
+    def test_defaults_disabled(self):
+        """Positive: the area is off by default, JMA day-2 pinned."""
+        forecast = PipelineConfig.model_validate(_minimal_raw()).features.forecast
+        assert not forecast.enabled
+        assert (forecast.weather.model, forecast.weather.lead_days) == ("jma_gsm", 2)
+        assert forecast.implied.cf_window_hours == 672
+        assert forecast.load.dev_gap_hours == 48
+
+    def test_all_leaves_with_their_sources(self):
+        """Positive: every leaf with load and wind/solar acquired."""
+        cfg = PipelineConfig.model_validate(self._raw(self._ALL))
+        assert cfg.features.forecast.enabled
+
+    def test_implied_needs_weather(self):
+        """Negative: no proxies, no implied generation."""
+        with pytest.raises(ValidationError, match="forecast.weather"):
+            PipelineConfig.model_validate(self._raw({"implied": {"enabled": True}}))
+
+    def test_solar_proxy_needs_cloud_cover(self):
+        """Negative: the solar proxy is built from the cloud cover."""
+        with pytest.raises(ValidationError, match="cloud_cover"):
+            weather = {"enabled": True, "variables": ["wind_speed_10m"]}
+            PipelineConfig.model_validate(self._raw({"weather": weather}))
+
+    def test_load_forecast_needs_actual_load(self):
+        """Negative: the deviation compares with the actual load."""
+        raw = _minimal_raw()
+        raw["features"] = {"forecast": {"load": {"enabled": True}}}
+        with pytest.raises(ValidationError, match="external.load"):
+            PipelineConfig.model_validate(raw)
+
+    def test_implied_needs_wind_and_solar(self):
+        """Negative: the capacity factors need observed wind and solar."""
+        raw = self._raw(self._ALL)
+        raw["features"]["external"]["generation"]["sources"] = ["coal"]
+        with pytest.raises(ValidationError, match="wind and solar"):
+            PipelineConfig.model_validate(raw)
+
+    def test_gap_reaches_back_past_the_cutoff(self):
+        """Negative: a window ending less than a day before the hour could
+        include hours after the cutoff."""
+        raw = self._raw({"load": {"enabled": True, "dev_gap_hours": 12}})
+        with pytest.raises(ValidationError, match="dev_gap_hours"):
+            PipelineConfig.model_validate(raw)
+
+    @pytest.mark.parametrize(
+        ("temporal", "match"),
+        [
+            ({"resolution": "daily", "target_aggregation": "mean"}, "hourly"),
+            ({"strategy": "native", "horizon": 24}, "native"),
+            ({"strategy": "shared", "horizon": 48}, "horizon <= 24"),
+        ],
+    )
+    def test_lead_zero_only(self, temporal, match):
+        """Negative: a target-aligned forecast beyond D is not known at the origin."""
+        raw = self._raw({"load": {"enabled": True}}, temporal=temporal)
+        with pytest.raises(ValidationError, match=match):
+            PipelineConfig.model_validate(raw)
+
+    @pytest.mark.parametrize(
+        "temporal",
+        [
+            {"strategy": "shared", "horizon": 24},
+            {"strategy": "direct", "horizon": 24},
+            {"strategy": "single_step", "horizon": 48},
+        ],
+    )
+    def test_served_strategies(self, temporal):
+        """Positive: one delivery day per origin (single_step ignores horizon)."""
+        PipelineConfig.model_validate(
+            self._raw({"load": {"enabled": True}}, temporal=temporal)
+        )
+
+
 class TestSequenceServingGuard:
     """``PipelineConfig`` rejects serving a sequence model type."""
 
