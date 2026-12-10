@@ -43,10 +43,10 @@ data:
     mode: rolling               # fixed | rolling
     val_days: 182               # rolling only
     test_days: 28               # rolling only
-  max_gap_periods: 2            # longest run of missing hours to impute (longer gaps stay NaN)
-  fill_method: ffill            # imputation method: ffill | interpolate
+  max_gap_periods: 0            # input gaps filled at ingest (0 = none; the target is never imputed)
+  fill_method: ffill            # used only when max_gap_periods > 0
   add_is_imputed_flag: true     # add an is_imputed column so downstream can handle imputed rows
-  drop_long_gaps: true          # drop rows still NaN after imputation
+  drop_long_gaps: true          # drop rows with an unfilled input gap (late-starting generation excepted)
   entsoe:
     bidding_zone: "PL"
     # ENTSO-E served PL day-ahead prices in PLN (not EUR) for delivery days
@@ -354,6 +354,8 @@ serving:
     weather_forecast_days: 2      # days after today collected per fetch (0..15; stored, not model inputs yet)
     max_stale_hours: 6            # an observed series (ENTSO-E, weather) may end this far before its cutoff
     collect_entsoe_forecasts: true  # store fetch also collects ENTSO-E day-ahead load + wind/solar forecasts
+    max_fill_hours: 2             # live inputs: fill gaps of at most this many hours between known values
+    fill_method: ffill            # live gap fill: ffill | interpolate
 
 monitoring:
   # Input-drift report (`make monitor`): Evidently HTML + MLflow metrics.

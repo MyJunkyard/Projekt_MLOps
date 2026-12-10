@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 
 from src.config.models import PipelineConfig
+from src.ingestion.entsoe_frames import psr_frame
 from src.store import KIND_ACTUAL, KIND_FORECAST, InformationStore
 from src.store import fetch as store_fetch
 from src.store.fetch import (
@@ -18,7 +19,6 @@ from src.store.fetch import (
     complete_hours,
     fetch_groups,
     fetch_window,
-    native_step,
     run_fetch,
 )
 
@@ -72,7 +72,6 @@ class TestCompleteHours:
         )
         hourly = complete_hours(pd.DataFrame({"x": np.arange(8.0)}, index=index))
         assert len(hourly) == 2
-        assert native_step(index) == pd.Timedelta(minutes=15)
 
     def test_missing_quarter_inside_an_hour_drops_it(self):
         """Negative: a quarter-hour gap makes that hour unknown."""
@@ -337,7 +336,7 @@ class TestDownloadGroups:
         )
         group = [g for g in fetch_groups(cfg) if g.name == "generation"][0]
         with mock.patch.object(
-            store_fetch, "download_generation_psr", return_value=psr
+            store_fetch, "download_generation_psr", return_value=psr_frame(psr)
         ):
             frame = group.download(fetch_window(cfg, NOW))
         assert frame.set_index("timestamp")["wind_mw"].dropna().tolist() == [11.0]
@@ -372,7 +371,7 @@ class TestDownloadGroups:
             g for g in fetch_groups(sample_config) if g.name == "forecast:wind_solar"
         ]
         with mock.patch.object(
-            store_fetch, "download_wind_solar_forecast", return_value=psr
+            store_fetch, "download_wind_solar_forecast", return_value=psr_frame(psr)
         ):
             frame = group[0].download(fetch_window(sample_config, NOW))
         frame = frame.set_index("timestamp")

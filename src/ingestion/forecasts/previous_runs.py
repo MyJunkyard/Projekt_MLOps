@@ -31,8 +31,6 @@ PREVIOUS_RUNS_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
 MODEL_META_URL = "https://api.open-meteo.com/data/{model}/static/meta.json"
 #: Manifest ``source`` of the Previous Runs caches.
 SOURCE_PREVIOUS_RUNS = "open-meteo-previous-runs"
-#: Longest gap (hours) filled by interpolation (inside the series only).
-MAX_FILL_HOURS = 6
 
 
 def previous_runs_field(variable: str, lead_days: int) -> str:
@@ -118,8 +116,7 @@ def download_previous_runs(
 
     Returns:
         A frame with a tz-aware UTC ``timestamp`` and one float column per
-        variable (the suffix stripped), gaps up to :data:`MAX_FILL_HOURS`
-        interpolated.
+        variable (the suffix stripped); missing values stay NaN.
 
     Raises:
         RuntimeError: If a request fails after retries or a field is missing.
@@ -148,7 +145,6 @@ def download_previous_runs(
     frame = pd.concat(chunks, ignore_index=True).set_index("timestamp").sort_index()
     frame = frame[~frame.index.duplicated(keep="last")]
     frame.columns = list(variables)
-    frame = frame.interpolate(limit=MAX_FILL_HOURS, limit_area="inside")
     logger.info(
         "Previous Runs %s %s day%d for %s: %d hours (%s .. %s)",
         model,

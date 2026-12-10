@@ -23,14 +23,16 @@ from src.ingestion.entsoe import (
     _resolve_bidding_zone,
     download_entsoe_data,
     generate_synthetic_data,
+    query_in_year_chunks,
 )
+from src.ingestion.entsoe_frames import hourly_frame
 from src.ingestion.main import main
 from src.ingestion.manifest import save_raw_data, write_manifest
 from src.ingestion.validation import (
     fill_gaps,
     forward_fill_gaps,
-    normalise_to_hourly,
     reindex_to_grid,
+    unpublished_mask,
     validate_entsoe_data,
     validate_schema,
 )
@@ -229,6 +231,74 @@ DAY_START = pd.Timestamp("2024-01-01 00:00", tz="UTC")
 DAY_END = pd.Timestamp("2024-01-01 23:00", tz="UTC")
 
 
+class TestQueryChunks:
+    TZ = "Europe/Warsaw"
+
+    def _calls(self, start: str, end: str, **kwargs) -> list[tuple]:
+        calls: list[tuple] = []
+
+        def query(a, b):
+            calls.append((a, b))
+            return pd.Series([1.0], index=pd.DatetimeIndex([a]))
+
+        query_in_year_chunks(
+            query,
+            pd.Timestamp(start, tz=self.TZ),
+            pd.Timestamp(end, tz=self.TZ),
+            self.TZ,
+            "test",
+            "PL",
+            **kwargs,
+        )
+        return calls
+
+    def test_year_chunks_split_at_new_year(self):
+        """Positive: the default splits at 1 January (local)."""
+        calls = self._calls("2023-06-01", "2025-02-01 23:00")
+        assert [a.year for a, _ in calls] == [2023, 2024, 2025]
+        assert calls[0][1] == pd.Timestamp("2024-01-01 01:00", tz=self.TZ)
+
+    def test_month_chunks_split_at_each_month(self):
+        """Positive: monthly chunks start on the first of each month."""
+        calls = self._calls("2024-11-15", "2025-01-10 23:00", months_per_chunk=1)
+        assert [a for a, _ in calls] == [
+            pd.Timestamp("2024-11-15", tz=self.TZ),
+            pd.Timestamp("2024-12-01", tz=self.TZ),
+            pd.Timestamp("2025-01-01", tz=self.TZ),
+        ]
+
+    def test_chunk_length_must_divide_a_year(self):
+        """Negative: chunks that do not tile a year are refused."""
+        with pytest.raises(ValueError, match="divide 12"):
+            self._calls("2024-01-01", "2024-02-01", months_per_chunk=5)
+
+    @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
+    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    def test_prices_are_queried_per_month(
+        self, mock_client_class, sample_config_stage2
+    ):
+        """Positive: a year-long request (which loses 31 Dec 00:00) is never made."""
+        client = mock_client_class.return_value
+
+        def prices(zone, start, end):
+            index = pd.date_range(start, end, freq="h", inclusive="left")
+            return pd.Series(1.0, index=index)
+
+        client.query_day_ahead_prices.side_effect = prices
+        download_entsoe_data(
+            sample_config_stage2.data.entsoe,
+            include_load=False,
+            start=pd.Timestamp("2024-01-01", tz="UTC"),
+            end=pd.Timestamp("2024-12-31", tz="UTC"),
+        )
+        spans = [
+            call.kwargs["end"] - call.kwargs["start"]
+            for call in client.query_day_ahead_prices.call_args_list
+        ]
+        assert len(spans) >= 12
+        assert max(spans) <= pd.Timedelta(days=32)
+
+
 class TestDownloadEntsoeData:
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
     @mock.patch("src.ingestion.entsoe.EntsoeClient")
@@ -303,9 +373,7 @@ class TestDownloadEntsoeData:
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
     @mock.patch("src.ingestion.entsoe.EntsoeClient")
-    def test_download_normalizes_area_tz_to_utc(
-        self, mock_client_class
-    ):
+    def test_download_normalizes_area_tz_to_utc(self, mock_client_class):
         """Regression: area-tz client returns become UTC timestamps.
 
         entsoe-py returns Europe/Warsaw indexes; the stored frame must be
@@ -545,8 +613,9 @@ class TestValidateEntsoeData:
         the fillable boundary (max_gap_periods=2) — no warning expected.
         """
         bad = sample_df.copy().drop(index=[5, 6]).reset_index(drop=True)
+        data = sample_config_stage2.data.model_copy(update={"max_gap_periods": 2})
         with caplog.at_level(logging.WARNING):
-            assert validate_entsoe_data(bad, sample_config_stage2.data) is True
+            assert validate_entsoe_data(bad, data) is True
         assert "gap" not in caplog.text.lower()
 
     def test_max_gap_periods_from_config(self, sample_df):
@@ -701,6 +770,7 @@ class TestFillGaps:
         assert set(stats.keys()) == {
             "n_imputed",
             "n_unfilled",
+            "n_unpublished",
             "max_gap_periods",
             "fill_method",
             "freq",
@@ -761,6 +831,83 @@ class TestFillGaps:
         assert stats["n_imputed"] == 0
         # is_imputed False for the unfilled rows (they weren't imputed)
         assert df_filled["is_imputed"].sum() == 0
+
+    @staticmethod
+    def _late_solar_frame() -> pd.DataFrame:
+        """48 hours; solar published from hour 24; a 1-hour price gap at 5."""
+        timestamps = pd.date_range("2020-04-08", periods=48, freq="h", tz="UTC")
+        solar = np.r_[np.full(24, np.nan), np.arange(24.0)]
+        prices = np.linspace(40, 60, 48)
+        prices[5] = np.nan
+        return pd.DataFrame(
+            {"timestamp": timestamps, "price_eur_mwh": prices, "solar_mw": solar}
+        )
+
+    def test_late_start_is_no_gap(self):
+        """Positive: hours before a series' first value are left NaN, not gaps.
+
+        The short price gap inside them is still filled.
+        """
+        df_filled, stats = fill_gaps(
+            self._late_solar_frame(), max_gap_periods=2, late_start_cols=["solar_mw"]
+        )
+        assert df_filled["price_eur_mwh"].notna().all()
+        assert df_filled["solar_mw"].iloc[:24].isna().all()
+        assert stats["n_unfilled"] == 0
+        assert stats["n_unpublished"] == 24
+
+    def test_late_start_without_exemption_is_a_long_gap(self):
+        """Negative: without ``late_start_cols`` the leading NaNs are a gap."""
+        df_filled, stats = fill_gaps(self._late_solar_frame(), max_gap_periods=2)
+        assert stats["n_unfilled"] == 24
+        assert np.isnan(df_filled["price_eur_mwh"].iloc[5])
+
+    def test_late_start_does_not_cover_later_gaps(self):
+        """Negative: a long gap after the first value still counts."""
+        frame = self._late_solar_frame()
+        frame.loc[30:39, "solar_mw"] = np.nan
+        _, stats = fill_gaps(frame, max_gap_periods=2, late_start_cols=["solar_mw"])
+        assert stats["n_unfilled"] == 10
+
+
+class TestNeverFill:
+    def test_target_gap_is_left_open(self):
+        """Negative: a column in ``never_fill`` keeps its 1-hour gap."""
+        timestamps = pd.date_range("2024-01-01", periods=6, freq="h", tz="UTC")
+        frame = pd.DataFrame(
+            {
+                "timestamp": timestamps,
+                "price_eur_mwh": [1.0, np.nan, 3.0, 4.0, 5.0, 6.0],
+                "load_mw": [1.0, np.nan, 3.0, 4.0, 5.0, 6.0],
+            }
+        )
+        filled, _ = fill_gaps(frame, max_gap_periods=2, never_fill=["price_eur_mwh"])
+        assert np.isnan(filled["price_eur_mwh"].iloc[1])
+        assert filled["load_mw"].iloc[1] == 1.0
+
+    def test_zero_gap_periods_fills_nothing(self):
+        """Positive: the default 0 leaves every gap open."""
+        timestamps = pd.date_range("2024-01-01", periods=3, freq="h", tz="UTC")
+        frame = pd.DataFrame({"timestamp": timestamps, "load_mw": [1.0, np.nan, 3.0]})
+        filled, stats = fill_gaps(frame, max_gap_periods=0)
+        assert np.isnan(filled["load_mw"].iloc[1])
+        assert stats["n_imputed"] == 0
+
+
+class TestUnpublishedMask:
+    def test_marks_cells_before_the_first_value(self):
+        """Positive: only the leading NaNs of the named column are marked."""
+        frame = pd.DataFrame(
+            {"a": [np.nan, np.nan, 1.0, np.nan], "b": [np.nan, 1.0, 1.0, 1.0]}
+        )
+        mask = unpublished_mask(frame, ["a"])
+        assert mask["a"].tolist() == [True, True, False, False]
+        assert not mask["b"].any()
+
+    def test_all_nan_column_is_not_a_late_start(self):
+        """Negative: a column without any value is missing, not late."""
+        frame = pd.DataFrame({"a": [np.nan, np.nan]})
+        assert not unpublished_mask(frame, ["a", "absent"]).any().any()
 
 
 # ---------------------------------------------------------------------------
@@ -873,8 +1020,10 @@ class TestMainEmptyDataGuard:
     def _empty_df():
         """An empty DataFrame with the schema a download would produce."""
         return pd.DataFrame(
-            {"timestamp": pd.Series(dtype="datetime64[ns, UTC]"),
-             "price_eur_mwh": pd.Series(dtype=float)}
+            {
+                "timestamp": pd.Series(dtype="datetime64[ns, UTC]"),
+                "price_eur_mwh": pd.Series(dtype=float),
+            }
         )
 
     @mock.patch("src.ingestion.entsoe.download_entsoe_data")
@@ -931,6 +1080,20 @@ class TestMainEmptyDataGuard:
         assert output_csv.exists()
         assert manifest_json.exists()
 
+    @mock.patch("src.ingestion.entsoe.download_entsoe_data")
+    @mock.patch("src.ingestion.main.load_config")
+    def test_missing_target_hour_stops_ingest(
+        self, mock_load_config, mock_download, tmp_path
+    ):
+        """Negative: a missing price hour is an error, never imputed."""
+        mock_load_config.return_value = self._make_cfg(tmp_path)
+        data = generate_synthetic_data(n_hours=48, start="2024-01-01")
+        mock_download.return_value = data.drop(index=[10]).reset_index(drop=True)
+
+        with pytest.raises(ValueError, match="never imputed"):
+            main()
+        assert not (tmp_path / "raw" / "entsoe_prices.csv").exists()
+
 
 # ---------------------------------------------------------------------------
 # main — native hourly grid
@@ -986,40 +1149,47 @@ class TestMainResolutionGrid:
 
     @mock.patch("src.ingestion.entsoe.download_entsoe_data")
     @mock.patch("src.ingestion.main.load_config")
-    def test_short_hourly_gap_imputed_at_daily_resolution(
+    def test_short_hourly_gap_judged_in_hours_at_daily_resolution(
         self, mock_load_config, mock_download, tmp_path
     ):
-        """Positive: a 2-hour gap is imputed hourly, not judged in days."""
+        """Negative: a 2-hour target gap is found hourly, not hidden in a day."""
         timestamps = pd.date_range("2024-01-01", periods=48, freq="h", tz="UTC")
         df = pd.DataFrame({"timestamp": timestamps, "price_eur_mwh": 50.0})
         mock_download.return_value = df.drop(index=[10, 11]).reset_index(drop=True)
         mock_load_config.return_value = self._cfg(tmp_path, "daily")
 
-        main()
-
-        output = pd.read_csv(tmp_path / "raw" / "entsoe_prices.csv")
-        assert len(output) == 48
-        assert int(output["is_imputed"].sum()) == 2
+        with pytest.raises(ValueError, match="2024-01-01 10:00Z, 2024-01-01 11:00Z"):
+            main()
 
 
-class TestQuarterHourNormalisation:
-    """``normalise_to_hourly`` — 15-minute MTU data becomes hourly means."""
+class TestHourlyFrame:
+    """``hourly_frame`` — quarter-hourly data becomes complete-hour means."""
 
-    def test_quarter_hours_averaged(self, caplog):
+    def test_quarter_hours_averaged(self):
         """Positive: four quarter-hours collapse into their hourly mean."""
         ts = pd.date_range("2025-10-01", periods=8, freq="15min", tz="UTC")
         df = pd.DataFrame(
             {"timestamp": ts, "price_eur_mwh": [1.0, 2.0, 3.0, 4.0, 5, 5, 5, 5]}
         )
-        with caplog.at_level(logging.WARNING, logger="src.ingestion.validation"):
-            out = normalise_to_hourly(df)
+        out = hourly_frame(df)
         assert list(out["timestamp"]) == [ts[0], ts[4]]
         assert list(out["price_eur_mwh"]) == pytest.approx([2.5, 5.0])
-        assert "sub-hourly" in caplog.text.lower()
 
-    def test_hourly_passthrough(self, sample_df):
-        """Negative: hourly data is returned unchanged (same object)."""
-        assert normalise_to_hourly(sample_df) is sample_df
+    def test_partial_hour_is_missing(self):
+        """Negative: a partly published hour is not a mean of its quarters."""
+        ts = pd.date_range("2025-10-01", periods=6, freq="15min", tz="UTC")
+        df = pd.DataFrame({"timestamp": ts, "price_eur_mwh": np.arange(6.0)})
+        out = hourly_frame(df)
+        assert list(out["timestamp"]) == [ts[0]]
+
+    def test_hourly_values_unchanged(self, sample_df):
+        """Positive: hourly data keeps every value."""
+        out = hourly_frame(sample_df[["timestamp", "price_eur_mwh"]])
+        pd.testing.assert_series_equal(
+            out["price_eur_mwh"].reset_index(drop=True),
+            sample_df["price_eur_mwh"].reset_index(drop=True),
+            check_names=False,
+        )
 
     def test_mixed_resolution_tail(self):
         """Positive: hourly history + quarter-hour tail -> one row per hour."""
@@ -1031,7 +1201,7 @@ class TestQuarterHourNormalisation:
                 "price_eur_mwh": [10.0, 20.0, 1.0, 2.0, 3.0, 4.0],
             }
         )
-        out = normalise_to_hourly(df)
+        out = hourly_frame(df)
         assert len(out) == 3
         assert out["price_eur_mwh"].iloc[-1] == pytest.approx(2.5)
 

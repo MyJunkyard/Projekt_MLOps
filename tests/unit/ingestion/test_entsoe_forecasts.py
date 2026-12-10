@@ -61,14 +61,17 @@ class TestDownloadLoadForecast:
 @mock.patch("src.ingestion.entsoe.EntsoeClient")
 class TestDownloadWindSolarForecast:
     def test_per_production_type_in_utc(self, client_class):
-        """Positive: the PSR columns come back unmapped, indexed in UTC."""
+        """Positive: canonical (type, flow) columns, unmapped, indexed in UTC."""
         client = client_class.return_value
         client.query_wind_and_solar_forecast.return_value = pd.DataFrame(
             {"Solar": np.zeros(4), "Wind Onshore": np.ones(4)},
             index=_local_index(4),
         )
         frame = download_wind_solar_forecast(_cfg(), START, END)
-        assert list(frame.columns) == ["Solar", "Wind Onshore"]
+        assert list(frame.columns) == [
+            ("Solar", "generation"),
+            ("Wind Onshore", "generation"),
+        ]
         assert str(frame.index.tz) == "UTC"
 
     def test_query_failure_propagates(self, client_class):

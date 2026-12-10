@@ -212,9 +212,27 @@ class TestLiveSnapshot:
         )
         assert load.dropna().index.max() == pd.Timestamp("2024-02-14 05:00Z")
 
+    def test_live_fill_follows_the_serving_setting(self, tmp_path):
+        """Negative: ``serving.forecast.max_fill_hours: 0`` leaves the hole."""
+        cfg = _config(tmp_path)
+        cfg.serving.forecast.max_fill_hours = 0
+        store = InformationStore(cfg.serving.forecast.store_dir)
+        raw = raw_frame()
+        hole = pd.Timestamp("2024-02-13 12:00Z")
+        raw.loc[raw["timestamp"] == hole, "load_mw"] = np.nan
+        store.append(
+            to_records(
+                raw, KIND_ACTUAL, SOURCE_ENTSOE, pd.Timestamp("2024-02-14 09:00Z")
+            )
+        )
+        snapshot = build_live_snapshot(
+            cfg, cfg, D, pd.Timestamp("2024-02-14 10:00Z"), store
+        )
+        assert np.isnan(snapshot.series("load_mw")[hole])
+
 
 class TestFillShortGaps:
-    """The ingest gap rule, per series, inner gaps only."""
+    """The live gap rule, per series, inner gaps only."""
 
     def _series(self, values):
         index = pd.date_range("2024-01-01", periods=len(values), freq="h", tz="UTC")

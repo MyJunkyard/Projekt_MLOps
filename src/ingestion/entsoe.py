@@ -48,6 +48,14 @@ from src.ingestion.cache import (
     clip_to_window,
     log_plan,
 )
+from src.ingestion.entsoe_frames import (
+    SOURCE_PSR_TYPES,
+    check_sources,
+    complete_hours,
+    map_generation_sources,
+    missing_hours_report,
+    psr_frame,
+)
 from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC
 from src.ingestion.window import IngestWindow, ingest_window
 
@@ -55,19 +63,6 @@ from src.ingestion.window import IngestWindow, ingest_window
 # and would bypass the configured src logger).
 MODULE_LOGGER_NAME = "src.ingestion.entsoe"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
-
-#: Lowercase substrings used to map entsoe-py per-PSR-type column names
-#: (e.g. ``"Wind Offshore"``, ``"Fossil Hard coal"``) to the configured
-#: generation sources. A source matches a column when any pattern is a
-#: substring of the lowercased column name; multiple matches are summed.
-PSR_TYPE_PATTERNS: dict[str, tuple[str, ...]] = {
-    "wind": ("wind",),
-    "solar": ("solar",),
-    "coal": ("hard coal", "brown coal", "lignite", "coal"),
-    "gas": ("fossil gas", "gas"),
-    "nuclear": ("nuclear",),
-    "hydro": ("hydro",),
-}
 
 _ONE_HOUR = pd.Timedelta(hours=1)
 
@@ -84,6 +79,18 @@ REQUEST_TIMEOUT_SECONDS = 120
 def entsoe_client(api_key: str) -> EntsoeClient:
     """An entsoe-py client with the request timeout set."""
     return EntsoeClient(api_key=api_key, timeout=REQUEST_TIMEOUT_SECONDS)
+
+
+#: Format of the price/load cache: v2 = prices queried in monthly chunks
+#: (year-long requests lose the 31 December 00:00 hour, which was then
+#: imputed). Older entries are downloaded again, never extended.
+PRICES_CACHE_FORMAT = 2
+
+#: Format of the generation cache: v3 = hourly complete-hour means of the
+#: exact production-type table (``entsoe_frames``), NaN where an existing
+#: type is not published yet. Older entries are downloaded again, never
+#: extended.
+GENERATION_CACHE_FORMAT = 3
 
 #: entsoe-py puts the API key into request URLs (``securityToken=...``), and
 #: ``requests`` errors quote the URL — it must never reach a log or traceback.
@@ -198,9 +205,7 @@ def _resolve_bidding_zone(zone: str) -> str:
         area = Area[normalized]
         logger.debug("Resolved bidding zone %s to EIC code %s", normalized, area.value)
         return normalized
-    logger.error(
-        "Invalid bidding zone %r (not a known ENTSO-E Area code)", normalized
-    )
+    logger.error("Invalid bidding zone %r (not a known ENTSO-E Area code)", normalized)
     pl_area = Area.__members__.get("PL")
     eic_hint = f", EIC {pl_area.value}" if pl_area is not None else ""
     raise InvalidBiddingZoneError(
@@ -209,6 +214,7 @@ def _resolve_bidding_zone(zone: str) -> str:
         f"{eic_hint}). Check data.entsoe.bidding_zone in "
         "params.yaml."
     )
+
 
 def _resolve_area_tz(zone: str) -> str:
     """Return the IANA timezone of an ENTSO-E bidding zone (PL → Europe/Warsaw)."""
@@ -366,6 +372,7 @@ def query_in_year_chunks(
     area: str,
     *,
     skip_empty_chunks: bool = False,
+    months_per_chunk: int = 12,
 ) -> pd.DataFrame:
     """Run an entsoe-py query in calendar-year chunks; UTC, clipped, deduped.
 
@@ -390,6 +397,10 @@ def query_in_year_chunks(
         area: Queried area for logs and errors (``"PL"``, ``"CZ->PL"``).
         skip_empty_chunks: Treat ``NoMatchingDataError`` on a chunk as "no
             data for this year" (WARNING) instead of failing.
+        months_per_chunk: Chunk length in calendar months (12 = years,
+            1 = months), aligned to the first of a month in ``area_tz``.
+            entsoe-py's day-ahead price query loses the 31 December 00:00
+            hour on year-long requests, so prices use 1.
 
     Returns:
         The concatenated frame (a Series becomes a single-column frame),
@@ -403,13 +414,17 @@ def query_in_year_chunks(
             :data:`CHUNK_ATTEMPTS` tries when transient (5xx, network). Query failures
             must propagate — they never justify synthetic data.
     """
+    if months_per_chunk < 1 or 12 % months_per_chunk:
+        raise ValueError(f"months_per_chunk must divide 12, got {months_per_chunk}")
+    step = pd.DateOffset(months=months_per_chunk)
+    first_month = 1 if months_per_chunk == 12 else start.month
+    boundary = pd.Timestamp(year=start.year, month=first_month, day=1, tz=area_tz)
     chunks: list[pd.DataFrame] = []
-    for year in range(start.year, end.year + 1):
-        chunk_start = max(start, pd.Timestamp(f"{year}-01-01", tz=area_tz))
-        chunk_end = min(end, pd.Timestamp(f"{year + 1}-01-01", tz=area_tz))
-        logger.debug(
-            "%s %s chunk %d: %s .. %s", label, area, year, chunk_start, chunk_end
-        )
+    while boundary <= end:
+        chunk_start = max(start, boundary)
+        chunk_end = min(end, boundary + step)
+        boundary = boundary + step
+        logger.debug("%s %s chunk: %s .. %s", label, area, chunk_start, chunk_end)
         query_end = chunk_end + _ONE_HOUR
         try:
             result = _query_with_retries(query, chunk_start, query_end, label, area)
@@ -453,7 +468,6 @@ def query_in_year_chunks(
     return frame[~frame.index.duplicated(keep="last")]
 
 
-
 def _normalize_load_series(
     load: pd.Series | pd.DataFrame,
 ) -> pd.Series:
@@ -491,7 +505,7 @@ def generate_synthetic_generation(
 
     Args:
         timestamps: Hourly tz-aware UTC timestamps to generate values for.
-        sources: Generation source names (keys of ``PSR_TYPE_PATTERNS``).
+        sources: Generation source names (keys of ``SOURCE_PSR_TYPES``).
         seed: Random seed for reproducibility.
 
     Returns:
@@ -501,12 +515,7 @@ def generate_synthetic_generation(
     Raises:
         ValueError: If a source is not a known generation source.
     """
-    unknown = sorted(set(sources) - set(PSR_TYPE_PATTERNS))
-    if unknown:
-        raise ValueError(
-            f"Unknown generation source(s) {unknown} — known sources: "
-            f"{sorted(PSR_TYPE_PATTERNS)}"
-        )
+    check_sources(sources)
     rng = np.random.default_rng(seed)
     n = len(timestamps)
     hours = np.asarray(pd.DatetimeIndex(timestamps).hour, dtype=float)
@@ -516,17 +525,21 @@ def generate_synthetic_generation(
     shapes: dict[str, np.ndarray] = {
         "solar": 1200.0 * daylight,
         "wind": np.clip(
-            1500.0 + 1000.0 * np.sin(2 * np.pi * time_steps / 72.0)
+            1500.0
+            + 1000.0 * np.sin(2 * np.pi * time_steps / 72.0)
             + rng.normal(0, 200.0, size=n),
             0.0,
             None,
         ),
-        "coal": 8000.0 + 800.0 * np.sin(2 * np.pi * time_steps / 24.0)
+        "coal": 8000.0
+        + 800.0 * np.sin(2 * np.pi * time_steps / 24.0)
         + rng.normal(0, 150.0, size=n),
-        "gas": 3000.0 + 600.0 * np.sin(2 * np.pi * time_steps / 24.0 + 1.0)
+        "gas": 3000.0
+        + 600.0 * np.sin(2 * np.pi * time_steps / 24.0 + 1.0)
         + rng.normal(0, 150.0, size=n),
         "nuclear": 7000.0 + rng.normal(0, 50.0, size=n),
-        "hydro": 1000.0 + 200.0 * np.sin(2 * np.pi * time_steps / (24 * 7.0))
+        "hydro": 1000.0
+        + 200.0 * np.sin(2 * np.pi * time_steps / (24 * 7.0))
         + rng.normal(0, 50.0, size=n),
     }
     return pd.DataFrame(
@@ -571,9 +584,7 @@ def generate_synthetic_data(
 
     first = pd.Timestamp(start)
     first = first.tz_localize("UTC") if first.tzinfo is None else first
-    timestamps = pd.date_range(
-        start=first.tz_convert("UTC"), periods=n_hours, freq="h"
-    )
+    timestamps = pd.date_range(start=first.tz_convert("UTC"), periods=n_hours, freq="h")
 
     # Base price components
     time_steps = np.arange(n_hours, dtype=float)
@@ -611,7 +622,7 @@ def generate_synthetic_data(
         sources = (
             generation_sources
             if generation_sources is not None
-            else sorted(PSR_TYPE_PATTERNS)
+            else sorted(SOURCE_PSR_TYPES)
         )
         generation = generate_synthetic_generation(timestamps, sources, seed=seed)
         df = pd.concat(
@@ -676,6 +687,7 @@ def download_entsoe_data(
         area_tz,
         "day-ahead price",
         bidding_zone,
+        months_per_chunk=1,
     )
     df = pd.DataFrame(
         {"timestamp": prices.index, PRICE_COLUMN: prices.iloc[:, 0].to_numpy()}
@@ -711,7 +723,11 @@ def download_entsoe_data(
 
 def _prices_cache(raw_dir: str | Path) -> CsvCache:
     """The price/load cache (one ``prices`` key) under ``raw_dir``."""
-    return CsvCache(Path(raw_dir) / _PRICES_CACHE_DIR_NAME, "columns")
+    return CsvCache(
+        Path(raw_dir) / _PRICES_CACHE_DIR_NAME,
+        "columns",
+        format_version=PRICES_CACHE_FORMAT,
+    )
 
 
 def ingest_prices(
@@ -805,9 +821,7 @@ def ingest_prices(
                 "data must not reach a model silently."
             ) from exc
         logger.warning("ENTSO-E download unavailable: %s", exc)
-        logger.warning(
-            "SYNTHETIC price/load data — not valid for real training runs"
-        )
+        logger.warning("SYNTHETIC price/load data — not valid for real training runs")
         df = generate_synthetic_data(
             n_hours=window.hours, include_load=include_load, start=window.start
         )
@@ -837,69 +851,6 @@ def ingest_prices(
 # ---------------------------------------------------------------------------
 
 
-def map_generation_sources(
-    gen_df: pd.DataFrame, sources: Sequence[str], *, require_all: bool = False
-) -> pd.DataFrame:
-    """Map entsoe-py per-PSR-type columns to ``{source}_mw`` columns.
-
-    A source matches a column when any of its ``PSR_TYPE_PATTERNS``
-    substrings occurs in the lowercased column name; multiple matching
-    columns are summed per timestamp. A source with no matching column
-    becomes an all-NaN column with a WARNING (documented policy: keep
-    the column so the schema stays stable; the gap-filling stage and
-    the manifest's per-source non-null counts make the coverage
-    visible).
-
-    Args:
-        gen_df: entsoe-py ``query_generation`` result — a DataFrame
-            indexed by tz-aware UTC timestamp with one column per PSR
-            type (MultiIndex columns are flattened to their first level
-            first).
-        sources: Generation source names (keys of ``PSR_TYPE_PATTERNS``).
-        require_all: Sum a timestamp only when every matching column has a
-            value (NaN otherwise). The default sums whatever is present,
-            which suits complete history; the information store needs the
-            strict form, so a partly published hour is not taken as known.
-
-    Returns:
-        A DataFrame indexed like ``gen_df`` with one float
-        ``{source}_mw`` column per requested source.
-
-    Raises:
-        ValueError: If a source is not a known generation source.
-    """
-    unknown = sorted(set(sources) - set(PSR_TYPE_PATTERNS))
-    if unknown:
-        raise ValueError(
-            f"Unknown generation source(s) {unknown} — known sources: "
-            f"{sorted(PSR_TYPE_PATTERNS)}"
-        )
-    if isinstance(gen_df.columns, pd.MultiIndex):
-        gen_df = gen_df.copy()
-        gen_df.columns = gen_df.columns.get_level_values(0)
-
-    out = pd.DataFrame(index=gen_df.index)
-    for source in sources:
-        patterns = PSR_TYPE_PATTERNS[source]
-        matching = [
-            col
-            for col in gen_df.columns
-            if any(pattern in str(col).lower() for pattern in patterns)
-        ]
-        if matching:
-            min_count = len(matching) if require_all else 0
-            out[f"{source}_mw"] = gen_df[matching].sum(axis=1, min_count=min_count)
-        else:
-            logger.warning(
-                "No ENTSO-E generation column matches source %r "
-                "(patterns: %s) — writing an all-NaN column",
-                source,
-                patterns,
-            )
-            out[f"{source}_mw"] = np.nan
-    return out
-
-
 def download_generation_psr(
     entsoe: EntsoeConfig,
     start: pd.Timestamp | None = None,
@@ -908,8 +859,10 @@ def download_generation_psr(
     """Download actual generation per production type at its native resolution.
 
     Queries ``query_generation`` for the bidding zone in calendar-year chunks
-    (seven years in one call time out). The columns are entsoe-py's per
-    PSR-type columns, unmapped (:func:`map_generation_sources` maps them).
+    (seven years in one call time out). Every chunk is brought to the
+    canonical ``(psr_type, flow)`` columns (``entsoe_frames.psr_frame``)
+    **before** the chunks are joined, so years answered in different shapes
+    (with and without consumption columns) join correctly.
 
     Args:
         entsoe: ``EntsoeConfig`` with ``bidding_zone`` and the window dates.
@@ -917,8 +870,9 @@ def download_generation_psr(
         end: Range end, inclusive (defaults to the ingest window end).
 
     Returns:
-        The per-PSR-type frame indexed by tz-aware UTC timestamps (hourly or
-        quarter-hourly, as published).
+        The ``(psr_type, flow)`` frame indexed by tz-aware UTC timestamps
+        (hourly or quarter-hourly, as published), unmapped
+        (``entsoe_frames.map_generation_sources`` maps it).
 
     Raises:
         InvalidBiddingZoneError: If ``bidding_zone`` is not a known ENTSO-E
@@ -934,14 +888,13 @@ def download_generation_psr(
     start, end = query_bounds_for(entsoe, start, end, area_tz)
     client = entsoe_client(api_key)
     logger.info(
-        "Downloading ENTSO-E generation mix for '%s' from %s to %s "
-        "(year-chunked)",
+        "Downloading ENTSO-E generation mix for '%s' from %s to %s (year-chunked)",
         bidding_zone,
         start,
         end,
     )
     return query_in_year_chunks(
-        lambda a, b: client.query_generation(bidding_zone, start=a, end=b),
+        lambda a, b: psr_frame(client.query_generation(bidding_zone, start=a, end=b)),
         start,
         end,
         area_tz,
@@ -1012,9 +965,9 @@ def download_wind_solar_forecast(
         end: Range end, inclusive (tz-aware).
 
     Returns:
-        entsoe-py's per-PSR-type frame (``Solar``, ``Wind Onshore``, …)
-        indexed by tz-aware UTC timestamps, unmapped
-        (:func:`map_generation_sources` maps it).
+        The ``(psr_type, flow)`` frame (``Solar``, ``Wind Onshore``, …;
+        ``entsoe_frames.psr_frame``) indexed by tz-aware UTC timestamps,
+        unmapped (``entsoe_frames.map_generation_sources`` maps it).
 
     Raises:
         InvalidBiddingZoneError: If ``bidding_zone`` is not a known ENTSO-E
@@ -1034,7 +987,9 @@ def download_wind_solar_forecast(
         end,
     )
     return query_in_year_chunks(
-        lambda a, b: client.query_wind_and_solar_forecast(bidding_zone, start=a, end=b),
+        lambda a, b: psr_frame(
+            client.query_wind_and_solar_forecast(bidding_zone, start=a, end=b)
+        ),
         start,
         end,
         area_tz,
@@ -1049,23 +1004,23 @@ def download_generation_mix(
     start: pd.Timestamp | None = None,
     end: pd.Timestamp | None = None,
 ) -> pd.DataFrame:
-    """Download actual generation per type from ENTSO-E (year-chunked).
+    """Download hourly generation per source from ENTSO-E (year-chunked).
 
-    Queries ``query_generation`` for the configured bidding zone in
-    **calendar-year chunks** (7 years of hourly per-type data in one
-    call times out — plan risk #5), concatenates the chunks, and maps
-    the per-PSR-type columns to ``{source}_mw`` columns via
-    :func:`map_generation_sources`.
+    The per-type answer (:func:`download_generation_psr`) is averaged into
+    complete hours per production type and summed per source with the exact
+    type table (``entsoe_frames``): the same steps the information store
+    takes, so training and serving read one definition.
 
     Args:
         entsoe: ``EntsoeConfig`` with ``bidding_zone`` and the window dates.
-        sources: Generation source names (keys of ``PSR_TYPE_PATTERNS``).
+        sources: Generation source names (keys of ``SOURCE_PSR_TYPES``).
         start: Range start (defaults to the ingest window start).
         end: Range end, inclusive (defaults to the ingest window end).
 
     Returns:
-        A DataFrame with ``timestamp`` (tz-aware UTC) and one float
-        ``{source}_mw`` column per requested source.
+        A DataFrame with ``timestamp`` (tz-aware UTC hour starts) and one
+        float ``{source}_mw`` column per requested source; NaN where a
+        source's hour is incomplete.
 
     Raises:
         InvalidBiddingZoneError: If ``bidding_zone`` is not a known
@@ -1076,17 +1031,26 @@ def download_generation_mix(
             ``data.entsoe.allow_synthetic``). Query failures raise plain
             ``ValueError`` and must propagate.
     """
-    gen_df = download_generation_psr(entsoe, start, end)
-
-    mapped = map_generation_sources(gen_df, sources)
-    mapped = mapped.reset_index().rename(columns={"index": "timestamp"})
-    logger.info("Downloaded %d generation records", len(mapped))
+    check_sources(sources)
+    psr = download_generation_psr(entsoe, start, end)
+    mapped = map_generation_sources(complete_hours(psr), sources)
+    mapped.index.name = "timestamp"
+    mapped = mapped.reset_index()
+    logger.info(
+        "Downloaded %d hourly generation records (incomplete hours per source: %s)",
+        len(mapped),
+        missing_hours_report(mapped.drop(columns="timestamp")),
+    )
     return mapped
 
 
 def _generation_cache(raw_dir: str | Path) -> CsvCache:
     """The generation cache (one ``generation`` key) under ``raw_dir``."""
-    return CsvCache(Path(raw_dir) / _GENERATION_CACHE_DIR_NAME, "generation_sources")
+    return CsvCache(
+        Path(raw_dir) / _GENERATION_CACHE_DIR_NAME,
+        "generation_sources",
+        format_version=GENERATION_CACHE_FORMAT,
+    )
 
 
 def ingest_generation_mix(
@@ -1152,8 +1116,7 @@ def ingest_generation_mix(
     if entry is not None and plan.is_hit:
         if entry.get("source") == SOURCE_SYNTHETIC and not entsoe.allow_synthetic:
             logger.error(
-                "Generation cache is SYNTHETIC but "
-                "data.entsoe.allow_synthetic is false"
+                "Generation cache is SYNTHETIC but data.entsoe.allow_synthetic is false"
             )
             raise RuntimeError(
                 "Generation cache is SYNTHETIC — refusing to build "

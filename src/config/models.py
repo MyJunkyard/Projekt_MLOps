@@ -199,8 +199,7 @@ class EntsoeConfig(_Strict):
         """
         if not isinstance(v, str):
             raise ValueError(
-                "data.entsoe.bidding_zone must be a non-empty string, "
-                f"got {v!r}"
+                f"data.entsoe.bidding_zone must be a non-empty string, got {v!r}"
             )
         zone = v.strip().upper()
         if not zone:
@@ -237,6 +236,13 @@ class DataConfig(_Strict):
     ``test_end``. ``test_end: null`` lets the test set run to the end of the
     data. Under ``split.mode: rolling`` all three are resolved at run time and
     must be absent from the config.
+
+    Imputation: the target is never imputed; ingest fails on a missing
+    target hour. ``max_gap_periods`` is the longest run of missing hours of
+    an input series that ingest fills with ``fill_method``; the default 0
+    fills nothing, so a gap stays NaN and training drops the rows of runs
+    that select the column. The archives are complete (audit 2026-12), so a
+    gap there is a finding, not something to paper over.
     """
 
     raw_path: str = "data/raw/"
@@ -251,7 +257,7 @@ class DataConfig(_Strict):
     train_end: date | None = None
     val_end: date | None = None
     test_end: date | None = None
-    max_gap_periods: PositiveInt = 2
+    max_gap_periods: NonNegativeInt = 0
     fill_method: FillMethod = "ffill"
     add_is_imputed_flag: bool = True
     drop_long_gaps: bool = True
@@ -807,9 +813,7 @@ class ExternalConfig(_Strict):
     cross_border: ExternalCrossBorderConfig = ExternalCrossBorderConfig()
     relative: ExternalRelativeConfig = ExternalRelativeConfig()
     residual: ExternalResidualConfig = ExternalResidualConfig()
-    residual_relative: ExternalResidualRelativeConfig = (
-        ExternalResidualRelativeConfig()
-    )
+    residual_relative: ExternalResidualRelativeConfig = ExternalResidualRelativeConfig()
 
     def leaves(self) -> dict[str, _ExternalLeaf]:
         """The acquisition leaves ``{leaf name: leaf config}`` in a stable order."""
@@ -902,9 +906,7 @@ class FeatureSelection(_Strict):
     @model_validator(mode="after")
     def _at_least_one_non_empty(self) -> "FeatureSelection":
         """An explicit selection must pick something, with no blank names."""
-        blank = [
-            name for name in (*self.families, *self.columns) if not name.strip()
-        ]
+        blank = [name for name in (*self.families, *self.columns) if not name.strip()]
         if blank:
             raise ValueError(
                 f"features.select entries must be non-empty strings, got {blank!r}"
@@ -1029,8 +1031,7 @@ _LEGACY_FEATURE_KEYS: dict[str, str] = {
     "generation_mix": "features.external.generation",
     "cross_border_flows": "features.external.cross_border",
     "availability_lags": (
-        "availability_lag_hours on features.external.load / generation / "
-        "cross_border"
+        "availability_lag_hours on features.external.load / generation / cross_border"
     ),
 }
 
@@ -1120,9 +1121,7 @@ class ModelConfig(_Strict):
     def _dotted_path(cls, v: str) -> str:
         """``model.type`` must be a dotted import path (at least one dot)."""
         parts = v.split(".")
-        if len(parts) < 2 or not all(
-            part and part.isidentifier() for part in parts
-        ):
+        if len(parts) < 2 or not all(part and part.isidentifier() for part in parts):
             raise ValueError(
                 f"model.type must be a dotted import path like "
                 f"'xgboost.XGBRegressor', got {v!r}"
@@ -1340,20 +1339,23 @@ class ServingForecastConfig(_Strict):
     actual or the weather) may be behind its cutoff before ``/forecast``
     refuses (it also widens the lookback). ``collect_entsoe_forecasts`` adds
     the ENTSO-E day-ahead load and wind/solar forecasts to ``store fetch``
-    (collected as vintages, not yet model inputs).
+    (collected as vintages, not yet model inputs). ``max_fill_hours`` and
+    ``fill_method`` fill short gaps between known live values (a late or
+    missing publication); training data is not imputed
+    (``data.max_gap_periods``).
     """
 
     store_dir: str = "data/store/"
     inputs_dir: str = "data/serving/inputs/"
     log_dir: str = "data/serving/forecasts/"
-    weather_past_days: Annotated[
-        int, Field(ge=1, le=MAX_WEATHER_PAST_DAYS)
-    ] | None = None
-    weather_forecast_days: Annotated[
-        int, Field(ge=0, le=MAX_WEATHER_FORECAST_DAYS)
-    ] = 2
+    weather_past_days: Annotated[int, Field(ge=1, le=MAX_WEATHER_PAST_DAYS)] | None = (
+        None
+    )
+    weather_forecast_days: Annotated[int, Field(ge=0, le=MAX_WEATHER_FORECAST_DAYS)] = 2
     max_stale_hours: NonNegativeInt = 6
     collect_entsoe_forecasts: bool = True
+    max_fill_hours: NonNegativeInt = 2
+    fill_method: FillMethod = "ffill"
 
 
 class ServingConfig(_Strict):
@@ -1473,9 +1475,7 @@ class PipelineConfig(_Strict):
             return self
         temporal = self.temporal
         if temporal.resolution != "hourly":
-            raise ValueError(
-                "features.forecast.* needs temporal.resolution: hourly"
-            )
+            raise ValueError("features.forecast.* needs temporal.resolution: hourly")
         if temporal.strategy == "native":
             raise ValueError(
                 "features.forecast.* is not supported with temporal.strategy: "

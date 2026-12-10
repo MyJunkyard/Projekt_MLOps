@@ -55,9 +55,10 @@ logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 #: Version of what the feature columns mean, part of the materialisation
 #: hash. Bump it whenever a code change alters the values of an existing
-#: column for the same config (e.g. a changed time anchor), so supersets
+#: column for the same config (e.g. a changed time anchor, or a changed
+#: definition of a raw series such as the generation mapping), so supersets
 #: built by the old code are reported stale.
-FEATURE_SEMANTICS_VERSION: int = 3
+FEATURE_SEMANTICS_VERSION: int = 5
 
 #: Legacy shared (not per-resolution) manifest file name.
 LEGACY_MANIFEST_NAME = "manifest.json"

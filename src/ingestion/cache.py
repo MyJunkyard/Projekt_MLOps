@@ -147,11 +147,22 @@ class CsvCache:
         items_key: Manifest field listing what an entry covers (e.g.
             ``"variables"`` for weather, ``"generation_sources"`` for the
             generation mix).
+        format_version: What the stored values mean. Written to every entry
+            (``format_version``); an entry of another version (none = 1) is
+            never a hit and never extended, so a change of definition always
+            downloads the whole window again.
     """
 
-    def __init__(self, directory: str | Path, items_key: str) -> None:
+    def __init__(
+        self, directory: str | Path, items_key: str, format_version: int = 1
+    ) -> None:
         self.directory = Path(directory)
         self.items_key = items_key
+        self.format_version = format_version
+
+    def current_format(self, entry: Mapping[str, Any]) -> bool:
+        """Whether ``entry`` was written with this cache's format version."""
+        return entry.get("format_version", 1) == self.format_version
 
     @property
     def manifest_path(self) -> Path:
@@ -200,7 +211,8 @@ class CsvCache:
             cached_start = _as_utc(entry["date_range"][0])
             cached_end = _as_utc(entry["date_range"][1])
             return bool(
-                cached_start <= _as_utc(start)
+                self.current_format(entry)
+                and cached_start <= _as_utc(start)
                 and cached_end >= _as_utc(end)
                 and set(items) <= set(entry[self.items_key])
                 and all(
@@ -242,7 +254,7 @@ class CsvCache:
         """
         start, end = _as_utc(start), _as_utc(end)
         full = RefreshPlan("full", ((start, end),), (start, end))
-        if entry is None or refresh.full:
+        if entry is None or refresh.full or not self.current_format(entry):
             return full
         if self.covers(entry, start, end, items, require):
             return RefreshPlan("hit", (), (start, end))
@@ -378,6 +390,7 @@ class CsvCache:
                 )
             ],
             "row_count": len(df),
+            "format_version": self.format_version,
             self.items_key: list(items),
             "downloaded_at": datetime.now(UTC).isoformat(),
             **(extra or {}),

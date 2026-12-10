@@ -52,6 +52,7 @@ from src.ingestion.entsoe import (
     query_bounds_for,
     query_in_year_chunks,
 )
+from src.ingestion.entsoe_frames import complete_hour_means
 from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC
 
 MODULE_LOGGER_NAME = "src.ingestion.cross_border"
@@ -62,15 +63,17 @@ _CACHE_KEY = "flows"
 
 
 def _hourly_series(frame: pd.DataFrame, name: str) -> pd.Series:
-    """One-column UTC-indexed frame → hourly mean Series.
+    """One-column UTC-indexed frame → Series of complete-hour means.
 
-    Physical flows are commonly published per quarter hour, so this is the
-    normal path (no warning); hourly data passes through unchanged.
+    Physical flows are published per quarter hour since 2024 and hourly
+    before; an hour counts only when complete
+    (``entsoe_frames.complete_hour_means``, the rule the store uses too).
     """
-    series = frame.iloc[:, 0].astype(float) if not frame.empty else pd.Series(
-        dtype=float, index=pd.DatetimeIndex([], tz="UTC")
-    )
-    hourly = series.groupby(series.index.floor("h")).mean()
+    if frame.empty:
+        series = pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC"))
+    else:
+        series = frame.iloc[:, 0].astype(float)
+    hourly = complete_hour_means(series)
     hourly.index.name = "timestamp"
     return hourly.rename(name)
 

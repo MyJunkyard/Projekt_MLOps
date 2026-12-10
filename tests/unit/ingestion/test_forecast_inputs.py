@@ -70,8 +70,8 @@ class TestDownloadPreviousRuns:
         assert len(frame) == 96
         assert str(frame["timestamp"].dt.tz) == "UTC"
 
-    def test_short_gaps_filled_long_gaps_kept(self):
-        """Negative: only gaps up to 6 h are interpolated."""
+    def test_gaps_are_kept_as_published(self):
+        """Negative: missing values stay missing; nothing is interpolated."""
         payload = _payload("2024-01-01", "2024-01-02", gap=slice(5, 8))
         payload["hourly"]["cloud_cover_previous_day2"][20:30] = [None] * 10
         with mock.patch.object(
@@ -86,8 +86,8 @@ class TestDownloadPreviousRuns:
                 pd.Timestamp("2024-01-02", tz="UTC"),
             )
         cloud = frame["cloud_cover"]
-        assert cloud.iloc[5:8].notna().all()
-        assert cloud.iloc[20:30].isna().sum() == 4
+        assert cloud.iloc[5:8].isna().all()
+        assert cloud.iloc[20:30].isna().all()
 
 
 class TestDownloadLoadForecastHistory:

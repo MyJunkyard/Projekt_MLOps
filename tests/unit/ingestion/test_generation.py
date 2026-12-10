@@ -1,8 +1,7 @@
 """Unit tests for the generation-mix ingestion.
 
-Covers ``map_generation_sources`` (PSR-type → ``{source}_mw`` mapping,
-MultiIndex flattening, missing-source NaN policy), the year-chunked
-``download_generation_mix`` (mocked entsoe-py client), synthetic
+Covers the year-chunked ``download_generation_mix`` (mocked entsoe-py
+client; the type mapping itself is tested in ``test_entsoe_frames.py``), synthetic
 generation fallback shapes, and the ``ingest_generation_mix``
 cache discipline (hit avoids a second download, manifest provenance).
 """
@@ -25,7 +24,6 @@ from src.ingestion.entsoe import (
     generate_synthetic_data,
     generate_synthetic_generation,
     ingest_generation_mix,
-    map_generation_sources,
     query_bounds_for,
 )
 
@@ -53,52 +51,6 @@ def _entsoe_cfg(tmp_start="2024-01-01") -> EntsoeConfig:
     return EntsoeConfig.model_validate(
         {"bidding_zone": "PL", "start_date": tmp_start}
     )
-
-
-class TestMapGenerationSources:
-    def test_require_all_needs_every_matching_column(self):
-        """Negative: with require_all a missing production type voids the hour."""
-        frame = _psr_frame(2)
-        frame.loc[frame.index[1], "Wind Offshore"] = np.nan
-        strict = map_generation_sources(frame, ["wind"], require_all=True)
-        lenient = map_generation_sources(frame, ["wind"])
-        assert np.isnan(strict["wind_mw"].iloc[1])
-        assert lenient["wind_mw"].iloc[1] == frame["Wind Onshore"].iloc[1]
-
-    def test_maps_all_sources(self):
-        mapped = map_generation_sources(_psr_frame(), _SOURCES)
-        # Column order follows the requested source order
-        assert list(mapped.columns) == [f"{s}_mw" for s in _SOURCES]
-        assert mapped["wind_mw"].notna().all()
-
-    def test_sums_multiple_matching_columns(self):
-        """Positive: Wind Offshore + Wind Onshore sum into wind_mw."""
-        frame = _psr_frame()
-        expected = frame["Wind Offshore"] + frame["Wind Onshore"]
-        mapped = map_generation_sources(frame, ["wind"])
-        assert mapped["wind_mw"].equals(expected)
-
-    def test_missing_source_becomes_nan_column_with_warning(self, caplog):
-        frame = _psr_frame().drop(
-            columns=["Nuclear", "Hydro Run-of-river and poundage"]
-        )
-        with caplog.at_level("WARNING"):
-            mapped = map_generation_sources(frame, ["nuclear", "wind"])
-        assert mapped["nuclear_mw"].isna().all()
-        assert mapped["wind_mw"].notna().all()
-        assert "nuclear" in caplog.text.lower()
-
-    def test_multiindex_columns_flattened(self):
-        frame = _psr_frame()
-        frame.columns = pd.MultiIndex.from_tuples(
-            [(c, "Actual Aggregated") for c in frame.columns]
-        )
-        mapped = map_generation_sources(frame, ["wind"])
-        assert mapped["wind_mw"].notna().all()
-
-    def test_unknown_source_raises(self):
-        with pytest.raises(ValueError, match="Unknown generation source"):
-            map_generation_sources(_psr_frame(), ["banana"])
 
 
 class TestDownloadGenerationMix:

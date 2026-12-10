@@ -36,11 +36,17 @@ logger = logging.getLogger(MODULE_LOGGER_NAME)
 _LOAD_KEY = "load_forecast"
 
 
+#: Format of the Previous Runs caches: v2 = values as published (v1
+#: interpolated gaps up to 6 hours). Older entries are downloaded again.
+PREVIOUS_RUNS_CACHE_FORMAT = 2
+
+
 def previous_runs_cache(raw_dir: str | Path, model: str, lead_days: int) -> CsvCache:
     """The Previous Runs cache of one model and lead."""
     return CsvCache(
         Path(raw_dir) / "forecasts" / f"previous_runs_{model}_day{lead_days}",
         "variables",
+        format_version=PREVIOUS_RUNS_CACHE_FORMAT,
     )
 
 

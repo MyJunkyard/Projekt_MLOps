@@ -15,6 +15,7 @@ import pandas as pd
 
 from src.config.models import LOAD_COLUMN, EntsoeConfig
 from src.ingestion.entsoe import download_load_forecast
+from src.ingestion.entsoe_frames import complete_hour_means
 
 MODULE_LOGGER_NAME = "src.ingestion.forecasts.load_forecast"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -34,10 +35,10 @@ def download_load_forecast_history(
 ) -> pd.DataFrame:
     """The day-ahead load forecast over ``[start, end]``, hourly.
 
-    Downloaded per calendar year with retries. Hours are **plain means** of
-    the published values: the series turned quarter-hourly in 2024, so a
-    completeness rule inferred from one step per series would drop the
-    older hourly values.
+    Downloaded per calendar year with retries. Hours are complete-hour means
+    (``entsoe_frames.complete_hour_means``, judged per hour, so the switch
+    from hourly to quarter-hourly values in 2024 keeps both parts), the rule
+    the information store applies to the live vintages.
 
     Args:
         entsoe: ``EntsoeConfig`` (bidding zone).
@@ -75,7 +76,7 @@ def download_load_forecast_history(
                 time.sleep(pause_seconds)
     raw = pd.concat(chunks).sort_index()
     raw = raw[~raw.index.duplicated(keep="last")]
-    hourly = raw[LOAD_COLUMN].groupby(raw.index.floor("h")).mean()
+    hourly = complete_hour_means(raw[LOAD_COLUMN])
     frame = pd.DataFrame(
         {
             "timestamp": pd.DatetimeIndex(hourly.index).tz_convert("UTC").as_unit("ns"),

@@ -16,6 +16,7 @@ from src.config import load_config
 from src.ingestion.cache import RefreshPolicy, clip_to_window
 from src.ingestion.cross_border import ingest_cross_border_flows
 from src.ingestion.entsoe import ingest_generation_mix, ingest_prices
+from src.ingestion.entsoe_frames import hourly_frame
 from src.ingestion.forecasts.cache import ingest_forecast_inputs
 from src.ingestion.manifest import (
     ensure_consistent_sources,
@@ -25,7 +26,7 @@ from src.ingestion.manifest import (
 from src.ingestion.validation import (
     RAW_FREQ,
     fill_gaps,
-    normalise_to_hourly,
+    unpublished_mask,
     validate_entsoe_data,
 )
 from src.ingestion.weather import ingest_weather
@@ -123,9 +124,10 @@ def main(full_refresh: bool = False) -> None:
             "API availability."
         )
 
-    # 15-minute MTU (SDAC, from 2025-10-01): average to hourly first so the
-    # hourly grid below does not keep only the :00 quarter-hours.
-    df = normalise_to_hourly(df)
+    # Quarter-hourly series (load from 2024, prices from 2025-10-01) become
+    # complete-hour means; a partly published hour is missing, never a mean
+    # of the quarter-hours that happen to be there (the store's rule too).
+    df = hourly_frame(df)
 
     # Generation mix: download-or-cache-hit per-source generation, then
     # outer-join onto the main frame on timestamp (same pattern as
@@ -137,6 +139,9 @@ def main(full_refresh: bool = False) -> None:
     # columns are aligned to their availability lag by the featurise
     # stage — they never become features unlagged.
     run_sources = {"entsoe": entsoe_source}
+    # Generation series may start later than the window (ENTSO-E Solar for
+    # PL from 2020-04-10): those leading hours are "not published", not gaps.
+    late_start_cols: list[str] = []
     if cfg.features.external.generation.enabled:
         logger.info(
             "Fetching generation mix for sources: %s",
@@ -151,10 +156,11 @@ def main(full_refresh: bool = False) -> None:
             refresh,
         )
         generation_df = clip_to_window(generation_df, window.start, window.end)
-        df = df.merge(
-            normalise_to_hourly(generation_df), on="timestamp", how="outer"
-        )
+        df = df.merge(hourly_frame(generation_df), on="timestamp", how="outer")
         run_sources["entsoe/generation"] = generation_source
+        late_start_cols = [
+            f"{source}_mw" for source in cfg.features.external.generation.sources
+        ]
     else:
         logger.debug("external.generation disabled — skipping generation ingest")
 
@@ -175,7 +181,7 @@ def main(full_refresh: bool = False) -> None:
             refresh,
         )
         flows_df = clip_to_window(flows_df, window.start, window.end)
-        df = df.merge(normalise_to_hourly(flows_df), on="timestamp", how="outer")
+        df = df.merge(hourly_frame(flows_df), on="timestamp", how="outer")
         run_sources["entsoe/cross_border"] = flows_source
     else:
         logger.debug("external.cross_border disabled — skipping flow ingest")
@@ -186,8 +192,9 @@ def main(full_refresh: bool = False) -> None:
     validate_entsoe_data(df, cfg.data)
     logger.info("Validation passed")
 
-    # Fill short gaps only (long gaps remain NaN — never ffilled). fill_gaps
-    # reindexes to the hourly grid; max_gap_periods counts hours.
+    # fill_gaps reindexes to the hourly grid. Input gaps of at most
+    # max_gap_periods hours are filled (default 0: none); the target is never
+    # filled, and a missing target hour stops the ingest.
     logger.info(
         "Filling gaps (max_gap_periods=%d, fill_method=%s, freq=%s)",
         cfg.data.max_gap_periods,
@@ -200,14 +207,29 @@ def main(full_refresh: bool = False) -> None:
         fill_method=cfg.data.fill_method,
         freq=freq,
         add_is_imputed_flag=cfg.data.add_is_imputed_flag,
+        late_start_cols=late_start_cols,
+        never_fill=[cfg.data.target_col],
     )
+    target_missing = df.loc[df[cfg.data.target_col].isna(), "timestamp"]
+    if not target_missing.empty:
+        shown = ", ".join(f"{t:%Y-%m-%d %H:%M}Z" for t in target_missing.iloc[:10])
+        logger.error(
+            "%d hour(s) without %s: %s", len(target_missing), cfg.data.target_col, shown
+        )
+        raise ValueError(
+            f"{len(target_missing)} hour(s) of the target {cfg.data.target_col!r} "
+            f"are missing ({shown}{', ...' if len(target_missing) > 10 else ''}); "
+            "the target is never imputed — check the price download"
+        )
 
     # Explicitly drop (or retain) rows that remain NaN after imputation —
     # governed by the data.drop_long_gaps config flag.
     n_unfilled = imputation_stats["n_unfilled"]
     if cfg.data.drop_long_gaps:
         before = len(df)
-        df = df.dropna().reset_index(drop=True)
+        late = unpublished_mask(df, late_start_cols)
+        gap_rows = (df.isna() & ~late).any(axis=1)
+        df = df.loc[~gap_rows].reset_index(drop=True)
         if df.empty:
             raise ValueError(
                 f"All {before} rows were dropped as NaN after imputation — "

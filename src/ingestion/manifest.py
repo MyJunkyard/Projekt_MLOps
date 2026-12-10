@@ -79,6 +79,8 @@ def write_manifest(
             "n_unfilled_rows",
             imputation_stats.get("n_unfilled", 0),
         )
+        # Rows before the first value of a late-starting series (kept, NaN).
+        manifest["n_unpublished_rows"] = imputation_stats.get("n_unpublished", 0)
         manifest["max_gap_periods"] = imputation_stats.get("max_gap_periods", 2)
         manifest["fill_method"] = imputation_stats.get("fill_method", "ffill")
         manifest["freq"] = imputation_stats.get("freq", "h")

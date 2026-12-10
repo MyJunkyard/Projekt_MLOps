@@ -268,14 +268,15 @@ def _clip(frame: pd.DataFrame, cutoffs: Mapping[str, SeriesCutoff]) -> pd.DataFr
 def fill_short_gaps(series: pd.Series, max_gap: int, method: str) -> pd.Series:
     """Fill runs of at most ``max_gap`` missing hours *between* known values.
 
-    The rule of the training ingest (``ingestion.validation.fill_gaps``),
-    applied per series and never past its last value: the ragged edge stays
-    missing, so a late series is seen as late.
+    Live inputs only (``serving.forecast.max_fill_hours``): a publication
+    can be late or missing at decision time. Never past the series' last
+    value: the ragged edge stays missing, so a late series is seen as late.
 
     Args:
         series: Hourly values on a complete grid.
         max_gap: Longest run of missing hours to fill.
-        method: ``ffill`` or ``interpolate`` (``data.fill_method``).
+        method: ``ffill`` or ``interpolate``
+            (``serving.forecast.fill_method``).
 
     Returns:
         The series with its short inner gaps filled.
@@ -465,10 +466,9 @@ def build_live_snapshot(
         valid_end=end,
     )
     raw = _store_frame(actuals, grid).reindex(columns=actual_names)
-    data = run_cfg.data
     for column in raw.columns:
         raw[column] = fill_short_gaps(
-            raw[column], data.max_gap_periods, data.fill_method
+            raw[column], forecast.max_fill_hours, forecast.fill_method
         )
     weather = {}
     area = run_cfg.features.weather

@@ -14,6 +14,7 @@ real extremes (2022 crisis peaks, negative-price hours).
 """
 
 import logging
+from collections.abc import Sequence
 
 import pandas as pd
 
@@ -219,47 +220,11 @@ def validate_entsoe_data(df: pd.DataFrame, data: DataConfig) -> bool:
             max_gap,
         )
 
-    logger.debug(
-        "ENTSO-E validation passed (%d rows, max gap %s)", len(df), max_gap
-    )
+    logger.debug("ENTSO-E validation passed (%d rows, max gap %s)", len(df), max_gap)
     return True
 
 
-def normalise_to_hourly(df: pd.DataFrame) -> pd.DataFrame:
-    """Aggregate sub-hourly rows (e.g. 15-minute MTU) to hourly means.
-
-    SDAC moved the day-ahead market to 15-minute periods on 2025-10-01, so
-    ENTSO-E may return quarter-hour prices for recent days. Reindexing those
-    to the hourly grid would silently keep only the :00 values; instead every
-    sub-hourly stretch is averaged into its hour (``floor("h")``). Hourly data
-    passes through unchanged.
-
-    Args:
-        df: Frame with a tz-aware ``timestamp`` column and numeric data columns.
-
-    Returns:
-        The frame with exactly one row per hour that had data.
-    """
-    if df.empty:
-        return df
-    hours = df["timestamp"].dt.floor(RAW_FREQ)
-    if not hours.duplicated().any():
-        return df
-    n_before = len(df)
-    data_cols = [c for c in df.columns if c != "timestamp"]
-    grouped = df[data_cols].groupby(hours.rename("timestamp")).mean()
-    out = grouped.reset_index()
-    logger.warning(
-        "Sub-hourly data detected: aggregated %d row(s) into %d hourly mean(s)",
-        n_before,
-        len(out),
-    )
-    return out
-
-
-def reindex_to_grid(
-    df: pd.DataFrame, freq: str = "h"
-) -> pd.DataFrame:
+def reindex_to_grid(df: pd.DataFrame, freq: str = "h") -> pd.DataFrame:
     """Reindex a DataFrame to a complete, regular time grid.
 
     Builds a continuous grid from the min to max timestamp at the given
@@ -290,11 +255,37 @@ def reindex_to_grid(
     # Reindex to fill missing periods
     df_indexed = df.set_index("timestamp")
     df_reindexed = df_indexed.reindex(full_range)
-    df_reindexed = df_reindexed.reset_index().rename(
-        columns={"index": "timestamp"}
-    )
+    df_reindexed = df_reindexed.reset_index().rename(columns={"index": "timestamp"})
 
     return df_reindexed
+
+
+def unpublished_mask(df: pd.DataFrame, columns: Sequence[str]) -> pd.DataFrame:
+    """Cells of ``columns`` before each column's first value (not published).
+
+    A series that the source starts publishing later than the window start
+    (ENTSO-E Solar for PL from 2020-04-10) is unknown there, but that is not
+    a gap of the data: it must neither turn neighbouring short gaps into a
+    long run nor remove the rows for runs that do not use the series. The
+    NaNs stay; training drops rows per selected feature.
+
+    Args:
+        df: Frame with the columns (row order = time order).
+        columns: Columns to check; names missing from ``df`` are ignored.
+
+    Returns:
+        A boolean frame shaped like ``df[data columns]``: True where the cell
+        lies before its column's first non-NaN value. An all-NaN column is
+        not exempt (it is no later start, it is missing).
+    """
+    mask = pd.DataFrame(False, index=df.index, columns=df.columns)
+    for column in columns:
+        if column not in df.columns:
+            continue
+        has_value = df[column].notna()
+        if has_value.any():
+            mask[column] = ~has_value.cummax()
+    return mask
 
 
 def fill_gaps(
@@ -303,6 +294,8 @@ def fill_gaps(
     fill_method: str = "ffill",
     freq: str = "h",
     add_is_imputed_flag: bool = True,
+    late_start_cols: Sequence[str] = (),
+    never_fill: Sequence[str] = (),
 ) -> tuple[pd.DataFrame, dict]:
     """Impute short gaps by reindexing to a grid and filling only short runs.
 
@@ -332,6 +325,10 @@ def fill_gaps(
             pandas ``fillna``/``interpolate`` keyword.
         freq: Frequency of the grid used to detect gaps (``"h"`` for hourly).
         add_is_imputed_flag: Whether to add the ``is_imputed`` column.
+        late_start_cols: Columns whose NaNs before their first value are
+            "not published yet" (:func:`unpublished_mask`): those cells are
+            no gap, are left NaN and are not counted as unfilled.
+        never_fill: Columns never imputed (the target); their NaNs stay.
 
     Returns:
         A tuple ``(df, stats)`` where ``df`` has short gaps imputed and longer
@@ -355,8 +352,10 @@ def fill_gaps(
         logger.error("Gap fill failed: DataFrame has no data columns")
         raise ValueError("DataFrame has no data columns to fill")
 
-    # Boolean mask of rows that are missing data (any data column is NaN)
-    missing_mask = df[data_cols].isna().any(axis=1)
+    # Boolean mask of rows that are missing data (any data column is NaN,
+    # except cells of a series not published yet)
+    late = unpublished_mask(df, late_start_cols)[data_cols]
+    missing_mask = (df[data_cols].isna() & ~late).any(axis=1)
     # Identify contiguous runs of missing rows
     run_ids = (missing_mask & ~missing_mask.shift(fill_value=False)).cumsum()
     # Length of each contiguous missing run, broadcast to every row in the run
@@ -373,6 +372,8 @@ def fill_gaps(
         filled = df.interpolate(method="linear")
 
     for col in data_cols:
+        if col in never_fill:
+            continue
         col_missing = df[col].isna()
         # Keep the filled value only where we are allowed to impute;
         # non-fillable missing rows (long gaps) revert to NaN.
@@ -380,11 +381,20 @@ def fill_gaps(
 
     # A row counts as imputed if it was fillable AND actually received a value
     # (e.g. leading NaN rows have nothing to forward-fill from).
-    imputed_mask = fillable & ~df[data_cols].isna().any(axis=1)
+    gaps = df[data_cols].isna() & ~late
+    imputed_mask = fillable & ~gaps.any(axis=1)
     n_imputed = int(imputed_mask.sum())
 
     # Rows still NaN after imputation are the "long gaps" we refuse to fill
-    n_unfilled = int(df[data_cols].isna().any(axis=1).sum())
+    n_unfilled = int(gaps.any(axis=1).sum())
+    n_unpublished = int(late.any(axis=1).sum())
+    if n_unpublished > 0:
+        logger.info(
+            "%d row(s) precede the first value of a late-starting series "
+            "(%s) — left NaN, not a gap",
+            n_unpublished,
+            ", ".join(c for c in late_start_cols if c in late and late[c].any()),
+        )
 
     if n_imputed > 0:
         logger.info(
@@ -407,6 +417,7 @@ def fill_gaps(
     stats = {
         "n_imputed": n_imputed,
         "n_unfilled": n_unfilled,
+        "n_unpublished": n_unpublished,
         "max_gap_periods": max_gap_periods,
         "fill_method": fill_method,
         "freq": freq,
@@ -414,9 +425,7 @@ def fill_gaps(
     return df, stats
 
 
-def forward_fill_gaps(
-    df: pd.DataFrame, max_gap_periods: int = 2
-) -> pd.DataFrame:
+def forward_fill_gaps(df: pd.DataFrame, max_gap_periods: int = 2) -> pd.DataFrame:
     """Forward-fill short gaps; a thin wrapper around ``fill_gaps``.
 
     Forward-fills gaps up to ``max_gap_periods``; longer gaps remain as NaN.

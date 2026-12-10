@@ -28,11 +28,13 @@ after today:
   ``previous_day{N}`` run does not exist yet) are not stored.
 
 An hour of an ENTSO-E series is stored only once it is **complete**: all of
-its quarter-hours for quarter-hourly data (:func:`complete_hours`), and every
-production type of a generation source. A partly published hour therefore
-never counts as known, which keeps the first-seen times (the publication
-statistic of the availability study) honest. Nothing is filled, synthesised
-or dropped as a row: missing values are simply not stored.
+its quarter-hours for quarter-hourly data
+(``ingestion.entsoe_frames.complete_hours``, the rule the training ingest
+uses too), and every production type of a generation source. A partly
+published hour therefore never counts as known, which keeps the first-seen
+times (the publication statistic of the availability study) honest. Nothing
+is filled, synthesised or dropped as a row: missing values are simply not
+stored.
 
 Every request group (prices and load, generation, each neighbour's flow,
 each weather location, each ENTSO-E forecast) is fetched and stored on its
@@ -60,9 +62,9 @@ from src.ingestion.entsoe import (
     download_generation_psr,
     download_load_forecast,
     download_wind_solar_forecast,
-    map_generation_sources,
     redact_api_key,
 )
+from src.ingestion.entsoe_frames import complete_hours, map_generation_sources
 from src.ingestion.forecasts.previous_runs import (
     download_previous_runs,
     model_last_run,
@@ -91,70 +93,6 @@ Clock = Callable[[], pd.Timestamp]
 def utc_now() -> pd.Timestamp:
     """The current time, tz-aware UTC."""
     return pd.Timestamp.now(tz="UTC")
-
-
-# ---------------------------------------------------------------------------
-# Hour completeness
-# ---------------------------------------------------------------------------
-
-
-def native_step(index: pd.DatetimeIndex) -> pd.Timedelta:
-    """The publication step of a series: the median spacing, at most one hour.
-
-    Args:
-        index: Sorted timestamps of the non-missing values.
-
-    Returns:
-        The step (one hour for a single value or sparse data).
-    """
-    # Timedeltas, not ``asi8``: the integer unit follows the index (ns, us, …).
-    spacing = pd.Series(index).diff().dropna()
-    spacing = spacing[spacing > pd.Timedelta(0)]
-    if spacing.empty:
-        return _ONE_HOUR
-    return min(pd.Timedelta(spacing.median()), _ONE_HOUR)
-
-
-def complete_hours(frame: pd.DataFrame) -> pd.DataFrame:
-    """Hourly means of the hours each column has completely.
-
-    A column's step is its median spacing **per UTC day**
-    (:func:`native_step`), so a series that changes resolution (ENTSO-E moved
-    series from hourly to 15 min) keeps both parts; an hour is complete when
-    it holds ``1h / step`` values (4 for quarter-hourly data, 1 for hourly).
-    Incomplete hours are left out, never averaged.
-
-    Args:
-        frame: Values indexed by tz-aware UTC timestamps (any columns).
-
-    Returns:
-        A frame indexed by UTC hour starts (``timestamp``) with the same
-        columns; NaN where a column's hour is incomplete or absent.
-    """
-    columns: dict[object, pd.Series] = {}
-    for column in frame.columns:
-        values = frame[column].dropna().astype(float)
-        values = values[~values.index.duplicated(keep="last")].sort_index()
-        if values.empty:
-            continue
-        days = values.index.floor("D")
-        per_day = {
-            day: max(1, round(_ONE_HOUR / native_step(part.index)))
-            for day, part in values.groupby(days)
-        }
-        grouped = values.groupby(values.index.floor("h"))
-        means, counts = grouped.mean(), grouped.count()
-        expected = pd.Series(
-            [per_day[hour.floor("D")] for hour in counts.index], index=counts.index
-        )
-        columns[column] = means[counts == expected]
-    if not columns:
-        empty = pd.DataFrame(columns=frame.columns, dtype=float)
-        empty.index = pd.DatetimeIndex([], tz="UTC", name="timestamp")
-        return empty
-    out = pd.DataFrame(columns).sort_index()
-    out.index.name = "timestamp"
-    return out
 
 
 # ---------------------------------------------------------------------------
@@ -286,7 +224,7 @@ def _generation_group(cfg: PipelineConfig) -> FetchGroup:
         psr = download_generation_psr(cfg.data.entsoe, window.start, window.end)
         if psr.empty:
             return pd.DataFrame(columns=["timestamp"])
-        mapped = map_generation_sources(complete_hours(psr), sources, require_all=True)
+        mapped = map_generation_sources(complete_hours(psr), sources)
         return _wide(mapped)
 
     return FetchGroup("generation", KIND_ACTUAL, SOURCE_ENTSOE, download)
@@ -361,9 +299,7 @@ def _wind_solar_forecast_group(cfg: PipelineConfig) -> FetchGroup:
         psr = download_wind_solar_forecast(
             cfg.data.entsoe, window.forecast_start, window.end
         )
-        mapped = map_generation_sources(
-            complete_hours(psr), FORECAST_SOURCES, require_all=True
-        )
+        mapped = map_generation_sources(complete_hours(psr), FORECAST_SOURCES)
         return _wide(mapped)
 
     return FetchGroup(
