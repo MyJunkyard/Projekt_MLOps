@@ -277,7 +277,7 @@ class TestQueryChunks:
     def test_prices_are_queried_per_month(
         self, mock_client_class, sample_config_stage2
     ):
-        """Positive: a year-long request (which loses 31 Dec 00:00) is never made."""
+        """Positive: no year-long price or load request is made (31 Dec, retries)."""
         client = mock_client_class.return_value
 
         def prices(zone, start, end):
@@ -285,9 +285,10 @@ class TestQueryChunks:
             return pd.Series(1.0, index=index)
 
         client.query_day_ahead_prices.side_effect = prices
+        client.query_load.side_effect = prices
         download_entsoe_data(
             sample_config_stage2.data.entsoe,
-            include_load=False,
+            include_load=True,
             start=pd.Timestamp("2024-01-01", tz="UTC"),
             end=pd.Timestamp("2024-12-31", tz="UTC"),
         )
@@ -297,6 +298,11 @@ class TestQueryChunks:
         ]
         assert len(spans) >= 12
         assert max(spans) <= pd.Timedelta(days=32)
+        load_spans = [
+            call.kwargs["end"] - call.kwargs["start"]
+            for call in client.query_load.call_args_list
+        ]
+        assert max(load_spans) <= pd.Timedelta(days=32)
 
 
 class TestDownloadEntsoeData:

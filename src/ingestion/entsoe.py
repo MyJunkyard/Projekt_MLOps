@@ -81,7 +81,7 @@ def entsoe_client(api_key: str) -> EntsoeClient:
     return EntsoeClient(api_key=api_key, timeout=REQUEST_TIMEOUT_SECONDS)
 
 
-#: Format of the price/load cache: v2 = prices queried in monthly chunks
+#: Format of the price/load cache: v2 = prices and load queried in monthly chunks
 #: (year-long requests lose the 31 December 00:00 hour, which was then
 #: imputed). Older entries are downloaded again, never extended.
 PRICES_CACHE_FORMAT = 2
@@ -400,7 +400,8 @@ def query_in_year_chunks(
         months_per_chunk: Chunk length in calendar months (12 = years,
             1 = months), aligned to the first of a month in ``area_tz``.
             entsoe-py's day-ahead price query loses the 31 December 00:00
-            hour on year-long requests, so prices use 1.
+            hour on year-long requests, so prices use 1; load uses 1 too, so
+            a transient error repeats one month, not a year of sub-requests.
 
     Returns:
         The concatenated frame (a Series becomes a single-column frame),
@@ -702,6 +703,7 @@ def download_entsoe_data(
             area_tz,
             "load",
             bidding_zone,
+            months_per_chunk=1,
         )
         load_df = pd.DataFrame(
             {
