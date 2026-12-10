@@ -15,12 +15,13 @@ reads strictly offline and refuses a cache that does not cover the request.
 from __future__ import annotations
 
 import logging
+from functools import partial
 from pathlib import Path
 
 import pandas as pd
 
 from src.config.models import LOAD_COLUMN, PipelineConfig
-from src.ingestion.cache import CsvCache, clip_to_window
+from src.ingestion.cache import DEFAULT_REFRESH, CsvCache, RefreshPolicy, log_plan
 from src.ingestion.forecasts import ForecastInputs
 from src.ingestion.forecasts.load_forecast import download_load_forecast_history
 from src.ingestion.forecasts.previous_runs import (
@@ -53,8 +54,12 @@ def ingest_forecast_inputs(
     raw_dir: str | Path,
     start: pd.Timestamp,
     end: pd.Timestamp,
+    refresh: RefreshPolicy = DEFAULT_REFRESH,
 ) -> dict[str, str]:
     """Download or cache-hit the inputs of the enabled forecast leaves.
+
+    A cache that does not cover the window is completed incrementally
+    (``CsvCache.refresh_plan``).
 
     Args:
         cfg: Pipeline config (``features.forecast``, weather locations,
@@ -62,6 +67,7 @@ def ingest_forecast_inputs(
         raw_dir: Project raw-data directory.
         start: Range start (inclusive).
         end: Range end (inclusive).
+        refresh: Refresh overlap and the full-refresh switch.
 
     Returns:
         ``{dataset: manifest source}`` for the source-consistency gate.
@@ -77,41 +83,69 @@ def ingest_forecast_inputs(
         require = {"model": leaf.model, "lead_days": leaf.lead_days}
         for location in cfg.features.weather.locations:
             entry = cache.entry(location)
-            if entry is None or not cache.covers(
-                entry, start, end, leaf.variables, require=require
-            ):
-                frame = download_previous_runs(
-                    location, leaf.variables, leaf.model, leaf.lead_days, start, end
+            plan = cache.refresh_plan(
+                entry,
+                start,
+                end,
+                leaf.variables,
+                source=SOURCE_PREVIOUS_RUNS,
+                require=require,
+                refresh=refresh,
+            )
+            if plan.is_hit:
+                logger.info("Previous Runs cache hit for %s", location)
+            else:
+                log_plan(f"previous runs {location}", plan, entry)
+                frame = cache.assemble(
+                    location,
+                    plan,
+                    partial(
+                        download_previous_runs,
+                        location,
+                        leaf.variables,
+                        leaf.model,
+                        leaf.lead_days,
+                    ),
                 )
                 cache.write(
                     location,
-                    clip_to_window(frame, start, end),
+                    frame[["timestamp", *leaf.variables]],
                     SOURCE_PREVIOUS_RUNS,
                     list(leaf.variables),
                     extra=require,
-                    window=(start, end),
+                    window=plan.window,
                 )
-            else:
-                logger.info("Previous Runs cache hit for %s", location)
             sources[f"forecast/previous_runs/{location}"] = SOURCE_PREVIOUS_RUNS
     if forecast.load.enabled:
         cache = load_forecast_cache(raw_dir)
         zone = cfg.data.entsoe.bidding_zone
         entry = cache.entry(_LOAD_KEY)
-        if entry is None or not cache.covers(
-            entry, start, end, [LOAD_COLUMN], require={"bidding_zone": zone}
-        ):
-            frame = download_load_forecast_history(cfg.data.entsoe, start, end)
+        plan = cache.refresh_plan(
+            entry,
+            start,
+            end,
+            [LOAD_COLUMN],
+            source=SOURCE_ENTSOE,
+            require={"bidding_zone": zone},
+            refresh=refresh,
+        )
+        if plan.is_hit:
+            logger.info("Load forecast cache hit")
+        else:
+            log_plan("load forecast", plan, entry)
+            frame = cache.assemble(
+                _LOAD_KEY,
+                plan,
+                lambda a, b: download_load_forecast_history(cfg.data.entsoe, a, b),
+            )
             cache.write(
                 _LOAD_KEY,
-                clip_to_window(frame, start, end),
+                frame[["timestamp", LOAD_COLUMN]],
                 SOURCE_ENTSOE,
                 [LOAD_COLUMN],
                 extra={"bidding_zone": zone},
-                window=(start, end),
+                window=plan.window,
             )
-        else:
-            logger.info("Load forecast cache hit")
         sources["forecast/entsoe_load"] = SOURCE_ENTSOE
     return sources
 

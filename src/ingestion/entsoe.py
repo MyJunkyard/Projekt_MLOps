@@ -28,6 +28,7 @@ collected vintages, as an alternative to the lagged actuals (EXP-005).
 import logging
 import os
 import re
+import time
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -35,11 +36,18 @@ import numpy as np
 import pandas as pd
 from entsoe import EntsoePandasClient as EntsoeClient
 from entsoe.exceptions import NoMatchingDataError
-from requests import RequestException
+from requests import ConnectionError as RequestsConnectionError
+from requests import HTTPError, RequestException, Timeout
 
 from src.common.clock import market_tz
 from src.config.models import LOAD_COLUMN, EntsoeConfig, ExternalGenerationConfig
-from src.ingestion.cache import CsvCache
+from src.ingestion.cache import (
+    DEFAULT_REFRESH,
+    CsvCache,
+    RefreshPolicy,
+    clip_to_window,
+    log_plan,
+)
 from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC
 from src.ingestion.window import IngestWindow, ingest_window
 
@@ -62,6 +70,20 @@ PSR_TYPE_PATTERNS: dict[str, tuple[str, ...]] = {
 }
 
 _ONE_HOUR = pd.Timedelta(hours=1)
+
+#: Tries per chunk query; the platform answers transient 5xx (e.g. 599).
+CHUNK_ATTEMPTS = 4
+#: Pause before a chunk retry.
+CHUNK_RETRY_PAUSE_SECONDS = 20.0
+#: Seconds a single HTTP request may take (connect and each read). Without
+#: it a connection that died (e.g. across a machine sleep) waits forever; a
+#: timeout is transient, so the chunk is retried.
+REQUEST_TIMEOUT_SECONDS = 120
+
+
+def entsoe_client(api_key: str) -> EntsoeClient:
+    """An entsoe-py client with the request timeout set."""
+    return EntsoeClient(api_key=api_key, timeout=REQUEST_TIMEOUT_SECONDS)
 
 #: entsoe-py puts the API key into request URLs (``securityToken=...``), and
 #: ``requests`` errors quote the URL — it must never reach a log or traceback.
@@ -271,6 +293,51 @@ def _request_failed(label: str, area: str, exc: RequestException) -> ValueError:
     return ValueError(message)
 
 
+def _is_transient(exc: RequestException) -> bool:
+    """A network error or a 5xx answer (worth retrying); 4xx are not."""
+    if isinstance(exc, (RequestsConnectionError, Timeout)):
+        return True
+    response = exc.response if isinstance(exc, HTTPError) else None
+    return response is not None and response.status_code >= 500
+
+
+def _sleep(seconds: float) -> None:
+    """``time.sleep`` (a seam for tests)."""
+    time.sleep(seconds)
+
+
+def _query_with_retries(
+    query: Callable[[pd.Timestamp, pd.Timestamp], pd.Series | pd.DataFrame],
+    start: pd.Timestamp,
+    end: pd.Timestamp,
+    label: str,
+    area: str,
+) -> pd.Series | pd.DataFrame:
+    """Run one chunk query, retrying transient HTTP/network errors.
+
+    Raises:
+        RequestException: The last error, after :data:`CHUNK_ATTEMPTS` tries
+            or at once for a non-transient one.
+    """
+    for attempt in range(1, CHUNK_ATTEMPTS + 1):
+        try:
+            return query(start, end)
+        except RequestException as exc:
+            if attempt == CHUNK_ATTEMPTS or not _is_transient(exc):
+                raise
+            logger.warning(
+                "ENTSO-E %s %s attempt %d/%d failed (%s); retrying in %.0f s",
+                label,
+                area,
+                attempt,
+                CHUNK_ATTEMPTS,
+                redact_api_key(str(exc)),
+                CHUNK_RETRY_PAUSE_SECONDS,
+            )
+            _sleep(CHUNK_RETRY_PAUSE_SECONDS)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 def _require_api_key() -> str:
     """The ENTSO-E API key, or :class:`MissingApiKeyError` when none is set.
 
@@ -332,7 +399,8 @@ def query_in_year_chunks(
     Raises:
         ValueError: If a chunk query fails (``NoMatchingDataError`` too,
             unless ``skip_empty_chunks``), including HTTP/network errors,
-            which are re-raised with the API key redacted. Query failures
+            which are re-raised with the API key redacted after
+            :data:`CHUNK_ATTEMPTS` tries when transient (5xx, network). Query failures
             must propagate — they never justify synthetic data.
     """
     chunks: list[pd.DataFrame] = []
@@ -344,7 +412,7 @@ def query_in_year_chunks(
         )
         query_end = chunk_end + _ONE_HOUR
         try:
-            result = query(chunk_start, query_end)
+            result = _query_with_retries(query, chunk_start, query_end, label, area)
         except NoMatchingDataError as exc:
             if not skip_empty_chunks:
                 raise ValueError(
@@ -591,7 +659,7 @@ def download_entsoe_data(
             ``ValueError`` and must propagate.
     """
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-    client = EntsoeClient(api_key=_require_api_key())
+    client = entsoe_client(_require_api_key())
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = query_bounds_for(entsoe, start, end, area_tz)
 
@@ -652,13 +720,15 @@ def ingest_prices(
     window: IngestWindow,
     *,
     include_load: bool,
+    refresh: RefreshPolicy = DEFAULT_REFRESH,
 ) -> tuple[pd.DataFrame, str]:
     """Download-or-cache-hit prices and load (called by ingest main()).
 
     Reuses the cache when its entry is for the same bidding zone and covers
     the window and every requested column (returning only those columns,
     clipped to the window). A cache hit needs no API key. Otherwise
-    downloads from ENTSO-E and persists CSV + manifest.
+    downloads what the cache lacks from ENTSO-E (``CsvCache.refresh_plan``)
+    and persists CSV + manifest.
 
     Args:
         entsoe: ``EntsoeConfig`` with bidding zone and ``allow_synthetic``.
@@ -667,6 +737,7 @@ def ingest_prices(
         window: The ingest window.
         include_load: Also acquire ``load_mw``
             (``features.external.load.enabled``).
+        refresh: Refresh overlap and the full-refresh switch.
 
     Returns:
         ``(df, source)``: ``timestamp`` + ``price_eur_mwh`` (+ ``load_mw``)
@@ -683,9 +754,16 @@ def ingest_prices(
     columns = [PRICE_COLUMN, *([LOAD_COLUMN] if include_load else [])]
     cache = _prices_cache(raw_dir)
     entry = cache.entry(_PRICES_KEY)
-    if entry is not None and cache.covers(
-        entry, window.start, window.end, columns, require={"bidding_zone": zone}
-    ):
+    plan = cache.refresh_plan(
+        entry,
+        window.start,
+        window.end,
+        columns,
+        source=SOURCE_ENTSOE,
+        require={"bidding_zone": zone},
+        refresh=refresh,
+    )
+    if entry is not None and plan.is_hit:
         if entry.get("source") == SOURCE_SYNTHETIC and not entsoe.allow_synthetic:
             raise RuntimeError(
                 "Price cache is SYNTHETIC — refusing to build training data "
@@ -700,9 +778,15 @@ def ingest_prices(
         df = cache.read(_PRICES_KEY, window.start, window.end)
         return df[["timestamp", *columns]], entry["source"]
 
+    log_plan("prices", plan, entry)
+    cached_window = plan.window
     try:
-        df = download_entsoe_data(
-            entsoe, include_load=include_load, start=window.start, end=window.end
+        df = cache.assemble(
+            _PRICES_KEY,
+            plan,
+            lambda a, b: download_entsoe_data(
+                entsoe, include_load=include_load, start=a, end=b
+            ),
         )
         source = SOURCE_ENTSOE
     except InvalidBiddingZoneError:
@@ -728,6 +812,7 @@ def ingest_prices(
             n_hours=window.hours, include_load=include_load, start=window.start
         )
         source = SOURCE_SYNTHETIC
+        cached_window = (window.start, window.end)
 
     if df.empty:
         # Nothing to cache; ingest main() fails with an actionable message.
@@ -741,8 +826,9 @@ def ingest_prices(
             "bidding_zone": zone,
             "non_null_rows": {col: int(df[col].notna().sum()) for col in columns},
         },
-        window=(window.start, window.end),
+        window=cached_window,
     )
+    df = clip_to_window(df, window.start, window.end)
     return df[["timestamp", *columns]], source
 
 
@@ -846,7 +932,7 @@ def download_generation_psr(
     # truncates in area tz internally; chunks come back normalized to UTC.
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = query_bounds_for(entsoe, start, end, area_tz)
-    client = EntsoeClient(api_key=api_key)
+    client = entsoe_client(api_key)
     logger.info(
         "Downloading ENTSO-E generation mix for '%s' from %s to %s "
         "(year-chunked)",
@@ -891,7 +977,7 @@ def download_load_forecast(
     api_key = _require_api_key()
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = _entsoe_query_bounds(start, end, area_tz)
-    client = EntsoeClient(api_key=api_key)
+    client = entsoe_client(api_key)
     logger.info(
         "Downloading ENTSO-E day-ahead load forecast for '%s' from %s to %s",
         bidding_zone,
@@ -940,7 +1026,7 @@ def download_wind_solar_forecast(
     api_key = _require_api_key()
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = _entsoe_query_bounds(start, end, area_tz)
-    client = EntsoeClient(api_key=api_key)
+    client = entsoe_client(api_key)
     logger.info(
         "Downloading ENTSO-E day-ahead wind/solar forecast for '%s' from %s to %s",
         bidding_zone,
@@ -1009,14 +1095,16 @@ def ingest_generation_mix(
     raw_dir: str | Path,
     start: pd.Timestamp,
     end: pd.Timestamp,
+    refresh: RefreshPolicy = DEFAULT_REFRESH,
 ) -> tuple[pd.DataFrame, str]:
     """Download-or-cache-hit the generation mix (called by ingest main()).
 
     Reuses the cache (``ingestion.cache.CsvCache``) when its manifest entry
     is for the same bidding zone and covers the requested range and
     sources — returning only the configured
-    source columns, clipped to ``[start, end]``; otherwise downloads
-    year-chunked from ENTSO-E and persists CSV + manifest. A failed
+    source columns, clipped to ``[start, end]``; otherwise downloads what
+    the cache lacks (``CsvCache.refresh_plan``),
+    year-chunked from ENTSO-E, and persists CSV + manifest. A failed
     download raises (no silent
     synthetic fallback — the caller decides the fallback policy based
     on the run's overall source consistency).
@@ -1028,6 +1116,7 @@ def ingest_generation_mix(
             ``<raw_dir>/entsoe/generation/``).
         start: Range start (inclusive).
         end: Range end (inclusive).
+        refresh: Refresh overlap and the full-refresh switch.
 
     Returns:
         A ``(df, source)`` tuple: the generation DataFrame (tz-aware
@@ -1050,9 +1139,17 @@ def ingest_generation_mix(
 
     cache = _generation_cache(raw_dir)
     entry = cache.entry(_GENERATION_KEY)
-    if entry is not None and cache.covers(
-        entry, start, end, generation.sources, require={"bidding_zone": zone}
-    ):
+    plan = cache.refresh_plan(
+        entry,
+        start,
+        end,
+        generation.sources,
+        source=SOURCE_ENTSOE,
+        require={"bidding_zone": zone},
+        refresh=refresh,
+    )
+    wanted = [f"{source}_mw" for source in generation.sources]
+    if entry is not None and plan.is_hit:
         if entry.get("source") == SOURCE_SYNTHETIC and not entsoe.allow_synthetic:
             logger.error(
                 "Generation cache is SYNTHETIC but "
@@ -1074,7 +1171,6 @@ def ingest_generation_mix(
         # written before a source like 'nuclear' was dropped): return only
         # the configured source columns, or an all-NaN stale column would
         # re-enter the frame and drop_long_gaps would delete every row.
-        wanted = [f"{source}_mw" for source in generation.sources]
         missing = [col for col in wanted if col not in df.columns]
         if missing:
             logger.warning(
@@ -1082,18 +1178,21 @@ def ingest_generation_mix(
                 "and re-downloading",
                 missing,
             )
+            plan = cache.refresh_plan(
+                None, start, end, generation.sources, source=SOURCE_ENTSOE
+            )
         else:
             return df[["timestamp", *wanted]], entry["source"]
 
-    logger.debug(
-        "Generation cache miss for %s .. %s (sources=%s)",
-        start,
-        end,
-        sorted(generation.sources),
-    )
+    log_plan("generation", plan, entry)
+    cached_window = plan.window
     try:
-        df = download_generation_mix(
-            entsoe, generation.sources, start=start, end=end
+        df = cache.assemble(
+            _GENERATION_KEY,
+            plan,
+            lambda a, b: download_generation_mix(
+                entsoe, generation.sources, start=a, end=b
+            ),
         )
         source = SOURCE_ENTSOE
     except InvalidBiddingZoneError:
@@ -1123,6 +1222,7 @@ def ingest_generation_mix(
             generation.sources,
         ).reset_index(names="timestamp")
         source = SOURCE_SYNTHETIC
+        cached_window = (start, end)
 
     cache.write(
         _GENERATION_KEY,
@@ -1139,6 +1239,6 @@ def ingest_generation_mix(
                 if col != "timestamp"
             },
         },
-        window=(start, end),
+        window=cached_window,
     )
-    return df, source
+    return clip_to_window(df, start, end)[["timestamp", *wanted]], source

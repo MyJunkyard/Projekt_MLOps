@@ -39,6 +39,20 @@ class TestGlobalConfigFlag:
         assert cli.os.environ[CONFIG_ENV_VAR] == "preset.yaml"
 
 
+class TestIngestCommand:
+    """``python -m src ingest [--full-refresh]``."""
+
+    @pytest.mark.parametrize(
+        ("argv", "expected"),
+        [(["ingest"], False), (["ingest", "--full-refresh"], True)],
+    )
+    def test_full_refresh_flag(self, argv, expected):
+        """Positive: the flag reaches ingest; without it the caches are extended."""
+        with patch.object(cli, "ingest_main") as ingest:
+            cli.main(argv)
+        ingest.assert_called_once_with(full_refresh=expected)
+
+
 class TestReportDmMode:
     """``python -m src report --dm --dm-mode trajectory`` reaches the report."""
 

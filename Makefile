@@ -72,7 +72,7 @@ endif
 endif
 
 ingest: check-config check-env
-	python -m src --config $(CONFIG) ingest
+	python -m src --config $(CONFIG) ingest $(if $(FULL),--full-refresh)
 
 featurise: check-config
 	python -m src --config $(CONFIG) featurise

@@ -15,12 +15,19 @@ full provenance) and the two pipeline entry points:
 
 import logging
 from collections.abc import Sequence
+from functools import partial
 from pathlib import Path
 
 import pandas as pd
 
 from src.config.models import WeatherConfig
-from src.ingestion.cache import CsvCache, clip_to_window
+from src.ingestion.cache import (
+    DEFAULT_REFRESH,
+    CsvCache,
+    RefreshPolicy,
+    clip_to_window,
+    log_plan,
+)
 from src.ingestion.manifest import SOURCE_SYNTHETIC
 from src.ingestion.weather.locations import validate_location
 from src.ingestion.weather.openmeteo import (
@@ -47,14 +54,16 @@ def ingest_weather(
     raw_dir: str | Path,
     start: pd.Timestamp,
     end: pd.Timestamp,
+    refresh: RefreshPolicy = DEFAULT_REFRESH,
 ) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
     """Download or cache-hit weather for every configured location.
 
     Called by ``ingestion/main.py``. For each location in
     ``cfg.locations``: reuse the cache when its manifest entry covers the
     requested range, variables, and source policy (the hit is clipped to
-    ``[start, end]``); otherwise download
-    from Open-Meteo and persist CSV + manifest entry. A failed download
+    ``[start, end]``); otherwise download what the cache lacks
+    (``CsvCache.refresh_plan``) from Open-Meteo and persist CSV + manifest
+    entry. A failed download
     raises unless ``cfg.allow_synthetic`` is true, in which case a
     WARNING-logged synthetic frame (manifest ``source="synthetic"``) is
     generated instead.
@@ -66,6 +75,7 @@ def ingest_weather(
             ``<raw_dir>/weather/``).
         start: Range start (inclusive).
         end: Range end (inclusive).
+        refresh: Refresh overlap and the full-refresh switch.
 
     Returns:
         A ``(frames, sources)`` tuple: ``frames`` maps each location to
@@ -88,11 +98,19 @@ def ingest_weather(
         entry_is_synthetic = bool(
             entry is not None and entry.get("source") == SOURCE_SYNTHETIC
         )
-        if (
-            entry is not None
-            and cache.covers(entry, start, end, cfg.variables)
-            and (entry_is_synthetic <= cfg.allow_synthetic)
-        ):
+        plan = cache.refresh_plan(
+            entry,
+            start,
+            end,
+            cfg.variables,
+            source=SOURCE_OPEN_METEO,
+            refresh=refresh,
+        )
+        if plan.is_hit and entry_is_synthetic and not cfg.allow_synthetic:
+            plan = cache.refresh_plan(
+                None, start, end, cfg.variables, source=SOURCE_OPEN_METEO
+            )
+        if entry is not None and plan.is_hit:
             logger.info(
                 "Weather cache hit for %s (source=%s)",
                 location,
@@ -104,8 +122,14 @@ def ingest_weather(
             sources[location] = entry["source"]
             continue
 
+        log_plan(f"weather {location}", plan, entry)
+        cached_window = plan.window
         try:
-            df = download_weather(location, cfg.variables, start, end)
+            df = cache.assemble(
+                location,
+                plan,
+                partial(download_weather, location, cfg.variables),
+            )[["timestamp", *cfg.variables]]
             source = SOURCE_OPEN_METEO
         except RuntimeError as exc:
             if not cfg.allow_synthetic:
@@ -127,18 +151,19 @@ def ingest_weather(
             df = generate_synthetic_weather(
                 start, end, [location], cfg.variables
             )[location]
+            # Generated for whole days; keep only the requested window.
+            df = clip_to_window(df, start, end)
             source = SOURCE_SYNTHETIC
+            cached_window = (start, end)
 
-        # Open-Meteo answers in whole days; keep only the requested window.
-        df = clip_to_window(df, start, end)
         cache.write(
             location,
             df,
             source,
             [c for c in df.columns if c != "timestamp"],
-            window=(start, end),
+            window=cached_window,
         )
-        frames[location] = df
+        frames[location] = clip_to_window(df, start, end)
         sources[location] = source
     return frames, sources
 

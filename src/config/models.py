@@ -142,13 +142,17 @@ class EntsoeConfig(_Strict):
     They set the one window every ingested source covers (prices, load,
     generation, cross-border flows and weather; ``src/ingestion/window.py``).
     ``end_date: null`` means "up to now": the window moves on every run, so
-    pin it for reproducible data and cache reuse.
+    pin it for reproducible data. A moving window extends the raw caches
+    incrementally: only the new hours are downloaded, plus the last
+    ``refresh_overlap_days`` before the cached end again (late or revised
+    values); ``python -m src ingest --full-refresh`` downloads everything.
     """
 
     bidding_zone: str = "PL"
     start_date: date = date(2018, 1, 1)
     end_date: date | None = None
     allow_synthetic: bool = False
+    refresh_overlap_days: Annotated[int, Field(ge=0)] = 7
 
     @model_validator(mode="after")
     def _end_not_before_start(self) -> "EntsoeConfig":

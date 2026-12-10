@@ -57,6 +57,11 @@ data:
     # start_date..end_date. Pinned so ingest is reproducible and its caches
     # are reused; null = up to the current hour (moves on every run).
     end_date: "2026-11-30"
+    # A cache that does not cover the window is extended: only the new hours
+    # are downloaded, plus the last refresh_overlap_days again (late or
+    # revised values); `ingest --full-refresh` (make ingest FULL=1) downloads
+    # everything.
+    refresh_overlap_days: 7
     # ENTSO-E API key: ENTSOE_API_KEY env var for local runs,
     # ENTSOE_API_TOKEN_FILE (Docker secret file) in containers; exactly one.
     allow_synthetic: false      # offline opt-in only: synthetic ENTSO-E data when

@@ -268,7 +268,7 @@ class TestIngestMainWindow:
             "2024-01-02 22:00", tz="UTC"
         )
         args = weather.call_args.args
-        assert args[2:] == (
+        assert args[2:4] == (
             pd.Timestamp("2023-12-31 23:00", tz="UTC"),
             pd.Timestamp("2024-01-02 22:00", tz="UTC"),
         )

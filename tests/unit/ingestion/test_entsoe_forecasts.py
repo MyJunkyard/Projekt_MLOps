@@ -88,3 +88,53 @@ def test_no_api_key_raises(download):
     """Negative: without a key nothing is queried."""
     with pytest.raises(MissingApiKeyError):
         download(_cfg(), START, END)
+
+
+class TestChunkRetry:
+    """``query_in_year_chunks`` retries transient HTTP errors per chunk."""
+
+    @staticmethod
+    def _http_error(status: int):
+        from requests import HTTPError, Response
+
+        response = Response()
+        response.status_code = status
+        return HTTPError(f"{status} Server Error", response=response)
+
+    @mock.patch.dict("os.environ", KEY, clear=False)
+    @mock.patch("src.ingestion.entsoe._sleep")
+    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    def test_transient_5xx_is_retried(self, client_class, sleep):
+        """Positive: a 599 then an answer -> the chunk arrives."""
+        client = client_class.return_value
+        good = pd.DataFrame(
+            {"Forecasted Load": np.arange(4, dtype=float)}, index=_local_index(4)
+        )
+        client.query_load_forecast.side_effect = [self._http_error(599), good]
+        frame = download_load_forecast(_cfg(), START, START + pd.Timedelta(hours=3))
+        assert len(frame) == 4
+        assert sleep.call_count == 1
+
+    @mock.patch.dict("os.environ", KEY, clear=False)
+    @mock.patch("src.ingestion.entsoe._sleep")
+    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    def test_client_error_is_not_retried(self, client_class, sleep):
+        """Negative: a 4xx (bad request, auth) fails at once."""
+        client_class.return_value.query_load_forecast.side_effect = self._http_error(
+            401
+        )
+        with pytest.raises(ValueError, match="request failed"):
+            download_load_forecast(_cfg(), START, END)
+        sleep.assert_not_called()
+
+    @mock.patch.dict("os.environ", KEY, clear=False)
+    @mock.patch("src.ingestion.entsoe._sleep")
+    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    def test_persistent_5xx_gives_up(self, client_class, sleep):
+        """Negative: after the last attempt the redacted error propagates."""
+        client_class.return_value.query_load_forecast.side_effect = self._http_error(
+            599
+        )
+        with pytest.raises(ValueError, match="599"):
+            download_load_forecast(_cfg(), START, END)
+        assert sleep.call_count == 3

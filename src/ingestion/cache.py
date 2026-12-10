@@ -21,16 +21,27 @@ miss, never a crash.
 Cache hits are clipped to the requested window (:func:`clip_to_window`): a
 cache may be wider than what a run asks for, and returning the whole file
 would silently extend the data beyond the configured range.
+
+A window the cache does not cover is acquired incrementally
+(:meth:`CsvCache.refresh_plan`, :meth:`CsvCache.assemble`): only the hours
+before the cached range and after it are downloaded, the tail together with a
+refresh overlap (``data.entsoe.refresh_overlap_days``), because the last
+cached hours may have been incomplete or preliminary when they were fetched.
+Downloaded ranges replace the cached rows they cover. The entry is downloaded
+in full when it is missing, malformed, for other items or required fields,
+from another source, or disjoint from the request, and when a full refresh
+is forced.
 """
 
 from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pandas as pd
 
@@ -40,6 +51,59 @@ MODULE_LOGGER_NAME = "src.ingestion.cache"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 MANIFEST_NAME = "manifest.json"
+
+_ONE_HOUR = pd.Timedelta(hours=1)
+
+#: Default refresh overlap at the tail of an extended cache.
+DEFAULT_REFRESH_OVERLAP_DAYS = 7
+
+
+@dataclass(frozen=True)
+class RefreshPolicy:
+    """How a cache that does not cover the request is acquired.
+
+    Attributes:
+        overlap: Span before the cached end that is downloaded again when
+            the cache is extended at its tail.
+        full: Ignore cached entries and download the whole window.
+    """
+
+    overlap: pd.Timedelta = pd.Timedelta(days=DEFAULT_REFRESH_OVERLAP_DAYS)
+    full: bool = False
+
+    @classmethod
+    def from_days(cls, overlap_days: int, full: bool = False) -> RefreshPolicy:
+        """The policy for an overlap given in days."""
+        return cls(overlap=pd.Timedelta(days=overlap_days), full=full)
+
+
+DEFAULT_REFRESH = RefreshPolicy()
+
+
+@dataclass(frozen=True)
+class RefreshPlan:
+    """What an ingest has to download for one cache key.
+
+    Attributes:
+        kind: ``"hit"`` (the cache covers the request), ``"extend"`` (download
+            ``ranges`` and merge them with the cached rows) or ``"full"``
+            (download the requested window).
+        ranges: Hour ranges ``(start, end)`` to download, both inclusive.
+        window: The window the entry covers after the download.
+    """
+
+    kind: Literal["hit", "extend", "full"]
+    ranges: tuple[tuple[pd.Timestamp, pd.Timestamp], ...] = field(default=())
+    window: tuple[pd.Timestamp, pd.Timestamp] | None = None
+
+    @property
+    def is_hit(self) -> bool:
+        """Whether nothing needs downloading."""
+        return self.kind == "hit"
+
+    def describe(self) -> str:
+        """The ranges as text, for logs."""
+        return ", ".join(f"{a} .. {b}" for a, b in self.ranges)
 
 
 def _as_utc(ts: pd.Timestamp | str) -> pd.Timestamp:
@@ -147,6 +211,109 @@ class CsvCache:
         except (KeyError, IndexError, TypeError, ValueError):
             return False
 
+    def refresh_plan(
+        self,
+        entry: dict[str, Any] | None,
+        start: pd.Timestamp | str,
+        end: pd.Timestamp | str,
+        items: Sequence[str],
+        *,
+        source: str,
+        require: Mapping[str, Any] | None = None,
+        refresh: RefreshPolicy = DEFAULT_REFRESH,
+    ) -> RefreshPlan:
+        """Decide what to download for ``[start, end]`` given the cached entry.
+
+        Args:
+            entry: The key's manifest entry, or ``None``.
+            start: Requested window start.
+            end: Requested window end.
+            items: Requested items (checked against ``items_key``).
+            source: The source a download would come from; an entry from
+                another source is never extended.
+            require: Fields the entry must hold with exactly these values.
+            refresh: Overlap and the full-refresh switch.
+
+        Returns:
+            ``hit`` when the entry covers the request (whatever its source;
+            the caller decides whether a synthetic hit is acceptable),
+            ``extend`` with the head and tail ranges when the entry can be
+            completed, ``full`` otherwise.
+        """
+        start, end = _as_utc(start), _as_utc(end)
+        full = RefreshPlan("full", ((start, end),), (start, end))
+        if entry is None or refresh.full:
+            return full
+        if self.covers(entry, start, end, items, require):
+            return RefreshPlan("hit", (), (start, end))
+        try:
+            cached_start = _as_utc(entry["date_range"][0])
+            cached_end = _as_utc(entry["date_range"][1])
+            usable = (
+                set(items) <= set(entry[self.items_key])
+                and all(
+                    entry.get(name) == value
+                    for name, value in (require or {}).items()
+                )
+                and entry.get("source") == source
+            )
+        except (KeyError, IndexError, TypeError, ValueError):
+            return full
+        disjoint = start > cached_end + _ONE_HOUR or end < cached_start - _ONE_HOUR
+        if not usable or disjoint:
+            return full
+        ranges = []
+        if start < cached_start:
+            ranges.append((start, cached_start - _ONE_HOUR))
+        if end > cached_end:
+            tail_start = max(cached_end - refresh.overlap, cached_start)
+            ranges.append((tail_start.floor("h"), end))
+        window = (min(start, cached_start), max(end, cached_end))
+        return RefreshPlan("extend", tuple(ranges), window)
+
+    def assemble(
+        self,
+        key: str,
+        plan: RefreshPlan,
+        download: Callable[[pd.Timestamp, pd.Timestamp], pd.DataFrame],
+    ) -> pd.DataFrame:
+        """Download the plan's ranges and merge them with the cached rows.
+
+        Each downloaded part is clipped to its range and replaces every
+        cached row inside that range (also rows the source no longer
+        returns), so a refreshed overlap holds exactly the new answer.
+
+        Args:
+            key: The cache key.
+            plan: An ``extend`` or ``full`` plan from :meth:`refresh_plan`.
+            download: ``download(start, end)`` returning a frame with a
+                tz-aware UTC ``timestamp`` column for ``[start, end]``.
+
+        Returns:
+            The frame for ``plan.window``, sorted by timestamp.
+        """
+        if plan.is_hit:
+            raise ValueError("a cache hit has nothing to download")
+        parts = []
+        for range_start, range_end in plan.ranges:
+            part = download(range_start, range_end)
+            parts.append(clip_to_window(part, range_start, range_end))
+        if plan.kind == "full":
+            frame = parts[0]
+        else:
+            cached = self.read(key)
+            keep = pd.Series(True, index=cached.index)
+            for range_start, range_end in plan.ranges:
+                stop = range_end.floor("h") + _ONE_HOUR
+                keep &= ~cached["timestamp"].between(
+                    range_start, stop, inclusive="left"
+                )
+            frame = pd.concat([cached.loc[keep], *parts], ignore_index=True)
+        frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True).dt.as_unit(
+            "ns"
+        )
+        return frame.sort_values("timestamp").reset_index(drop=True)
+
     def read(
         self,
         key: str,
@@ -221,3 +388,23 @@ class CsvCache:
             json.dump(manifest, handle, indent=2)
         logger.info("Cache manifest updated: %s [%s]", self.manifest_path, key)
         return entry
+
+
+def log_plan(label: str, plan: RefreshPlan, entry: dict[str, Any] | None) -> None:
+    """Log what an ingest downloads for one cache (INFO).
+
+    Args:
+        label: The cache, for the message (``"generation"``, ``"weather warsaw"``).
+        plan: The plan from :meth:`CsvCache.refresh_plan`.
+        entry: The manifest entry the plan was made from.
+    """
+    if plan.kind == "extend" and entry is not None:
+        logger.info(
+            "%s: cached %s .. %s; downloading %s",
+            label,
+            entry["date_range"][0],
+            entry["date_range"][1],
+            plan.describe(),
+        )
+    elif plan.kind == "full":
+        logger.info("%s: full download %s", label, plan.describe())

@@ -13,7 +13,7 @@ from pathlib import Path
 
 from src.common.logsetup import setup_logging
 from src.config import load_config
-from src.ingestion.cache import clip_to_window
+from src.ingestion.cache import RefreshPolicy, clip_to_window
 from src.ingestion.cross_border import ingest_cross_border_flows
 from src.ingestion.entsoe import ingest_generation_mix, ingest_prices
 from src.ingestion.forecasts.cache import ingest_forecast_inputs
@@ -37,8 +37,39 @@ MODULE_LOGGER_NAME = "src.ingestion.main"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 
-def main():
-    """Orchestrate: download → validate → fill → drop → save → manifest."""
+def _refresh_policy(
+    overlap_days: int, pinned: bool, full_refresh: bool
+) -> RefreshPolicy:
+    """The run's cache refresh policy, logged.
+
+    Args:
+        overlap_days: ``data.entsoe.refresh_overlap_days``.
+        pinned: Whether the window end comes from ``end_date``.
+        full_refresh: Ignore the caches and download everything.
+
+    Returns:
+        The policy every ingest function receives.
+    """
+    if full_refresh:
+        logger.info("Full refresh: the raw caches are downloaded anew")
+    elif not pinned:
+        logger.info(
+            "The window ends at the current hour, so it moves on every run: "
+            "the caches are extended (last %d day(s) downloaded again) — pin "
+            "data.entsoe.end_date for reproducible data.",
+            overlap_days,
+        )
+    return RefreshPolicy.from_days(overlap_days, full=full_refresh)
+
+
+def main(full_refresh: bool = False) -> None:
+    """Orchestrate: download → validate → fill → drop → save → manifest.
+
+    Args:
+        full_refresh: Ignore the raw caches and download the whole window
+            (default: download only what the caches lack, plus the refresh
+            overlap).
+    """
     cfg = load_config()
     # Configure the *package* logger by explicit name (never `__name__` —
     # under `python -m` that resolves to "__main__" and would bypass the
@@ -58,12 +89,9 @@ def main():
 
     window = ingest_window(cfg.data.entsoe)
     logger.info("Ingest window: %s .. %s (UTC)", window.start, window.end)
-    if not window.pinned:
-        logger.info(
-            "The window ends at the current hour, so it moves on every run "
-            "and no cache is reused — pin data.entsoe.end_date for "
-            "reproducible data."
-        )
+    refresh = _refresh_policy(
+        cfg.data.entsoe.refresh_overlap_days, window.pinned, full_refresh
+    )
 
     # Prices and load: download-or-cache-hit. Without an API key an
     # all-synthetic run may substitute synthetic data (allow_synthetic).
@@ -74,6 +102,7 @@ def main():
         raw_path,
         window,
         include_load=cfg.features.external.load.enabled,
+        refresh=refresh,
     )
     df = clip_to_window(df, window.start, window.end)
     logger.info("Price data: %s rows (source=%s)", f"{len(df):,}", entsoe_source)
@@ -119,6 +148,7 @@ def main():
             raw_path,
             window.start,
             window.end,
+            refresh,
         )
         generation_df = clip_to_window(generation_df, window.start, window.end)
         df = df.merge(
@@ -142,6 +172,7 @@ def main():
             raw_path,
             window.start,
             window.end,
+            refresh,
         )
         flows_df = clip_to_window(flows_df, window.start, window.end)
         df = df.merge(normalise_to_hourly(flows_df), on="timestamp", how="outer")
@@ -228,7 +259,7 @@ def main():
             "Fetching weather for locations: %s", cfg.features.weather.locations
         )
         _, weather_sources = ingest_weather(
-            cfg.features.weather, raw_path, window.start, window.end
+            cfg.features.weather, raw_path, window.start, window.end, refresh
         )
         run_sources.update(
             {f"weather/{loc}": src for loc, src in weather_sources.items()}
@@ -240,7 +271,7 @@ def main():
     # training history of the forecast leaves, cached for featurise.
     if cfg.features.forecast.enabled:
         run_sources.update(
-            ingest_forecast_inputs(cfg, raw_path, window.start, window.end)
+            ingest_forecast_inputs(cfg, raw_path, window.start, window.end, refresh)
         )
 
     # Source-consistency gate: all-synthetic runs are a

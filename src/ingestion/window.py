@@ -8,7 +8,8 @@ generation, cross-border flows and weather are all acquired for exactly this
 window, so the raw data never extends past the configured range.
 
 Without ``end_date`` the window ends at the current hour, so it moves on
-every run: the data is not reproducible and no cache can be reused. An
+every run: the data is not reproducible, and each run extends the raw caches
+by the new hours (``ingestion.cache.CsvCache.refresh_plan``). An
 ``end_date`` in the future is cut back to the current hour.
 """
 

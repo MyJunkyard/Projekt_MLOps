@@ -31,6 +31,7 @@ directory tree.
 import argparse
 import os
 import sys
+from collections.abc import Callable
 
 from src.config.loader import CONFIG_ENV_VAR
 from src.evaluation.main import main as evaluate_main
@@ -60,8 +61,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    subparsers.add_parser(
+    ingest_parser = subparsers.add_parser(
         "ingest", help="Download (or synthesize), validate, and save raw data."
+    )
+    ingest_parser.add_argument(
+        "--full-refresh",
+        action="store_true",
+        help="Download the whole window again instead of extending the caches.",
     )
     subparsers.add_parser(
         "featurise", help="Engineer calendar/lag/rolling/derivative features."
@@ -222,8 +228,7 @@ DRIFT_EXIT_CODE = 2
 FETCH_FAILED_EXIT_CODE = 4
 
 
-COMMANDS = {
-    "ingest": ingest_main,
+COMMANDS: dict[str, Callable[[], object]] = {
     "featurise": featurise_main,
     "train": train_main,
     "evaluate": evaluate_main,
@@ -236,7 +241,7 @@ COMMANDS = {
 def main(argv: list[str] | None = None) -> None:
     """Parse the command line and dispatch to the selected stage's entry point.
 
-    ``evaluate``, ``report``, ``promote``, ``monitor``, ``store fetch`` and
+    ``ingest``, ``evaluate``, ``report``, ``promote``, ``monitor``, ``store fetch`` and
     ``forecast`` take options, passed through as keywords (or ``argv``) so the other
     stages keep their zero-arg signatures. ``monitor`` exits with
     :data:`DRIFT_EXIT_CODE` when its result failed, ``store fetch`` with
@@ -252,7 +257,9 @@ def main(argv: list[str] | None = None) -> None:
         if not os.path.isfile(args.config):
             parser.error(f"--config file not found: {args.config}")
         os.environ[CONFIG_ENV_VAR] = args.config
-    if args.command == "evaluate":
+    if args.command == "ingest":
+        ingest_main(full_refresh=args.full_refresh)
+    elif args.command == "evaluate":
         evaluate_main(run_id=args.run_id)
     elif args.command == "promote":
         promote_main(model_type=args.model_type, dry_run=args.dry_run)
