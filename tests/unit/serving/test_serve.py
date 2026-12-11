@@ -6,6 +6,7 @@ happens. The ``/forecast`` tests run the real forecast path on the synthetic
 store of ``_synthetic.py`` with a linear stand-in model.
 """
 
+from pathlib import Path
 from unittest import mock
 
 import numpy as np
@@ -358,7 +359,7 @@ class TestForecast:
         """A shared model and the archive snapshot of ``D``."""
         served = served_model(tmp_path)
         snapshot = build_archive_snapshot(forecast_cfg, served.run_cfg, D)
-        save_snapshot(snapshot, forecast_cfg.serving.forecast.inputs_dir)
+        save_snapshot(snapshot, forecast_cfg.serving.forecast.inputs_dir, DEFAULT)
         return served, snapshot
 
     def test_forecast_from_the_snapshot(self, client, forecast_cfg, archived):
@@ -372,7 +373,9 @@ class TestForecast:
         expected = forecast_snapshot(
             forecast_cfg,
             served,
-            load_snapshot(forecast_cfg.serving.forecast.inputs_dir, "archive", D),
+            load_snapshot(
+                forecast_cfg.serving.forecast.inputs_dir, "archive", DEFAULT, D
+            ),
         )
         assert body["delivery_date"] == str(D.date())
         assert (body["model_type"], body["model_version"]) == (DEFAULT, "7")
@@ -421,7 +424,20 @@ class TestForecast:
         _install(archived[0])
         resp = client.post("/forecast", json={"delivery_date": "2024-02-14"})
         assert resp.status_code == 503
-        assert "python -m src forecast --date 2024-02-14" in resp.json()["detail"]
+        assert (
+            f"python -m src forecast --date 2024-02-14 --model-type {DEFAULT}"
+            in resp.json()["detail"]
+        )
+
+    def test_another_types_snapshot_is_not_used(self, client, forecast_cfg, archived):
+        """Negative: a snapshot built for another model type does not count."""
+        served, snapshot = archived
+        _install(served)
+        inputs_dir = Path(forecast_cfg.serving.forecast.inputs_dir)
+        (inputs_dir / "archive" / DEFAULT).rename(inputs_dir / "archive" / "other")
+        resp = client.post("/forecast", json={"delivery_date": str(D.date())})
+        assert resp.status_code == 503
+        assert f"snapshot of {DEFAULT}" in resp.json()["detail"]
 
     def test_requested_builder_only(self, client, forecast_cfg, archived):
         """Negative: inputs=live does not fall back to the archive snapshot."""
@@ -440,7 +456,7 @@ class TestForecast:
         _install(served)
         late = snapshot.raw["timestamp"] >= pd.Timestamp("2024-02-13 23:00Z")
         snapshot.raw.loc[late, "load_mw"] = np.nan  # ~10 h before its cutoff
-        save_snapshot(snapshot, forecast_cfg.serving.forecast.inputs_dir)
+        save_snapshot(snapshot, forecast_cfg.serving.forecast.inputs_dir, DEFAULT)
         resp = client.post("/forecast", json={"delivery_date": str(D.date())})
         assert resp.status_code == 503
         assert "load_mw" in resp.json()["detail"]

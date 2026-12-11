@@ -124,7 +124,10 @@ class FetchWindow:
 
 
 def fetch_window(
-    cfg: PipelineConfig, now: pd.Timestamp, days: int | None = None
+    cfg: PipelineConfig,
+    now: pd.Timestamp,
+    days: int | None = None,
+    context_hours: int = 0,
 ) -> FetchWindow:
     """The window of a fetch run at ``now``.
 
@@ -134,6 +137,9 @@ def fetch_window(
         days: Override: fetch only the last ``days`` days (the availability
             probe); ``None`` = the feature lookback of tomorrow's delivery
             day, widened by ``serving.forecast.max_stale_hours``.
+        context_hours: Extra history of a sequence model's encoder
+            (``features.lookback.encoder_context_hours``); unused with
+            ``days``.
 
     Returns:
         The :class:`FetchWindow`.
@@ -154,10 +160,12 @@ def fetch_window(
         past_days = days
     else:
         history = required_history_hours(
-            cfg.features, cfg.temporal, forecast.max_stale_hours
+            cfg.features, cfg.temporal, forecast.max_stale_hours, context_hours
         )
         start = day_start - history * _ONE_HOUR
-        weather_hours = weather_history_hours(cfg.features, cfg.temporal)
+        weather_hours = weather_history_hours(
+            cfg.features, cfg.temporal, context_hours
+        )
         # Hours before today's start; today itself is always in the response.
         before_today = max(weather_hours - 24, 0)
         past_days = forecast.weather_past_days or max(1, math.ceil(before_today / 24))
@@ -473,6 +481,7 @@ def run_fetch(
     groups: list[FetchGroup],
     *,
     days: int | None = None,
+    context_hours: int = 0,
     clock: Clock = utc_now,
     attempts: int = 2,
     retry_pause_seconds: float = 10.0,
@@ -488,6 +497,7 @@ def run_fetch(
         store: The information store.
         groups: Request groups (:func:`fetch_groups`).
         days: Window override (:func:`fetch_window`).
+        context_hours: Encoder history to add (:func:`fetch_window`).
         clock: Current-time source.
         attempts: Tries per group (>= 1).
         retry_pause_seconds: Pause before a retry.
@@ -496,7 +506,7 @@ def run_fetch(
         The :class:`FetchSummary`.
     """
     fetch_time = as_utc(clock())
-    window = fetch_window(cfg, fetch_time, days)
+    window = fetch_window(cfg, fetch_time, days, context_hours)
     logger.info(
         "Store fetch for delivery day %s: ENTSO-E %s .. %s, weather past_days=%d "
         "forecast_days=%d",

@@ -108,6 +108,20 @@ class TestFetchWindow:
         assert window.start == NOW - pd.Timedelta(days=2)
         assert window.weather_past_days == 2
 
+    def test_context_widens_every_window(self, sample_config):
+        """Positive: a 7-day encoder moves both starts back, not the end."""
+        sample_config.features.weather.level.enabled = True
+        base = fetch_window(sample_config, NOW)
+        wide = fetch_window(sample_config, NOW, context_hours=168)
+        assert base.start - wide.start == pd.Timedelta(days=7)
+        assert wide.weather_past_days == base.weather_past_days + 7
+        assert (wide.end, wide.forecast_start) == (base.end, base.forecast_start)
+
+    def test_days_override_ignores_the_context(self, sample_config):
+        """Negative: the probe window stays as asked."""
+        window = fetch_window(sample_config, NOW, days=2, context_hours=168)
+        assert window == fetch_window(sample_config, NOW, days=2)
+
     def test_non_positive_days_rejected(self, sample_config):
         """Negative: a window of zero days makes no sense."""
         with pytest.raises(ValueError, match="days"):

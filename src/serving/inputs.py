@@ -34,8 +34,10 @@ featurises its leaf with a longer lag, so nothing is invented); a later one
 or incomplete prices raise :class:`MissingInputsError`, which the API
 answers with 503.
 
-Snapshots are written to ``serving.forecast.inputs_dir/{builder}/{D}.parquet``
-(series as columns, weather as ``{location}__{variable}``), the forecasts to
+Snapshots are written to
+``serving.forecast.inputs_dir/{builder}/{model_type}/{D}.parquet`` (series as
+columns, weather as ``{location}__{variable}``): one per model type, because
+the window and the cutoffs follow the model's own run config. The forecasts go to
 ``{D}.forecasts.parquet`` (``forecast:{location}__{variable}``,
 ``forecast:load_mw``), plus ``{D}.json`` (the metadata): the record of what
 each forecast was made from.
@@ -166,7 +168,10 @@ def series_cutoffs(
 
 
 def snapshot_start(
-    run_cfg: PipelineConfig, delivery_date: pd.Timestamp, max_stale_hours: int
+    run_cfg: PipelineConfig,
+    delivery_date: pd.Timestamp,
+    max_stale_hours: int,
+    context_hours: int = 0,
 ) -> pd.Timestamp:
     """First UTC hour of ``D``'s snapshot: the feature lookback before ``D``.
 
@@ -174,13 +179,17 @@ def snapshot_start(
         run_cfg: The model's run config.
         delivery_date: Delivery day ``D``.
         max_stale_hours: The stale-shift bound (widens the lookback).
+        context_hours: Hours before ``D`` whose features the model reads too
+            (``features.lookback.encoder_context_hours``).
 
     Returns:
         ``00:00 local of D`` minus :func:`required_history_hours`.
     """
     tz = market_tz(run_cfg.data.entsoe.bidding_zone)
     day_start = day_start_utc(pd.DatetimeIndex([pd.Timestamp(delivery_date)]), tz)[0]
-    hours = required_history_hours(run_cfg.features, run_cfg.temporal, max_stale_hours)
+    hours = required_history_hours(
+        run_cfg.features, run_cfg.temporal, max_stale_hours, context_hours
+    )
     return day_start - hours * _ONE_HOUR
 
 
@@ -352,7 +361,10 @@ def _window_end(run_cfg: PipelineConfig, delivery_date: pd.Timestamp) -> pd.Time
 
 
 def build_archive_snapshot(
-    cfg: PipelineConfig, run_cfg: PipelineConfig, delivery_date: pd.Timestamp
+    cfg: PipelineConfig,
+    run_cfg: PipelineConfig,
+    delivery_date: pd.Timestamp,
+    context_hours: int = 0,
 ) -> InputSnapshot:
     """``D``'s snapshot cut from the training raw store and the weather archive.
 
@@ -360,6 +372,7 @@ def build_archive_snapshot(
         cfg: Server config (``data.raw_path``, ``serving.forecast``).
         run_cfg: The model's run config (features, target, zone).
         delivery_date: Delivery day ``D``.
+        context_hours: Encoder history before ``D`` (:func:`snapshot_start`).
 
     Returns:
         The ``archive`` snapshot (weather source: the Open-Meteo archive).
@@ -368,7 +381,9 @@ def build_archive_snapshot(
         FileNotFoundError: If the raw CSV is missing.
         ValueError: If the weather cache does not cover the window.
     """
-    start = snapshot_start(run_cfg, delivery_date, cfg.serving.forecast.max_stale_hours)
+    start = snapshot_start(
+        run_cfg, delivery_date, cfg.serving.forecast.max_stale_hours, context_hours
+    )
     end = _window_end(run_cfg, delivery_date)
     cutoffs = series_cutoffs(run_cfg, delivery_date)
     columns = [c for c in cutoffs if cutoffs[c].leaf != WEATHER_LEAF]
@@ -412,7 +427,11 @@ def build_archive_snapshot(
         "archive",
         run_cfg,
         start,
-        {"weather_source": "openmeteo_archive", "raw_path": str(raw_path)},
+        {
+            "weather_source": "openmeteo_archive",
+            "raw_path": str(raw_path),
+            "context_hours": context_hours,
+        },
         forecasts,
     )
 
@@ -432,6 +451,7 @@ def build_live_snapshot(
     delivery_date: pd.Timestamp,
     decision_time: pd.Timestamp | None = None,
     store: InformationStore | None = None,
+    context_hours: int = 0,
 ) -> InputSnapshot:
     """``D``'s snapshot from the information store, as known at the decision time.
 
@@ -442,6 +462,7 @@ def build_live_snapshot(
         decision_time: When the forecast is made; ``None`` = now, but never
             later than ``D``'s origin (12:00 local of ``D - 1``).
         store: The store (default: ``serving.forecast.store_dir``).
+        context_hours: Encoder history before ``D`` (:func:`snapshot_start`).
 
     Returns:
         The ``live`` snapshot (weather source: forecast-API vintages).
@@ -452,7 +473,9 @@ def build_live_snapshot(
     origin = origin_utc(pd.DatetimeIndex([pd.Timestamp(delivery_date)]), tz)[0]
     now = pd.Timestamp.now(tz="UTC")
     when = min(as_utc(decision_time) if decision_time is not None else now, origin)
-    start = snapshot_start(run_cfg, delivery_date, forecast.max_stale_hours)
+    start = snapshot_start(
+        run_cfg, delivery_date, forecast.max_stale_hours, context_hours
+    )
     end = _window_end(run_cfg, delivery_date)
     grid = _hour_grid(start, end)
     cutoffs = series_cutoffs(run_cfg, delivery_date)
@@ -516,6 +539,7 @@ def build_live_snapshot(
         start,
         {
             "weather_source": SOURCE_OPEN_METEO_FORECAST,
+            "context_hours": context_hours,
             "decision_time": when.isoformat(),
             "actuals_known_until": (
                 actuals["knowledge_time"].max().isoformat() if len(actuals) else None
@@ -719,11 +743,14 @@ def _forecast_gap(
 
 
 def snapshot_paths(
-    inputs_dir: str | Path, builder: str, delivery_date: pd.Timestamp
+    inputs_dir: str | Path,
+    builder: str,
+    model_type: str,
+    delivery_date: pd.Timestamp,
 ) -> tuple[Path, Path]:
-    """``(parquet, json)`` paths of a snapshot."""
+    """``(parquet, json)`` paths of a model type's snapshot."""
     stem = pd.Timestamp(delivery_date).date().isoformat()
-    directory = Path(inputs_dir) / builder
+    directory = Path(inputs_dir) / builder / model_type
     return directory / f"{stem}.parquet", directory / f"{stem}.json"
 
 
@@ -785,13 +812,22 @@ def _read_forecasts(path: Path) -> ForecastInputs:
     )
 
 
-def save_snapshot(snapshot: InputSnapshot, inputs_dir: str | Path) -> Path:
+def save_snapshot(
+    snapshot: InputSnapshot, inputs_dir: str | Path, model_type: str
+) -> Path:
     """Write the snapshot (parquet + JSON metadata), replacing an older one.
+
+    Args:
+        snapshot: The snapshot.
+        inputs_dir: ``serving.forecast.inputs_dir``.
+        model_type: The registered model it was built for.
 
     Returns:
         The parquet path.
     """
-    parquet, meta = snapshot_paths(inputs_dir, snapshot.builder, snapshot.delivery_date)
+    parquet, meta = snapshot_paths(
+        inputs_dir, snapshot.builder, model_type, snapshot.delivery_date
+    )
     parquet.parent.mkdir(parents=True, exist_ok=True)
     frame = snapshot.raw.set_index("timestamp")
     for location, weather in snapshot.weather.items():
@@ -812,19 +848,32 @@ def save_snapshot(snapshot: InputSnapshot, inputs_dir: str | Path) -> Path:
 
 
 def load_snapshot(
-    inputs_dir: str | Path, builder: str, delivery_date: pd.Timestamp
+    inputs_dir: str | Path,
+    builder: str,
+    model_type: str,
+    delivery_date: pd.Timestamp,
 ) -> InputSnapshot:
     """Read a snapshot written by :func:`save_snapshot`.
+
+    Args:
+        inputs_dir: ``serving.forecast.inputs_dir``.
+        builder: ``live`` or ``archive``.
+        model_type: The registered model it was built for.
+        delivery_date: Delivery day ``D``.
+
+    Returns:
+        The snapshot.
 
     Raises:
         FileNotFoundError: If the snapshot does not exist.
     """
-    parquet, meta = snapshot_paths(inputs_dir, builder, delivery_date)
+    parquet, meta = snapshot_paths(inputs_dir, builder, model_type, delivery_date)
     if not parquet.exists():
+        day = pd.Timestamp(delivery_date).date()
         raise FileNotFoundError(
-            f"no {builder} input snapshot for {pd.Timestamp(delivery_date).date()} "
-            f"({parquet}) — build it with `python -m src forecast --date "
-            f"{pd.Timestamp(delivery_date).date()}`"
+            f"no {builder} input snapshot of {model_type} for {day} ({parquet}) — "
+            f"build it with `python -m src forecast --date {day} "
+            f"--model-type {model_type}`"
         )
     frame = pd.read_parquet(parquet)
     frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True).dt.as_unit("ns")

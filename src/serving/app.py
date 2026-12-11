@@ -353,8 +353,10 @@ async def predict(request: PredictRequest):
     )
 
 
-def _request_snapshot(delivery_date: pd.Timestamp, inputs: str | None) -> InputSnapshot:
-    """The saved input snapshot of ``delivery_date``.
+def _request_snapshot(
+    delivery_date: pd.Timestamp, inputs: str | None, model_type: str
+) -> InputSnapshot:
+    """The model type's saved input snapshot of ``delivery_date``.
 
     Raises:
         HTTPException: 503 when no requested snapshot exists.
@@ -363,21 +365,20 @@ def _request_snapshot(delivery_date: pd.Timestamp, inputs: str | None) -> InputS
     for builder in builders:
         try:
             return load_snapshot(
-                cfg.serving.forecast.inputs_dir, builder, delivery_date
+                cfg.serving.forecast.inputs_dir, builder, model_type, delivery_date
             )
         except FileNotFoundError:
             continue
     day = delivery_date.date().isoformat()
+    command = f"python -m src forecast --date {day} --model-type {model_type}"
     if builders == ("archive",):
-        how = f"`python -m src forecast --date {day} --inputs archive`"
+        how = f"`{command} --inputs archive`"
     else:
-        how = (
-            f"`python -m src forecast --date {day}` (the daily run does this "
-            "before the 12:00 gate closure)"
-        )
+        how = f"`{command}` (the daily run does this before the 12:00 gate closure)"
     raise HTTPException(
         status_code=503,
-        detail=f"No {' or '.join(builders)} input snapshot for {day}: build it "
+        detail=f"No {' or '.join(builders)} input snapshot of {model_type} "
+        f"for {day}: build it "
         f"with {how}.",
     )
 
@@ -409,7 +410,7 @@ def forecast(request: ForecastRequest):
             status_code=400,
             detail=f"Model {model_type} cannot be served by /forecast: {reason}",
         )
-    snapshot = _request_snapshot(day, request.inputs)
+    snapshot = _request_snapshot(day, request.inputs, model_type)
     try:
         result = forecast_snapshot(cfg, served, snapshot)
     except MissingInputsError as exc:

@@ -5,6 +5,7 @@ import pytest
 from src.config.models import FeaturesConfig, TemporalConfig
 from src.features.lookback import (
     MARGIN_HOURS,
+    encoder_context_hours,
     required_history_hours,
     weather_history_hours,
 )
@@ -92,6 +93,42 @@ class TestRequiredHistoryHours:
         """Negative: staleness cannot be negative."""
         with pytest.raises(ValueError, match="stale_hours"):
             required_history_hours(_features(), stale_hours=-1)
+
+
+class TestContextHours:
+    """The extra history of a sequence model's encoder."""
+
+    def test_encoder_length_rounds_up_to_whole_days(self):
+        """Positive: 168 rows are 7 days, 169 rows 8; a tabular model needs none."""
+        assert encoder_context_hours(0) == 0
+        assert encoder_context_hours(168) == 168
+        assert encoder_context_hours(169) == 192
+
+    def test_context_adds_to_both_reaches(self):
+        """Positive: every encoder day has the lookback of D before it."""
+        features = _features(
+            target={"scale": {"enabled": True, "window_hours": 672}},
+            weather={"level": {"enabled": True, "rolling_windows": [24]}},
+        )
+        assert required_history_hours(features, context_hours=168) == (
+            required_history_hours(features) + 168
+        )
+        assert weather_history_hours(features, context_hours=168) == (
+            weather_history_hours(features) + 168
+        )
+
+    def test_no_weather_stays_zero(self):
+        """Negative: the encoder reads no weather when the leaf is disabled."""
+        assert weather_history_hours(_features(), context_hours=168) == 0
+
+    def test_negative_values_rejected(self):
+        """Negative: neither length can be negative."""
+        with pytest.raises(ValueError, match="encoder_length"):
+            encoder_context_hours(-1)
+        with pytest.raises(ValueError, match="context_hours"):
+            required_history_hours(_features(), context_hours=-1)
+        with pytest.raises(ValueError, match="context_hours"):
+            weather_history_hours(_features(), context_hours=-1)
 
 
 class TestWeatherHistoryHours:

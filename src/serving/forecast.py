@@ -500,7 +500,7 @@ def run_forecast(
         snapshot = build_live_snapshot(cfg, served.run_cfg, day, decision_time, store)
     else:
         snapshot = build_archive_snapshot(cfg, served.run_cfg, day)
-    save_snapshot(snapshot, forecast.inputs_dir)
+    save_snapshot(snapshot, forecast.inputs_dir, served.model_type)
     return forecast_snapshot(cfg, served, snapshot)
 
 

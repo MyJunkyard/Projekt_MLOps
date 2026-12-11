@@ -348,7 +348,7 @@ serving:
   # was fetched (actuals and forecast vintages never overwrite each other).
   forecast:
     store_dir: data/store/
-    inputs_dir: data/serving/inputs/  # per-delivery-day input snapshots (live/ and archive/)
+    inputs_dir: data/serving/inputs/  # input snapshots: {live,archive}/{model_type}/{D}.parquet
     log_dir: data/serving/forecasts/  # served forecasts, one parquet per delivery day
     weather_past_days: null       # forecast-API recent past; null = from the feature lookback (<= 70)
     weather_forecast_days: 2      # days after today collected per fetch (0..15; stored, not model inputs yet)

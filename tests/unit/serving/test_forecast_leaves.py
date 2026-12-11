@@ -140,8 +140,8 @@ class TestSnapshotPersistence:
         """Positive: forecasts saved beside the snapshot and read back."""
         served = served_model(tmp_path, forecast=True)
         snapshot = build_archive_snapshot(served.run_cfg, served.run_cfg, D)
-        save_snapshot(snapshot, tmp_path / "inputs")
-        loaded = load_snapshot(tmp_path / "inputs", "archive", D)
+        save_snapshot(snapshot, tmp_path / "inputs", "xgboost")
+        loaded = load_snapshot(tmp_path / "inputs", "archive", "xgboost", D)
         pd.testing.assert_frame_equal(
             loaded.forecasts.load.reset_index(drop=True),
             snapshot.forecasts.load.reset_index(drop=True),

@@ -291,7 +291,8 @@ class TestRunForecast:
         cfg = serving_config(tmp_path)
         result = run_forecast(cfg, served, D, inputs="archive")
         assert len(result.points) == 24
-        assert load_snapshot(cfg.serving.forecast.inputs_dir, "archive", D).meta
+        inputs_dir = cfg.serving.forecast.inputs_dir
+        assert load_snapshot(inputs_dir, "archive", served.model_type, D).meta
         assert (tmp_path / "forecasts" / "2024-02-15.parquet").exists()
 
     def test_live_run_from_the_store(self, tmp_path):

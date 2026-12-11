@@ -9,10 +9,15 @@ returns the longest such reach over the **enabled** leaves, measured back from
 00:00 local of ``D``, so a caller that loads this much history before ``D``
 gets the same feature values as the full superset (the day-ahead serving path
 and the information-store fetch window).
+
+A sequence model also reads the feature rows of the days before ``D`` (its
+encoder), and each of those rows has the same reach before its own day.
+``context_hours`` (:func:`encoder_context_hours`) adds that span.
 """
 
 from __future__ import annotations
 
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass
 
@@ -129,10 +134,34 @@ def _observed_series(
     return groups
 
 
+def encoder_context_hours(encoder_length: int) -> int:
+    """Hours before ``D`` whose feature rows an hourly sequence model reads.
+
+    Args:
+        encoder_length: Encoder length in hourly rows (0 = a tabular model).
+
+    Returns:
+        ``encoder_length`` rounded up to whole days.
+
+    Raises:
+        ValueError: If ``encoder_length`` is negative.
+    """
+    if encoder_length < 0:
+        raise ValueError(f"encoder_length must be >= 0, got {encoder_length}")
+    return math.ceil(encoder_length / 24) * 24
+
+
+def _check_context(context_hours: int) -> None:
+    """Refuse a negative encoder context."""
+    if context_hours < 0:
+        raise ValueError(f"context_hours must be >= 0, got {context_hours}")
+
+
 def required_history_hours(
     features: FeaturesConfig,
     temporal: TemporalConfig | None = None,
     stale_hours: int = 0,
+    context_hours: int = 0,
 ) -> int:
     """Hours of raw history before 00:00 local of ``D`` the features of ``D`` read.
 
@@ -142,13 +171,17 @@ def required_history_hours(
             ``None``.
         stale_hours: Extra delay of the observed series (the bounded stale
             shift of the serving path).
+        context_hours: Hours before ``D`` whose features are read as well
+            (:func:`encoder_context_hours`); 0 for a tabular model.
 
     Returns:
-        The longest reach over the enabled leaves plus :data:`MARGIN_HOURS`.
+        The longest reach over the enabled leaves plus :data:`MARGIN_HOURS`
+        and ``context_hours``.
 
     Raises:
-        ValueError: If ``stale_hours`` is negative.
+        ValueError: If ``stale_hours`` or ``context_hours`` is negative.
     """
+    _check_context(context_hours)
     if stale_hours < 0:
         raise ValueError(f"stale_hours must be >= 0, got {stale_hours}")
     resolution = temporal.resolution if temporal is not None else "hourly"
@@ -174,22 +207,30 @@ def required_history_hours(
         reaches.append(_seasonal_hours(group.seasonal, resolution))
     # Forecast windows end a fixed gap before each hour of D (not at a cutoff).
     reaches.append(observed_history_hours(features))
-    return _max(reaches) + MARGIN_HOURS
+    return _max(reaches) + MARGIN_HOURS + context_hours
 
 
 def weather_history_hours(
-    features: FeaturesConfig, temporal: TemporalConfig | None = None
+    features: FeaturesConfig,
+    temporal: TemporalConfig | None = None,
+    context_hours: int = 0,
 ) -> int:
     """Hours of weather history before 00:00 local of ``D`` the features of ``D`` read.
 
     Args:
         features: The feature tree.
         temporal: Resolution; hourly when ``None``.
+        context_hours: Hours before ``D`` whose features are read as well
+            (:func:`encoder_context_hours`); 0 for a tabular model.
 
     Returns:
-        The weather leaves' reach plus :data:`MARGIN_HOURS`, or 0 when
-        ``weather.level`` is disabled.
+        The weather leaves' reach plus :data:`MARGIN_HOURS` and
+        ``context_hours``, or 0 when ``weather.level`` is disabled.
+
+    Raises:
+        ValueError: If ``context_hours`` is negative.
     """
+    _check_context(context_hours)
     weather = features.weather
     if not weather.level.enabled:
         return 0
@@ -199,4 +240,4 @@ def weather_history_hours(
         _cutoff_hours(group.publication_lag_hours, 0) + _max(group.spans),
         _seasonal_hours(group.seasonal, resolution),
     )
-    return reach + MARGIN_HOURS
+    return reach + MARGIN_HOURS + context_hours

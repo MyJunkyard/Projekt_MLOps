@@ -65,6 +65,21 @@ def _features_of_d(cfg: PipelineConfig, raw: pd.DataFrame, weather: pd.DataFrame
     return rows[schema.feature_names()].astype(float)
 
 
+def _features_of_days(cfg, raw, weather, days) -> pd.DataFrame:
+    """The feature rows of delivery days before D."""
+    built, schema = build_features(
+        raw,
+        cfg.features,
+        cfg.data.target_col,
+        temporal=cfg.temporal,
+        weather={"warsaw": weather},
+        drop_na=False,
+        tz=TZ,
+    )
+    rows = built[built[DELIVERY_DATE_COL].isin(days)]
+    return rows[schema.feature_names()].astype(float).reset_index(drop=True)
+
+
 class TestCutoffs:
     """Nominal cutoffs per series."""
 
@@ -118,6 +133,26 @@ class TestArchiveSnapshot:
             _with_placeholders(snapshot.weather["warsaw"], ["temperature_2m"]),
         )
         assert mine.isna().any().any()
+
+    def test_context_gives_the_encoder_days_their_features(
+        self, tmp_path, raw_store
+    ):
+        """Positive: with 168 h of context the 7 days before D have theirs too."""
+        cfg = _config(tmp_path)
+        history = raw_frame()[raw_frame()["timestamp"] < day_start_utc([D], TZ)[0]]
+        days = pd.date_range(D - pd.Timedelta(days=7), periods=7)
+        full = _features_of_days(cfg, history, weather_frame(), days)
+
+        snapshot = build_archive_snapshot(cfg, cfg, D, context_hours=168)
+        mine = _features_of_days(cfg, snapshot.raw, snapshot.weather["warsaw"], days)
+        assert len(mine) == 7 * 24
+        assert not mine.isna().any().any()
+        pd.testing.assert_frame_equal(mine, full, rtol=1e-9)
+        assert snapshot.meta["context_hours"] == 168
+
+        narrow = build_archive_snapshot(cfg, cfg, D)
+        short = _features_of_days(cfg, narrow.raw, narrow.weather["warsaw"], days)
+        assert short.isna().any().any()
 
     def test_nothing_after_a_cutoff(self, tmp_path, raw_store):
         """Negative: load after 10:00 of D-1 and prices of D are never in it."""
@@ -358,16 +393,31 @@ class TestPersistence:
         """Positive: raw, weather and meta survive."""
         cfg = _config(tmp_path)
         snapshot = build_archive_snapshot(cfg, cfg, D)
-        path = save_snapshot(snapshot, cfg.serving.forecast.inputs_dir)
-        assert path.name == "2024-02-15.parquet"
-        back = load_snapshot(cfg.serving.forecast.inputs_dir, "archive", D)
+        inputs_dir = cfg.serving.forecast.inputs_dir
+        path = save_snapshot(snapshot, inputs_dir, "xgboost")
+        assert path.parts[-3:] == ("archive", "xgboost", "2024-02-15.parquet")
+        back = load_snapshot(inputs_dir, "archive", "xgboost", D)
         pd.testing.assert_frame_equal(back.raw, snapshot.raw)
         pd.testing.assert_frame_equal(
             back.weather["warsaw"], snapshot.weather["warsaw"]
         )
         assert back.meta == snapshot.meta
 
+    def test_model_types_do_not_share_a_snapshot(self, tmp_path, raw_store):
+        """Negative: another type's snapshot of the day is neither read nor replaced."""
+        cfg = _config(tmp_path)
+        narrow = build_archive_snapshot(cfg, cfg, D)
+        wide = build_archive_snapshot(cfg, cfg, D, context_hours=168)
+        save_snapshot(narrow, tmp_path / "inputs", "xgboost")
+        with pytest.raises(FileNotFoundError, match="tft"):
+            load_snapshot(tmp_path / "inputs", "archive", "tft", D)
+        save_snapshot(wide, tmp_path / "inputs", "tft")
+        back = load_snapshot(tmp_path / "inputs", "archive", "xgboost", D)
+        assert len(back.raw) == len(narrow.raw) == len(wide.raw) - 168
+
     def test_missing_snapshot_names_the_command(self, tmp_path):
         """Negative: no snapshot -> a hint how to build it."""
-        with pytest.raises(FileNotFoundError, match="python -m src forecast"):
-            load_snapshot(tmp_path, "live", D)
+        with pytest.raises(
+            FileNotFoundError, match="python -m src forecast .*--model-type lstm"
+        ):
+            load_snapshot(tmp_path, "live", "lstm", D)
