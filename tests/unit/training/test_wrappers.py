@@ -85,8 +85,11 @@ class TestLSTMRegressor:
         from src.training.wrappers.lstm import LSTMRegressor
 
         params = {
-            "hidden_size": 8, "num_layers": 1, "sequence_length": ENCODER,
-            "max_epochs": 2, "batch_size": 64,
+            "hidden_size": 8,
+            "num_layers": 1,
+            "sequence_length": ENCODER,
+            "max_epochs": 2,
+            "batch_size": 64,
         }
         params.update(overrides)
         return LSTMRegressor(**params)
@@ -152,6 +155,36 @@ class TestLSTMRegressor:
         restored = cloudpickle.loads(cloudpickle.dumps(model))
         np.testing.assert_allclose(before, restored.predict(samples[2]), rtol=1e-5)
 
+    def test_prepare_rebuilds_the_network(self, samples):
+        """Positive: after unpickling, prepare builds the net in eval mode."""
+        model = self._model(max_epochs=1).fit(samples[0])
+        before = model.predict(samples[2])
+        restored = cloudpickle.loads(cloudpickle.dumps(model))
+        assert restored._net is None
+        restored.prepare()
+        assert restored._net is not None and not restored._net.training
+        np.testing.assert_allclose(before, restored.predict(samples[2]), rtol=1e-5)
+
+    def test_prepare_before_fit_raises(self):
+        """Negative: nothing to rebuild."""
+        with pytest.raises(RuntimeError, match="fit"):
+            self._model().prepare()
+
+    def test_constant_feature_keeps_unit_scale(self, samples):
+        """Negative: float noise on a constant feature must not be amplified."""
+        from dataclasses import replace
+
+        train = samples[0]
+        encoder, decoder = train.encoder.copy(), train.decoder.copy()
+        encoder[..., 0] = 5.0 + 1e-15 * np.arange(encoder[..., 0].size).reshape(
+            encoder[..., 0].shape
+        )
+        decoder[..., 0] = 5.0
+        model = self._model(max_epochs=1).fit(
+            replace(train, encoder=encoder, decoder=decoder)
+        )
+        assert model.x_std_[0] == 1.0
+
 
 @pytest.mark.deep
 class TestTFTRegressor:
@@ -169,8 +202,11 @@ class TestTFTRegressor:
 
         params = {
             "max_encoder_length": ENCODER,
-            "hidden_size": 4, "attention_head_size": 1,
-            "hidden_continuous_size": 4, "max_epochs": 1, "batch_size": 64,
+            "hidden_size": 4,
+            "attention_head_size": 1,
+            "hidden_continuous_size": 4,
+            "max_epochs": 1,
+            "batch_size": 64,
             "limit_train_batches": 2,
         }
         params.update(overrides)
@@ -236,3 +272,23 @@ class TestTFTRegressor:
         restored = cloudpickle.loads(cloudpickle.dumps(model))
         assert restored._net is None
         np.testing.assert_allclose(before, restored.predict(test), rtol=1e-5)
+
+    def test_prepare_rebuilds_the_network(self, fitted):
+        """Positive: prepare builds the net once; Lightning banners are quiet."""
+        import logging
+
+        model, (_, _, test) = fitted
+        before = model.predict(test)
+        restored = cloudpickle.loads(cloudpickle.dumps(model))
+        restored.prepare()
+        net = restored._net
+        assert net is not None
+        banner = logging.getLogger("lightning.pytorch.utilities.rank_zero")
+        assert banner.getEffectiveLevel() >= logging.WARNING
+        np.testing.assert_allclose(before, restored.predict(test), rtol=1e-5)
+        assert restored._net is net
+
+    def test_prepare_before_fit_raises(self):
+        """Negative: nothing to rebuild."""
+        with pytest.raises(RuntimeError, match="fit"):
+            self._model().prepare()

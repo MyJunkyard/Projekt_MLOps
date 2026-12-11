@@ -13,7 +13,6 @@ import pytest
 
 from src.common.superset import compute_materialisation_hash
 from src.config import load_config
-from src.config.models import SEQUENCE_MODEL_TYPES
 
 CONFIG_DIR = Path(__file__).resolve().parents[2] / "configs"
 ALL = sorted(CONFIG_DIR.glob("series_*/*.yaml"))
@@ -44,11 +43,6 @@ class TestExperimentConfigsValidate:
         number = re.match(r"exp_(\d{3})_", path.name).group(1)
         assert tags["exp_id"] == f"EXP-{number}"
         assert tags["series"] == path.parent.name.removeprefix("series_").upper()
-
-    def test_never_serves_sequence_models(self, path):
-        """Negative: served model types exclude lstm/tft."""
-        cfg = load_config(str(path))
-        assert not set(cfg.mlflow.supported_model_types) & SEQUENCE_MODEL_TYPES
 
 
 def test_one_superset_per_resolution():

@@ -428,6 +428,25 @@ class TFTRegressor:
         result[order] = preds
         return result
 
+    def prepare(self) -> None:
+        """Rebuild the network before the first predict and quiet Lightning.
+
+        Serving calls it once at load, so a missing extra or a broken model
+        fails there and not at the first request. Lightning's per-trainer
+        banners (accelerator, tips) are lowered to warnings, since every
+        predict builds a trainer.
+
+        Raises:
+            RuntimeError: Before ``fit``.
+            ImportError: Without the ``deep`` extra.
+        """
+        if self.dataset_parameters_ is None:
+            raise RuntimeError("TFTRegressor must be fit before prepare")
+        self._ensure_net()
+        logging.getLogger("lightning.pytorch.utilities.rank_zero").setLevel(
+            logging.WARNING
+        )
+
     # -- pickling ------------------------------------------------------------------
 
     def _ensure_net(self) -> Any:
@@ -466,6 +485,7 @@ def _quiet_trainer_kwargs() -> dict[str, Any]:
     return {
         "accelerator": "cpu",
         "logger": False,
+        "enable_checkpointing": False,
         "enable_progress_bar": False,
         "enable_model_summary": False,
     }

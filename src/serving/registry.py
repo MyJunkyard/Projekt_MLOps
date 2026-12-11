@@ -13,6 +13,11 @@ by default) to its training run and loads, from that run:
 - the run's **feature schema** (``config/features_schema.json``): its input
   columns in training order and their alignments and sources;
 - the strategy and horizon it was trained with (run params).
+
+A sequence model (LSTM, TFT) is prepared at load: torch gets
+``serving.torch_threads`` threads and the network is rebuilt from its
+weights, so a missing ``deep`` extra or a broken model fails at load
+(:class:`ModelDependencyError`) and not at the first request.
 """
 
 from __future__ import annotations
@@ -44,6 +49,34 @@ logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 class RunConfigError(RuntimeError):
     """A run's logged config is missing or no longer validates."""
+
+
+class ModelDependencyError(RuntimeError):
+    """The model needs an optional extra that is not installed."""
+
+
+def _dependency_error(model_type: str, exc: ImportError) -> ModelDependencyError:
+    """A :class:`ModelDependencyError` naming the extras to install."""
+    return ModelDependencyError(
+        f"{model_type} needs packages that are not installed ({exc}); build the "
+        "image with EXTRAS=models,deep (the default) or install the extras with "
+        "`pip install -e \".[models,deep]\"`"
+    )
+
+
+def _prepare_sequence_model(model: Any, model_type: str, threads: int) -> None:
+    """Set torch's thread count and rebuild the network (``prepare``).
+
+    Raises:
+        ModelDependencyError: Without torch or the wrapper's libraries.
+    """
+    try:
+        import torch
+
+        torch.set_num_threads(threads)
+        model.prepare()
+    except ImportError as exc:
+        raise _dependency_error(model_type, exc) from exc
 
 
 @dataclass(frozen=True)
@@ -152,6 +185,8 @@ def load_served_model(
     Raises:
         RunConfigError: If the run's logged config is unusable.
         ValueError: If the run has no feature schema.
+        ModelDependencyError: If the model needs an extra that is not
+            installed (``models`` or ``deep``).
     """
     mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
     name = model_type or cfg.serving.default_model_type
@@ -179,7 +214,12 @@ def load_served_model(
     if schema is None:
         raise ValueError(f"run {run_id} has no feature schema artifact")
     feature_cols = schema.feature_names()
-    model = load_model_from_registry(cfg, run_id=run_id)
+    try:
+        model = load_model_from_registry(cfg, run_id=run_id)
+    except ImportError as exc:
+        raise _dependency_error(name, exc) from exc
+    if requires_context(model):
+        _prepare_sequence_model(model, name, cfg.serving.torch_threads)
     logger.info(
         "Loaded %s version %s (run %s, %s H=%d, %d features)",
         name,

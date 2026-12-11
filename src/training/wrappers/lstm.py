@@ -39,6 +39,9 @@ MODULE_LOGGER_NAME = "src.training.wrappers.lstm"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 
+#: Relative std below which a training feature counts as constant.
+_CONSTANT_STD = 1e-9
+
 #: Training losses by parameter value.
 _LOSSES: dict[str, type[nn.Module]] = {"mse": nn.MSELoss, "mae": nn.L1Loss}
 
@@ -254,7 +257,10 @@ class LSTMRegressor:
         )
         self.x_mean_ = np.nan_to_num(np.nanmean(stacked, axis=0))
         std = np.nan_to_num(np.nanstd(stacked, axis=0))
-        self.x_std_ = np.where(std > 0, std, 1.0)
+        # A feature constant in training up to float noise keeps scale 1: a
+        # std near 0 would turn rounding differences into large inputs.
+        constant = std <= _CONSTANT_STD * np.maximum(1.0, np.abs(self.x_mean_))
+        self.x_std_ = np.where(constant, 1.0, std)
         self.y_mean_ = float(np.nanmean(train.y))
         self.y_std_ = float(np.nanstd(train.y)) or 1.0
 
@@ -313,11 +319,10 @@ class LSTMRegressor:
         """
         if self.n_features_in_ is None:
             raise RuntimeError("LSTMRegressor must be fit before predict")
-        # TODO: Stage 5 - serve sequence models with history context.
         if not isinstance(samples, SequenceSamples):
             raise TypeError(
                 "LSTMRegressor.predict needs SequenceSamples (the history "
-                "before each origin); /predict cannot provide it yet"
+                "before each origin); use POST /forecast"
             )
         encoder, decoder = self._tensors(samples, with_target=False)
         net = self._ensure_net()
@@ -325,6 +330,19 @@ class LSTMRegressor:
         with torch.no_grad():
             scaled = net(encoder, decoder).numpy()
         return scaled.astype(float) * self.y_std_ + self.y_mean_
+
+    def prepare(self) -> None:
+        """Rebuild the network from the pickled weights before the first predict.
+
+        Serving calls it once at load, so a broken model fails there and not
+        at the first request.
+
+        Raises:
+            RuntimeError: Before ``fit``.
+        """
+        if self.n_features_in_ is None:
+            raise RuntimeError("LSTMRegressor must be fit before prepare")
+        self._ensure_net().eval()
 
     # -- pickling --------------------------------------------------------------
 

@@ -333,6 +333,10 @@ class SequenceTargetTransformedModel:
         z = np.asarray(self.model.predict(normalised), dtype=float)
         return level + scale * np.sinh(z)
 
+    def prepare(self) -> None:
+        """Prepare the wrapped model for serving (``prepare`` of the wrapper)."""
+        self.model.prepare()
+
     @property
     def training_history_(self) -> Any:
         """The wrapped model's per-epoch history (normalised loss)."""

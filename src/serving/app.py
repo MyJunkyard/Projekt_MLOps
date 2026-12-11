@@ -19,15 +19,16 @@ types are lazy-loaded on first request and cached.
 
 Refusals (HTTP 400, reason also listed per endpoint in ``/health``):
 
-- sequence models (``config.models.SEQUENCE_MODEL_TYPES``, strategy
-  ``native``) on both endpoints — never loaded;
+- sequence models (LSTM, TFT; strategy ``native``) on ``/predict``: they need
+  the history before the origin, which ``/forecast`` builds from the snapshot;
 - multi-output models (strategy ``direct``; tag ``output_horizon`` > 1) on
   ``/predict``, which returns one value per row — they are served by
   ``/forecast``;
 - non-hourly models on ``/forecast``.
 
-TODO: Stage 5 - serve sequence models (docs/bugfix_tft_plan.md, "What TFT
-needs to work across the whole pipeline").
+A model whose extra is not installed (``serving.registry.ModelDependencyError``)
+answers 503 with the extra to install and is not retried until
+``/admin/reload``.
 """
 
 import logging
@@ -41,7 +42,6 @@ from fastapi import FastAPI, HTTPException
 
 from src.common.logsetup import setup_logging
 from src.config import load_config
-from src.config.models import SEQUENCE_MODEL_TYPES
 from src.serving.forecast import (
     UnservableModelError,
     check_servable,
@@ -49,7 +49,12 @@ from src.serving.forecast import (
     tomorrow,
 )
 from src.serving.inputs import InputSnapshot, MissingInputsError, load_snapshot
-from src.serving.registry import RunConfigError, ServedModel, load_served_model
+from src.serving.registry import (
+    ModelDependencyError,
+    RunConfigError,
+    ServedModel,
+    load_served_model,
+)
 from src.serving.schemas import (
     ForecastInputs,
     ForecastPoint,
@@ -76,11 +81,6 @@ _load_errors: dict[str, str] = {}
 
 SERVABLE = "servable"
 
-_SEQUENCE_NOTE = (
-    "sequence models need a history window and are not served yet (Stage 5); "
-    "the model trains and evaluates normally"
-)
-
 #: Snapshot builders ``/forecast`` tries, in order, when none is requested.
 _DEFAULT_INPUTS = ("live", "archive")
 
@@ -98,7 +98,10 @@ def predict_refusal(served: ServedModel) -> str | None:
         served.strategy == "native"
         or str(served.tags.get("requires_context", "")).lower() == "true"
     ):
-        return f"sequence model: {_SEQUENCE_NOTE}"
+        return (
+            "sequence model: it needs the history before the origin — use "
+            "POST /forecast"
+        )
     try:
         output_horizon = int(served.tags.get("output_horizon", 1))
     except ValueError:
@@ -126,14 +129,9 @@ def _resolve_model_type(requested: str | None) -> str:
     Falls back to `cfg.serving.default_model_type` when not specified.
 
     Raises:
-        HTTPException: 400 for a sequence model type or an unknown type.
+        HTTPException: 400 for an unknown type.
     """
     model_type = requested or cfg.serving.default_model_type
-    if model_type in SEQUENCE_MODEL_TYPES:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Model type {model_type!r} cannot be served: {_SEQUENCE_NOTE}.",
-        )
     if model_type not in cfg.mlflow.supported_model_types:
         raise HTTPException(
             status_code=400,
@@ -150,7 +148,8 @@ def _load_model_type(model_type: str) -> None:
 
     Retries with backoff (the registry may still be starting). A champion
     whose logged config no longer validates, or which has no feature schema,
-    is recorded in ``_load_errors`` and not retried until ``/admin/reload``.
+    (or needs an extra that is not installed) is recorded in ``_load_errors``
+    and not retried until ``/admin/reload``.
     Safe to call multiple times — a no-op once cached or failed for good.
     """
     if model_type in _served or model_type in _load_errors:
@@ -163,7 +162,7 @@ def _load_model_type(model_type: str) -> None:
     for attempt in range(1, max_attempts + 1):
         try:
             served = load_served_model(cfg, model_type)
-        except (RunConfigError, ValueError) as exc:
+        except (RunConfigError, ModelDependencyError, ValueError) as exc:
             _load_errors[model_type] = str(exc)
             logger.error("Model %s cannot be served: %s", model_type, exc)
             return

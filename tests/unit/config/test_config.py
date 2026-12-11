@@ -15,7 +15,6 @@ from src.common.metrics import compute_metrics
 from src.config import CONFIG_ENV_VAR, get_active_config_path, load_config
 from src.config.models import (
     RESERVED_RUN_TAGS,
-    SEQUENCE_MODEL_TYPES,
     SUPPORTED_METRICS,
     DataConfig,
     EntsoeConfig,
@@ -77,8 +76,9 @@ class TestLoadConfig:
         assert all(leaf.enabled for leaf in leaves)
         # One reproducible ingest window.
         assert cfg.data.entsoe.end_date is not None
-        # Sequence models are never served.
-        assert not SEQUENCE_MODEL_TYPES & set(cfg.mlflow.supported_model_types)
+        # Sequence models are served by /forecast.
+        assert {"lstm", "tft"} <= set(cfg.mlflow.supported_model_types)
+        assert cfg.serving.torch_threads == 2
         assert cfg.evaluation.primary_metric in cfg.evaluation.metrics
         # Machine-local values stay out of the template.
         assert cfg.evaluation.dm_reference_run_id is None
@@ -1111,23 +1111,36 @@ class TestForecastFeatures:
         )
 
 
-class TestSequenceServingGuard:
-    """``PipelineConfig`` rejects serving a sequence model type."""
+class TestSequenceServing:
+    """Sequence model types may be served; torch's thread count is bounded."""
 
-    @pytest.mark.parametrize("model_type", sorted(SEQUENCE_MODEL_TYPES))
-    def test_default_model_type_rejected(self, model_type):
-        """Negative: a sequence model as serving default fails at load."""
+    @pytest.mark.parametrize("model_type", ["lstm", "tft"])
+    def test_default_model_type_allowed(self, model_type):
+        """Positive: a sequence model may be the serving default."""
         raw = _minimal_raw()
         raw["serving"] = {"default_model_type": model_type}
-        with pytest.raises(ValidationError, match="Stage 5"):
-            PipelineConfig.model_validate(raw)
+        cfg = PipelineConfig.model_validate(raw)
+        assert cfg.serving.default_model_type == model_type
 
-    def test_supported_model_types_rejected(self):
-        """Negative: listing tft among served types fails at load."""
+    def test_supported_model_types_allowed(self):
+        """Positive: lstm and tft among the served types."""
         raw = _minimal_raw()
-        raw["mlflow"] = {"supported_model_types": ["xgboost", "tft"]}
-        with pytest.raises(ValidationError, match="tft"):
-            PipelineConfig.model_validate(raw)
+        raw["mlflow"] = {"supported_model_types": ["xgboost", "lstm", "tft"]}
+        cfg = PipelineConfig.model_validate(raw)
+        assert cfg.mlflow.supported_model_types[-1] == "tft"
+
+    @pytest.mark.parametrize(
+        ("threads", "ok"), [(1, True), (64, True), (0, False), (65, False)]
+    )
+    def test_torch_threads_bounds(self, threads, ok):
+        """Positive/negative: 1..64 threads."""
+        raw = _minimal_raw()
+        raw["serving"] = {"torch_threads": threads}
+        if ok:
+            assert PipelineConfig.model_validate(raw).serving.torch_threads == threads
+        else:
+            with pytest.raises(ValidationError, match="torch_threads"):
+                PipelineConfig.model_validate(raw)
 
     def test_training_a_sequence_model_allowed(self):
         """Positive: model.type may still be a sequence wrapper."""

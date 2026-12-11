@@ -272,7 +272,7 @@ mlflow:
   experiment_name: energy-forecast
   # Registered-model names are the short model-type keys (this MLflow server
   # is dedicated to this app). Serving accepts these types; adding one is a
-  # config change only. Sequence models (lstm, tft) cannot be served yet.
+  # config change only. Sequence models (lstm, tft) are served by /forecast only.
   supported_model_types:
     - xgboost
     - baseline_persistence
@@ -281,6 +281,8 @@ mlflow:
     - catboost
     - ridge
     - random_forest
+    - lstm
+    - tft
   champion_alias: champion      # alias name for the deployable model (serving loads it)
   challenger_alias: challenger  # set on every newly registered non-baseline version
   # true: train also moves the champion alias (research runs); false: only
@@ -305,6 +307,7 @@ serving:
   port: 8000
   default_model_type: xgboost   # eager-loaded at API startup; others load on first request
   model_alias: champion         # registry alias to load
+  torch_threads: 2              # CPU threads of a served sequence model (lstm, tft)
   validation:
     max_rows: 1000
     ranges:

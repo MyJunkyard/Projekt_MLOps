@@ -101,12 +101,6 @@ TargetAggregation = Literal["mean", "load_weighted"]
 #: Diebold–Mariano comparison mode (``training.comparison``).
 DMMode = Literal["one_step", "trajectory"]
 
-#: Model types that need preceding history (an encoder window) at predict
-#: time. They train and evaluate but cannot be served by ``/predict``.
-#: TODO: Stage 5 - serve them with history context (docs/bugfix_tft_plan.md,
-#: "What TFT needs").
-SEQUENCE_MODEL_TYPES: frozenset[str] = frozenset({"lstm", "tft"})
-
 FillMethod = Literal["ffill", "interpolate"]
 
 # How the train/val/test boundaries are set (``data.split.mode``): ``fixed``
@@ -1359,11 +1353,16 @@ class ServingForecastConfig(_Strict):
 
 
 class ServingConfig(_Strict):
-    """``serving`` — HTTP API settings and request-validation policy."""
+    """``serving`` — HTTP API settings and request-validation policy.
+
+    ``torch_threads`` is the CPU thread count of a served sequence model
+    (process-wide in torch).
+    """
 
     port: PositiveInt = 8000
     default_model_type: str = "xgboost"
     model_alias: str = "champion"
+    torch_threads: Annotated[int, Field(ge=1, le=64)] = 2
     validation: ServingValidationConfig = ServingValidationConfig()
     forecast: ServingForecastConfig = ServingForecastConfig()
 
@@ -1483,27 +1482,5 @@ class PipelineConfig(_Strict):
                 f"features.forecast.* needs temporal.horizon <= 24 (got "
                 f"{temporal.horizon}): a forecast for a later delivery day is "
                 "not known at the origin in its target-aligned form"
-            )
-        return self
-
-    @model_validator(mode="after")
-    def _no_sequence_models_in_serving(self) -> "PipelineConfig":
-        """Reject sequence models in the serving config (no history context).
-
-        TODO: Stage 5 - lift this once ``/predict`` accepts history context.
-
-        Raises:
-            ValueError: If ``serving.default_model_type`` or
-                ``mlflow.supported_model_types`` names a sequence model type.
-        """
-        served = {self.serving.default_model_type, *self.mlflow.supported_model_types}
-        blocked = sorted(served & SEQUENCE_MODEL_TYPES)
-        if blocked:
-            raise ValueError(
-                f"model type(s) {blocked} cannot be served: sequence models need "
-                "a history window at predict time, which /predict does not "
-                "provide yet (Stage 5). Remove them from "
-                "serving.default_model_type / mlflow.supported_model_types — "
-                "they still train and evaluate normally."
             )
         return self

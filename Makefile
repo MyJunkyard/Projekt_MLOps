@@ -26,6 +26,8 @@
 init:
 	@if [ -f params.yaml ]; then echo "params.yaml exists, left untouched."; else cp params.example.yaml params.yaml && echo "Created params.yaml from params.example.yaml. Set the local values listed in its header (dm_reference_run_id, end_date)."; fi
 	@if [ -f configs/production.yaml ]; then echo "configs/production.yaml exists, left untouched."; else cp configs/production.example.yaml configs/production.yaml && echo "Created configs/production.yaml from configs/production.example.yaml."; fi
+	@if [ -f configs/production_lstm.yaml ]; then echo "configs/production_lstm.yaml exists, left untouched."; else cp configs/production_lstm.example.yaml configs/production_lstm.yaml && echo "Created configs/production_lstm.yaml from configs/production_lstm.example.yaml."; fi
+	@if [ -f configs/production_tft.yaml ]; then echo "configs/production_tft.yaml exists, left untouched."; else cp configs/production_tft.example.yaml configs/production_tft.yaml && echo "Created configs/production_tft.yaml from configs/production_tft.example.yaml."; fi
 
 # Preflight: fail early when the config file is missing. Pipeline stages check
 # $(CONFIG); Docker targets check params.yaml, which compose bind-mounts (a

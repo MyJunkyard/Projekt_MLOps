@@ -4,6 +4,7 @@ MLflow is mocked: the alias lookup, the logged config, the schema artifact
 and the model loader.
 """
 
+import sys
 from types import SimpleNamespace
 from unittest import mock
 
@@ -12,7 +13,12 @@ import yaml
 
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.serving import registry
-from src.serving.registry import RunConfigError, load_run_config, load_served_model
+from src.serving.registry import (
+    ModelDependencyError,
+    RunConfigError,
+    load_run_config,
+    load_served_model,
+)
 from src.training.horizon import HORIZON_STEP_COL
 
 
@@ -131,3 +137,66 @@ class TestLoadServedModel:
         with patches[0], patches[1], patches[2], patches[3], patches[4]:
             with pytest.raises(ValueError, match="feature schema"):
                 load_served_model(sample_config, "xgboost")
+
+
+class _Sequence:
+    """A sequence-model stand-in that records ``prepare``."""
+
+    requires_context = True
+    native_horizon = True
+    encoder_length = 168
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.prepared = 0
+        self.error = error
+
+    def prepare(self) -> None:
+        if self.error is not None:
+            raise self.error
+        self.prepared += 1
+
+
+class TestSequenceModelLoad:
+    """A sequence model is prepared at load; a missing extra fails there."""
+
+    def _load(self, sample_config, model=None, load_error=None):
+        patches = TestLoadServedModel()._patches(sample_config, _schema())[:4]
+        loader = mock.patch.object(
+            registry,
+            "load_model_from_registry",
+            return_value=model,
+            side_effect=load_error,
+        )
+        with patches[0], patches[1], patches[2], patches[3], loader:
+            return load_served_model(sample_config, "lstm")
+
+    def test_prepared_once_with_the_thread_count(self, sample_config):
+        """Positive: torch threads from the config, then prepare()."""
+        sample_config.serving.torch_threads = 3
+        torch = mock.MagicMock()
+        model = _Sequence()
+        with mock.patch.dict(sys.modules, {"torch": torch}):
+            served = self._load(sample_config, model)
+        torch.set_num_threads.assert_called_once_with(3)
+        assert model.prepared == 1
+        assert (served.encoder_length, served.context_hours) == (168, 168)
+
+    def test_tabular_model_is_not_prepared(self, sample_config):
+        """Negative: no torch for a tabular model."""
+        with mock.patch.dict(sys.modules, {"torch": None}):
+            served = self._load(sample_config, "model")
+        assert served.context_hours == 0
+
+    def test_unpickling_without_the_extra(self, sample_config):
+        """Negative: torch missing at unpickle -> permanent, explained error."""
+        with pytest.raises(ModelDependencyError, match="EXTRAS=models,deep"):
+            self._load(sample_config, load_error=ModuleNotFoundError("torch"))
+
+    def test_prepare_without_the_extra(self, sample_config):
+        """Negative: pytorch-forecasting missing at prepare."""
+        model = _Sequence(ImportError("pytorch_forecasting"))
+        with (
+            mock.patch.dict(sys.modules, {"torch": mock.MagicMock()}),
+            pytest.raises(ModelDependencyError, match="pytorch_forecasting"),
+        ):
+            self._load(sample_config, model)

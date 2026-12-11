@@ -7,6 +7,9 @@
 #   make ingest featurise train evaluate CONFIG=configs/production.yaml
 #   make promote CONFIG=configs/production.yaml        (DRY_RUN=1 to only print)
 #   make monitor CONFIG=configs/production.yaml        (exit 2 on severe drift)
+# configs/production_lstm.yaml and production_tft.yaml (from their own
+# templates) share data, features (except select) and serving with this
+# file: one ingest + featurise serves all three model types.
 #
 # It is params.example.yaml with the recommended setup (EXP-033: EXP-029's
 # xgboost, shared H=24, asinh target transform and scale-free externals, plus
@@ -301,7 +304,7 @@ mlflow:
   experiment_name: energy-forecast
   # Registered-model names are the short model-type keys (this MLflow server
   # is dedicated to this app). Serving accepts these types; adding one is a
-  # config change only. Sequence models (lstm, tft) cannot be served yet.
+  # config change only. Sequence models (lstm, tft) are served by /forecast only.
   supported_model_types:
     - xgboost
     - baseline_persistence
@@ -310,6 +313,8 @@ mlflow:
     - catboost
     - ridge
     - random_forest
+    - lstm
+    - tft
   champion_alias: champion      # alias name for the deployable model (serving loads it)
   challenger_alias: challenger  # set on every newly registered non-baseline version
   # true: train also moves the champion alias (research runs); false: only
@@ -334,6 +339,7 @@ serving:
   port: 8000
   default_model_type: xgboost   # eager-loaded at API startup; others load on first request
   model_alias: champion         # registry alias to load
+  torch_threads: 2              # CPU threads of a served sequence model (lstm, tft)
   validation:
     max_rows: 1000
     ranges:

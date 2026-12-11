@@ -18,7 +18,7 @@ import src.serving.app as serve
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.serving.forecast import forecast_snapshot
 from src.serving.inputs import build_archive_snapshot, load_snapshot, save_snapshot
-from src.serving.registry import RunConfigError, ServedModel
+from src.serving.registry import ModelDependencyError, RunConfigError, ServedModel
 from tests.unit.serving._synthetic import D, served_model, serving_config
 
 DEFAULT = "xgboost"
@@ -242,22 +242,21 @@ class TestPredictRefusals:
         _install(_served(serve.cfg, prediction_schema, strategy=strategy, tags=tags))
         resp = client.post("/predict", json={"features": [{"hour": 1}]})
         assert resp.status_code == 400
-        assert "sequence model" in resp.json()["detail"]
+        detail = resp.json()["detail"]
+        assert "sequence model" in detail
+        assert "use POST /forecast" in detail
 
-
-class TestSequenceModelTypeRefused:
-    """Sequence model types are refused on both endpoints before any loading."""
-
-    @pytest.mark.parametrize("model_type", ["tft", "lstm"])
-    @pytest.mark.parametrize(
-        ("path", "body"),
-        [("/predict", {"features": [{"hour": 1}]}), ("/forecast", {})],
-    )
-    def test_sequence_type_400(self, client, model_type, path, body):
-        resp = client.post(path, json={**body, "model_type": model_type})
-        assert resp.status_code == 400
-        assert "Stage 5" in resp.json()["detail"]
-        serve._load_model_type.assert_not_called()
+    def test_missing_extra_is_503_naming_it(self, client, serving_cfg):
+        """Negative: a sequence champion without the deep extra."""
+        serving_cfg.mlflow.supported_model_types = [DEFAULT, "lstm"]
+        serve._load_errors["lstm"] = str(
+            ModelDependencyError("lstm needs packages ... EXTRAS=models,deep")
+        )
+        resp = client.post(
+            "/predict", json={"features": [{"hour": 1}], "model_type": "lstm"}
+        )
+        assert resp.status_code == 503
+        assert "EXTRAS=models,deep" in resp.json()["detail"]
 
 
 class TestLoadModelType:
@@ -279,7 +278,12 @@ class TestLoadModelType:
         load.assert_called_once_with(serve.cfg, DEFAULT)
 
     @pytest.mark.parametrize(
-        "error", [RunConfigError("retrain"), ValueError("no feature schema")]
+        "error",
+        [
+            RunConfigError("retrain"),
+            ValueError("no feature schema"),
+            ModelDependencyError("install the deep extra"),
+        ],
     )
     def test_permanent_error_is_not_retried(self, error):
         """Negative: an unusable run is recorded once, not retried."""
@@ -402,6 +406,43 @@ class TestForecast:
         assert resp.status_code == 200
         assert resp.json()["strategy"] == "direct"
         assert len(resp.json()["points"]) == 24
+
+    def test_sequence_model_is_served(self, client, forecast_cfg, tmp_path, raw_store):
+        """Positive: an LSTM from its own snapshot, equal to the forecast path."""
+        forecast_cfg.mlflow.supported_model_types = [DEFAULT, "lstm"]
+        served = served_model(tmp_path, strategy="native")
+        snapshot = build_archive_snapshot(
+            forecast_cfg, served.run_cfg, D, served.context_hours
+        )
+        inputs_dir = forecast_cfg.serving.forecast.inputs_dir
+        save_snapshot(snapshot, inputs_dir, "lstm")
+        _install(served, "lstm")
+        resp = client.post(
+            "/forecast", json={"delivery_date": str(D.date()), "model_type": "lstm"}
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert (body["model_type"], body["strategy"]) == ("lstm", "native")
+        expected = forecast_snapshot(
+            forecast_cfg, served, load_snapshot(inputs_dir, "archive", "lstm", D)
+        )
+        np.testing.assert_allclose(
+            [p["price_eur_mwh"] for p in body["points"]],
+            expected.points["price_eur_mwh"],
+        )
+
+    def test_sequence_model_needs_its_window(self, client, forecast_cfg, tmp_path):
+        """Negative: a snapshot without the encoder days is 503, not a price."""
+        forecast_cfg.mlflow.supported_model_types = [DEFAULT, "lstm"]
+        served = served_model(tmp_path, strategy="native")
+        snapshot = build_archive_snapshot(forecast_cfg, served.run_cfg, D)
+        save_snapshot(snapshot, forecast_cfg.serving.forecast.inputs_dir, "lstm")
+        _install(served, "lstm")
+        resp = client.post(
+            "/forecast", json={"delivery_date": str(D.date()), "model_type": "lstm"}
+        )
+        assert resp.status_code == 503
+        assert "--model-type lstm" in resp.json()["detail"]
 
     def test_default_date_is_tomorrow(self, client, forecast_cfg, archived):
         """Positive: no date -> the next delivery day."""
