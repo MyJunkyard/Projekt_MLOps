@@ -21,6 +21,8 @@ from src.serving.forecast import (
     check_servable,
     forecast_day,
     forecast_layout,
+    forecast_snapshot,
+    predict_day,
     run_forecast,
     stale_config,
     to_market_hours,
@@ -40,16 +42,18 @@ from src.training.horizon import (
     assemble_grid,
     predict_origins,
 )
+from src.training.loader import build_horizon_bundle
+from src.training.sequence import build_sequence_samples
 from tests.unit.serving._synthetic import (
     NEEDED,
     TZ,
     D,
     full_features,
     raw_frame,
-    run_config,
     served_model,
     serving_config,
     weather_frame,
+    write_raw_store,
 )
 
 NO_STALE = Coverage(stale_hours={}, behind_hours={})
@@ -163,6 +167,164 @@ class TestParity:
         assert "load_mw" in error.value.missing
 
 
+def _sequence_reference(served: ServedModel, frame: pd.DataFrame) -> np.ndarray:
+    """Evaluate's forecast of origin D: test-split samples of the full history."""
+    bundle = build_horizon_bundle(
+        frame, served.base_cols, served.schema, served.run_cfg
+    )
+    samples = build_sequence_samples(
+        bundle, 2, served.encoder_length, served.run_cfg.data.target_col
+    )
+    position = pd.DatetimeIndex(bundle.parts[2].origin_dates).get_loc(D)
+    return served.model.predict(samples)[position]
+
+
+def _sequence_snapshot(served: ServedModel, context_hours: int | None = None):
+    """The archive snapshot of D with the model's encoder window."""
+    hours = served.context_hours if context_hours is None else context_hours
+    return build_archive_snapshot(served.run_cfg, served.run_cfg, D, hours)
+
+
+def _served_values(result) -> np.ndarray:
+    return _served_points(result).sort_index().to_numpy()
+
+
+class TestSequenceParity:
+    """A sequence model's served forecast equals evaluate's for the same origin."""
+
+    def test_context_is_the_encoder_in_whole_days(self, tmp_path):
+        """Positive: 168 rows -> 168 h, 36 rows -> 48 h; tabular models 0."""
+        assert served_model(tmp_path, "native").context_hours == 168
+        assert served_model(tmp_path, "native", encoder_length=36).context_hours == 48
+        assert served_model(tmp_path).context_hours == 0
+
+    @pytest.mark.parametrize("forecast", [False, True])
+    def test_archive_forecast_equals_evaluation(self, tmp_path, forecast):
+        """Positive: with and without the forecast.* inputs."""
+        write_raw_store(tmp_path / "raw", forecast=forecast)
+        served = served_model(tmp_path, "native", forecast=forecast)
+        result = forecast_day(served, _sequence_snapshot(served), NO_STALE)
+        frame, _ = full_features(served.run_cfg)
+        np.testing.assert_allclose(
+            _served_values(result), _sequence_reference(served, frame), rtol=1e-9
+        )
+        assert result.encoder_filled == {}
+
+    def test_run_forecast_builds_the_encoder_window(self, tmp_path, raw_store):
+        """Positive: the archive run widens the window by the encoder days."""
+        served = served_model(tmp_path, "native")
+        cfg = serving_config(tmp_path)
+        result = run_forecast(cfg, served, D, inputs="archive")
+        snapshot = load_snapshot(cfg.serving.forecast.inputs_dir, "archive", "lstm", D)
+        assert snapshot.meta["context_hours"] == 168
+        frame, _ = full_features(served.run_cfg)
+        np.testing.assert_allclose(
+            _served_values(result), _sequence_reference(served, frame), rtol=1e-9
+        )
+        log = pd.read_parquet(tmp_path / "forecasts" / "2024-02-15.parquet")
+        assert set(log["encoder_filled"]) == {"{}"}
+
+    def test_window_one_day_short_is_refused(self, tmp_path, raw_store):
+        """Negative: no forecast from an encoder without its own lookback."""
+        served = served_model(tmp_path, "native")
+        cfg = serving_config(tmp_path)
+        snapshot = _sequence_snapshot(served, served.context_hours - 24)
+        with pytest.raises(MissingInputsError) as error:
+            forecast_snapshot(cfg, served, snapshot)
+        assert "history" in error.value.missing
+        assert "--model-type lstm" in error.value.missing["history"]
+
+    def test_tabular_snapshot_is_refused(self, tmp_path, raw_store):
+        """Negative: an xgboost-sized snapshot cannot serve the LSTM."""
+        served = served_model(tmp_path, "native")
+        cfg = serving_config(tmp_path)
+        with pytest.raises(MissingInputsError, match="encoder"):
+            forecast_snapshot(cfg, served, _sequence_snapshot(served, 0))
+
+    def test_stale_leaf_shifts_only_the_rows_of_d(self, tmp_path, raw_store):
+        """Positive: encoder rows nominal, D's rows with the longer lag."""
+        served = served_model(tmp_path, "native")
+        snapshot = _sequence_snapshot(served)
+        frame = snapshot.raw.set_index("timestamp")
+        frame.loc[frame.index > pd.Timestamp("2024-02-14 07:00Z"), "load_mw"] = np.nan
+        snapshot.raw = frame.reset_index()
+        coverage = check_coverage(snapshot, served.run_cfg, NEEDED, 6)
+        assert coverage.stale_hours == {"load": 2}
+        result = forecast_day(served, snapshot, coverage)
+        nominal, _ = full_features(served.run_cfg)
+        shifted, _ = full_features(stale_config(served.run_cfg, {"load": 2}))
+        expected = pd.concat(
+            [
+                nominal.loc[nominal[DELIVERY_DATE_COL] < D],
+                shifted.loc[shifted[DELIVERY_DATE_COL] >= D],
+            ],
+            ignore_index=True,
+        )
+        np.testing.assert_allclose(
+            _served_values(result), _sequence_reference(served, expected), rtol=1e-9
+        )
+        every_row = _sequence_reference(served, shifted)
+        assert not np.allclose(_served_values(result), every_row)
+
+
+class TestEncoderCheck:
+    """Gaps before D: refused or filled as in training, never unnoticed."""
+
+    def _frame(self, served: ServedModel) -> pd.DataFrame:
+        frame, _ = full_features(served.run_cfg)
+        return frame.loc[frame[DELIVERY_DATE_COL] <= D].reset_index(drop=True)
+
+    def _rows(self, frame: pd.DataFrame, day: str, slots: range) -> pd.Series:
+        return (frame[DELIVERY_DATE_COL] == pd.Timestamp(day)) & frame[SLOT_COL].isin(
+            slots
+        )
+
+    def test_feature_gap_is_filled_as_in_training_and_reported(self, tmp_path):
+        """Positive: same forecast as evaluate on the same gap; hours named."""
+        served = served_model(tmp_path, "native")
+        frame = self._frame(served)
+        column = next(c for c in served.base_cols if c.startswith("warsaw__"))
+        gap = self._rows(frame, "2024-02-12", range(3, 8))
+        frame.loc[gap, column] = np.nan
+        values, filled = predict_day(served, frame, D)
+        np.testing.assert_allclose(
+            values, _sequence_reference(served, frame), rtol=1e-9
+        )
+        assert list(filled) == ["warsaw__temperature_2m"]
+        assert filled["warsaw__temperature_2m"] == sorted(
+            ts.isoformat() for ts in frame.loc[gap, "timestamp"]
+        )
+
+    def test_missing_encoder_price_is_refused(self, tmp_path):
+        """Negative: every price before D is published at the origin."""
+        served = served_model(tmp_path, "native")
+        frame = self._frame(served)
+        frame.loc[self._rows(frame, "2024-02-13", range(5, 6)), "price_eur_mwh"] = (
+            np.nan
+        )
+        with pytest.raises(MissingInputsError) as error:
+            predict_day(served, frame, D)
+        assert "price_eur_mwh" in error.value.missing
+
+    def test_feature_without_any_value_is_refused(self, tmp_path):
+        """Negative: nothing to fill from."""
+        served = served_model(tmp_path, "native")
+        frame = self._frame(served)
+        column = next(c for c in served.base_cols if c.startswith("warsaw__"))
+        frame.loc[frame[DELIVERY_DATE_COL] < D, column] = np.nan
+        with pytest.raises(MissingInputsError) as error:
+            predict_day(served, frame, D)
+        assert "warsaw__temperature_2m" in error.value.missing
+
+    def test_missing_encoder_rows_are_refused(self, tmp_path):
+        """Negative: the frame starts inside the encoder."""
+        served = served_model(tmp_path, "native")
+        frame = self._frame(served)
+        frame = frame.loc[frame[DELIVERY_DATE_COL] >= pd.Timestamp("2024-02-10")]
+        with pytest.raises(MissingInputsError, match="encoder hours"):
+            predict_day(served, frame, D)
+
+
 class TestStaleConfig:
     """The stale shift raises only the named leaves' lags."""
 
@@ -228,18 +390,10 @@ class TestMarketHours:
 class TestServable:
     """The served scope."""
 
-    @pytest.mark.parametrize("strategy", ["native"])
-    def test_sequence_models_refused(self, tmp_path, strategy):
-        """Negative: LSTM/TFT wait for WS5."""
-        served = served_model(tmp_path)
-        native = served.__class__(
-            **{
-                **served.__dict__,
-                "run_cfg": run_config(served.run_cfg, strategy, 24),
-            }
-        )
-        with pytest.raises(UnservableModelError, match="WS5"):
-            check_servable(native)
+    @pytest.mark.parametrize("strategy", ["single_step", "shared", "direct", "native"])
+    def test_hourly_strategies_served(self, tmp_path, strategy):
+        """Positive: every hourly strategy, sequence models included."""
+        check_servable(served_model(tmp_path, strategy))
 
     def test_daily_models_refused(self, tmp_path):
         """Negative: only hourly runs are served."""

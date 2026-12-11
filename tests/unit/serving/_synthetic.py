@@ -2,7 +2,8 @@
 
 A raw store of hourly prices and load plus one weather location, a config
 whose enabled leaves read all three, and deterministic linear stand-in models
-reading every feature, so the input snapshot, the coverage check, the
+reading every feature (a sequence stand-in also reads the encoder), so the
+input snapshot, the coverage check, the
 forecast path and the API can be tested without the network, MLflow or the
 real data.
 """
@@ -216,6 +217,29 @@ class Linear:
         return values @ self.weights + self.offset
 
 
+class LinearSequence:
+    """A torch-free sequence model: a fixed linear map of decoder and encoder.
+
+    Every step reads its own decoder row plus every encoder row (features and
+    price), so any encoder difference changes the forecast.
+    """
+
+    requires_context = True
+    native_horizon = True
+
+    def __init__(self, n_features: int, encoder_length: int = 168) -> None:
+        self.encoder_length = encoder_length
+        self.decoder_weights = np.linspace(0.001, 0.01, n_features)
+        self.encoder_weights = np.linspace(0.01, 0.002, encoder_length)
+        self.price_weights = np.linspace(0.0005, 0.002, encoder_length)
+
+    def predict(self, samples) -> np.ndarray:
+        decoder = samples.decoder @ self.decoder_weights
+        encoder = np.einsum("nlf,l->n", samples.encoder, self.encoder_weights)
+        prices = samples.encoder_y @ self.price_weights
+        return decoder + 1e-3 * encoder[:, None] + prices[:, None]
+
+
 def run_config(cfg: PipelineConfig, strategy: str, horizon: int) -> PipelineConfig:
     """``cfg`` trained with ``strategy`` and ``horizon``."""
     return cfg.model_copy(
@@ -243,9 +267,16 @@ def full_features(run_cfg: PipelineConfig) -> tuple[pd.DataFrame, FeatureSchema]
 
 
 def served_model(
-    tmp_path: Path, strategy: str = "shared", horizon: int = 24, forecast: bool = False
+    tmp_path: Path,
+    strategy: str = "shared",
+    horizon: int = 24,
+    forecast: bool = False,
+    encoder_length: int = 168,
 ) -> ServedModel:
-    """A served linear model of ``strategy`` over the synthetic features."""
+    """A served linear model of ``strategy`` over the synthetic features.
+
+    ``native`` gives a :class:`LinearSequence` registered as ``lstm``.
+    """
     run_cfg = run_config(serving_config(tmp_path, forecast), strategy, horizon)
     _, schema = full_features(run_cfg)
     base = schema.feature_names()
@@ -255,11 +286,14 @@ def served_model(
     elif strategy == "direct":
         feature_cols = base
         model = DirectEnsemble([Linear(base, offset=h) for h in range(horizon)])
+    elif strategy == "native":
+        feature_cols = base
+        model = LinearSequence(len(base), encoder_length)
     else:
         feature_cols = base
         model = Linear(base)
     return ServedModel(
-        model_type="xgboost",
+        model_type="lstm" if strategy == "native" else "xgboost",
         version="7",
         run_id="run-1",
         model=model,

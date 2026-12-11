@@ -44,6 +44,7 @@ from src.common.clock import (
 from src.common.schema import FeatureSchema
 
 if TYPE_CHECKING:
+    from src.training.horizon import StepLayout
     from src.training.loader import HorizonBundle
 
 
@@ -157,28 +158,75 @@ def build_sequence_samples(
     Raises:
         ValueError: If ``encoder_length`` < 1.
     """
+    part = bundle.parts[split]
+    return origin_samples(
+        bundle.frame,
+        bundle.layout,
+        bundle.feature_cols,
+        target_col,
+        bundle.target_lag,
+        pd.DatetimeIndex(part.origin_dates),
+        part.X_steps,
+        part.Y.to_numpy(dtype=float),
+        encoder_length,
+    )
+
+
+def origin_samples(
+    frame: pd.DataFrame,
+    layout: StepLayout,
+    feature_cols: Sequence[str],
+    target_col: str,
+    target_lag: int | None,
+    origin_dates: pd.DatetimeIndex,
+    X_steps: Sequence[pd.DataFrame],
+    Y: np.ndarray,
+    encoder_length: int,
+) -> SequenceSamples:
+    """The sequence samples of the given origins.
+
+    Training and evaluation reach it through :func:`build_sequence_samples`;
+    serving calls it for the one origin ``D``, whose targets are unknown.
+
+    Args:
+        frame: Feature rows with ``delivery_date``, ``slot``, the target and
+            ``feature_cols``; it must hold the ``L`` rows before every origin.
+        layout: Lead and slot of each step.
+        feature_cols: The model's input columns, in training order.
+        target_col: The target column.
+        target_lag: Publication delay of the period target
+            (``training.loader.target_publication_lag``).
+        origin_dates: ``(n,)`` first delivery date of each origin.
+        X_steps: ``H`` frames of ``n`` rows: each step's features.
+        Y: ``(n, H)`` targets (NaN where unknown).
+        encoder_length: Encoder length ``L`` in rows.
+
+    Returns:
+        The :class:`SequenceSamples`, one per origin.
+
+    Raises:
+        ValueError: If ``encoder_length`` < 1.
+    """
     if encoder_length < 1:
         raise ValueError(f"encoder_length must be >= 1, got {encoder_length}")
-    part = bundle.parts[split]
-    layout = bundle.layout
-    feature_cols = bundle.feature_cols
     slots_per_period = SLOTS_PER_DAY if layout.resolution == "hourly" else 1
     period = pd.Timedelta(days=DAYS_PER_PERIOD[layout.resolution])
 
     # The full period grid: every period from the first to the last, every slot.
-    keyed = bundle.frame.set_index([DELIVERY_DATE_COL, SLOT_COL]).sort_index()
+    keyed = frame.set_index([DELIVERY_DATE_COL, SLOT_COL]).sort_index()
     dates = pd.DatetimeIndex(keyed.index.get_level_values(0).unique())
     all_dates = pd.date_range(dates.min(), dates.max(), freq=period)
     grid_keys = pd.MultiIndex.from_product(
         [all_dates, range(slots_per_period)], names=[DELIVERY_DATE_COL, SLOT_COL]
     )
     grid = keyed.reindex(grid_keys)
-    grid_X = grid[feature_cols].to_numpy(dtype=float)
+    grid_X = grid[list(feature_cols)].to_numpy(dtype=float)
     grid_y = grid[target_col].to_numpy(dtype=float)
     grid_slots = np.tile(np.arange(slots_per_period), len(all_dates))
 
-    origins = pd.DatetimeIndex(part.origin_dates)
-    first_rows = all_dates.get_indexer(origins) * slots_per_period
+    first_rows = (
+        all_dates.get_indexer(pd.DatetimeIndex(origin_dates)) * slots_per_period
+    )
     offsets = np.arange(-encoder_length, 0)
     positions = first_rows[:, None] + offsets[None, :]
     inside = positions >= 0
@@ -190,16 +238,18 @@ def build_sequence_samples(
     # Targets not yet known at the origin (a load-weighted period target whose
     # load is published after the cutoff) are masked before filling.
     periods_back = -(offsets // slots_per_period)  # 1 for the last period
-    known_lag = fresh_lag(layout.resolution, grid_slots[safe], bundle.target_lag)
+    known_lag = fresh_lag(layout.resolution, grid_slots[safe], target_lag)
     encoder_y = np.where(periods_back[None, :] >= known_lag, encoder_y, np.nan)
 
-    decoder = np.stack(
-        [X.to_numpy(dtype=float) for X in part.X_steps], axis=1
-    ) if part.X_steps else np.empty((len(part), 0, len(feature_cols)))
+    decoder = (
+        np.stack([X.to_numpy(dtype=float) for X in X_steps], axis=1)
+        if X_steps
+        else np.empty((len(origin_dates), 0, len(feature_cols)))
+    )
     return SequenceSamples(
         encoder=_fill_along_time(encoder),
         encoder_y=_fill_along_time(encoder_y),
         decoder=decoder,
-        y=part.Y.to_numpy(dtype=float),
+        y=np.asarray(Y, dtype=float),
         feature_names=list(feature_cols),
     )

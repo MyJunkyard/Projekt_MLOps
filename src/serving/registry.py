@@ -18,6 +18,7 @@ by default) to its training run and loads, from that run:
 from __future__ import annotations
 
 import logging
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -33,7 +34,9 @@ from src.evaluation.reporting import (
     get_run_temporal,
     load_model_from_registry,
 )
+from src.features.lookback import encoder_context_hours
 from src.training.horizon import HORIZON_STEP_COL
+from src.training.sequence import requires_context
 
 MODULE_LOGGER_NAME = "src.serving.registry"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -58,6 +61,8 @@ class ServedModel:
         feature_cols: The model's input columns in training order (with
             ``horizon_step`` for ``shared``).
         tags: The model-version tags.
+        predict_lock: Serialises a sequence model's predict (the TFT attaches
+            a trainer to its network for every call).
     """
 
     model_type: str
@@ -68,6 +73,9 @@ class ServedModel:
     schema: FeatureSchema
     feature_cols: list[str]
     tags: dict[str, str] = field(default_factory=dict)
+    predict_lock: threading.Lock = field(
+        default_factory=threading.Lock, compare=False, repr=False
+    )
 
     @property
     def strategy(self) -> str:
@@ -83,6 +91,18 @@ class ServedModel:
     def base_cols(self) -> list[str]:
         """The superset columns of the input (``horizon_step`` excluded)."""
         return [c for c in self.feature_cols if c != HORIZON_STEP_COL]
+
+    @property
+    def encoder_length(self) -> int:
+        """Rows of history a sequence model reads before ``D`` (0: tabular)."""
+        if not requires_context(self.model):
+            return 0
+        return int(self.model.encoder_length)
+
+    @property
+    def context_hours(self) -> int:
+        """Hours before ``D`` whose features the model reads (whole days)."""
+        return encoder_context_hours(self.encoder_length)
 
 
 def load_run_config(run_id: str) -> PipelineConfig:

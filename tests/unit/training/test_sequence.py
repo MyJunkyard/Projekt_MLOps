@@ -14,6 +14,7 @@ from src.training.sequence import (
     build_sequence_samples,
     feature_availability,
     is_native_horizon,
+    origin_samples,
     requires_context,
 )
 
@@ -116,6 +117,73 @@ class TestBuildSequenceSamples:
         _, bundle = _bundle(sample_superset_frame)
         with pytest.raises(ValueError, match="encoder_length"):
             build_sequence_samples(bundle, 1, 0, "price_eur_mwh")
+
+
+class TestOriginSamples:
+    """The shared core: training's samples and serving's one origin."""
+
+    def _origin(self, bundle, split=1, index=0):
+        part = bundle.parts[split]
+        return (
+            pd.DatetimeIndex(part.origin_dates)[[index]],
+            [X.iloc[[index]].reset_index(drop=True) for X in part.X_steps],
+            part.Y.to_numpy(dtype=float)[[index]],
+        )
+
+    def test_equals_build_sequence_samples(self, sample_superset_frame):
+        """Positive: one origin through the core == its row of the split."""
+        frame, bundle = _bundle(sample_superset_frame)
+        full = build_sequence_samples(bundle, 1, 48, "price_eur_mwh")
+        dates, X_steps, Y = self._origin(bundle, index=2)
+        one = origin_samples(
+            frame,
+            bundle.layout,
+            FEATURES,
+            "price_eur_mwh",
+            None,
+            dates,
+            X_steps,
+            Y,
+            48,
+        )
+        np.testing.assert_array_equal(one.encoder[0], full.encoder[2])
+        np.testing.assert_array_equal(one.encoder_y[0], full.encoder_y[2])
+        np.testing.assert_array_equal(one.decoder[0], full.decoder[2])
+
+    def test_unknown_targets_change_no_input(self, sample_superset_frame):
+        """Positive: serving's NaN targets leave encoder and decoder alone."""
+        frame, bundle = _bundle(sample_superset_frame)
+        dates, X_steps, Y = self._origin(bundle)
+        args = (frame, bundle.layout, FEATURES, "price_eur_mwh", None, dates, X_steps)
+        known = origin_samples(*args, Y, 24)
+        unknown = origin_samples(*args, np.full_like(Y, np.nan), 24)
+        np.testing.assert_array_equal(known.encoder, unknown.encoder)
+        np.testing.assert_array_equal(known.decoder, unknown.decoder)
+        assert np.isnan(unknown.y).all()
+
+    def test_rows_after_the_origin_change_nothing(self, sample_superset_frame):
+        """No-leakage: values (incl. forecasts) of the origin's day and later."""
+        frame, bundle = _bundle(sample_superset_frame)
+        dates, X_steps, Y = self._origin(bundle)
+        corrupted = frame.copy()
+        later = corrupted["delivery_date"] >= dates[0]
+        corrupted.loc[later, ["price_eur_mwh", *FEATURES]] = 1e9
+        base = origin_samples(
+            frame, bundle.layout, FEATURES, "price_eur_mwh", None, dates, X_steps, Y, 48
+        )
+        changed = origin_samples(
+            corrupted,
+            bundle.layout,
+            FEATURES,
+            "price_eur_mwh",
+            None,
+            dates,
+            X_steps,
+            Y,
+            48,
+        )
+        np.testing.assert_array_equal(base.encoder, changed.encoder)
+        np.testing.assert_array_equal(base.encoder_y, changed.encoder_y)
 
 
 class TestFeatureAvailability:
