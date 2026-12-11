@@ -21,6 +21,8 @@ from src.features.forecast import (
 from src.features.lookback import MARGIN_HOURS, required_history_hours
 from src.features.main import build_features
 from src.ingestion.forecasts import ForecastInputs
+from src.training.loader import build_horizon_bundle
+from src.training.sequence import build_sequence_samples
 
 TZ = "Europe/Warsaw"
 START = pd.Timestamp("2024-05-01 00:00", tz="UTC")
@@ -269,3 +271,62 @@ class TestLookback:
         )
         assert observed_history_hours(cfg.features) == 0
         assert forecast_history_hours(cfg.features) == 0
+
+
+class TestSequenceSamples:
+    """Forecast features as inputs of sequence models (``native``, H = 24)."""
+
+    DAY = pd.Timestamp("2024-06-03")
+    ENCODER = 48
+
+    def _samples(self, raw: pd.DataFrame, inputs: ForecastInputs):
+        """The encoder and decoder of origin ``DAY``."""
+        cfg = _config()
+        cfg = PipelineConfig.model_validate(
+            {
+                **cfg.model_dump(),
+                "temporal": {"strategy": "native", "horizon": 24},
+            }
+        )
+        frame, schema = _build(cfg, raw, inputs)
+        columns = [
+            name
+            for name in schema.feature_names()
+            if schema.columns[name].family.startswith("forecast.")
+        ]
+        bundle = build_horizon_bundle(frame, columns, schema.subset(columns), cfg)
+        test = bundle.parts[2]
+        samples = build_sequence_samples(bundle, 2, self.ENCODER, "price_eur_mwh")
+        position = list(test.origin_dates).index(self.DAY)
+        return samples.encoder[position], samples.decoder[position]
+
+    def _changed_from(self, day: pd.Timestamp) -> ForecastInputs:
+        """The forecasts with every value from local midnight of ``day`` changed."""
+        start = day.tz_localize(TZ)
+        inputs = _inputs()
+        weather, load = inputs.weather["warsaw"], inputs.load
+        variables = weather.columns.drop("timestamp")
+        weather.loc[weather["timestamp"] >= start, variables] += 7.0
+        load.loc[load["timestamp"] >= start, "load_mw"] += 900.0
+        return inputs
+
+    def test_nothing_made_after_the_origin_is_read(self):
+        """Negative: later forecasts and later actuals change no input of D."""
+        encoder, decoder = self._samples(_raw(), _inputs())
+        raw = _raw()
+        later = raw["timestamp"] >= self.DAY.tz_localize(TZ)
+        raw.loc[later, ["load_mw", "wind_mw", "solar_mw"]] += 5000.0
+        inputs = self._changed_from(self.DAY + pd.Timedelta(days=1))
+        changed_encoder, changed_decoder = self._samples(raw, inputs)
+        assert np.isfinite(encoder).all() and np.isfinite(decoder).all()
+        np.testing.assert_array_equal(encoder, changed_encoder)
+        np.testing.assert_array_equal(decoder, changed_decoder)
+
+    def test_the_forecast_for_the_day_enters_the_decoder_only(self):
+        """Positive: D's own forecast moves the decoder, not the history."""
+        encoder, decoder = self._samples(_raw(), _inputs())
+        changed_encoder, changed_decoder = self._samples(
+            _raw(), self._changed_from(self.DAY)
+        )
+        np.testing.assert_array_equal(encoder, changed_encoder)
+        assert not np.allclose(decoder, changed_decoder)

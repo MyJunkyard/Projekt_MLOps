@@ -11,7 +11,8 @@ A natively multi-horizon encoder–head network on the per-origin samples of
   all H steps (``temporal.strategy: native``).
 
 Features and target are standardised with the training statistics (missing
-values become the mean); training tracks a validation loss with early
+values become the mean). The loss is the squared (default) or the absolute
+error of the scaled target; training tracks a validation loss with early
 stopping and restores the best epoch's weights. Implements the
 ``training.sequence.SequenceForecaster`` contract.
 
@@ -36,6 +37,10 @@ from src.training.sequence import SequenceSamples
 
 MODULE_LOGGER_NAME = "src.training.wrappers.lstm"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
+
+
+#: Training losses by parameter value.
+_LOSSES: dict[str, type[nn.Module]] = {"mse": nn.MSELoss, "mae": nn.L1Loss}
 
 
 class _LSTMNet(nn.Module):
@@ -70,13 +75,13 @@ class _LSTMNet(nn.Module):
 
 
 class _LitLSTM(pl.LightningModule):
-    """Lightning module: MSE on scaled targets, Adam."""
+    """Lightning module: a :data:`_LOSSES` loss on scaled targets, Adam."""
 
-    def __init__(self, net: nn.Module, learning_rate: float) -> None:
+    def __init__(self, net: nn.Module, learning_rate: float, loss: str) -> None:
         super().__init__()
         self.net = net
         self.learning_rate = learning_rate
-        self.loss_fn = nn.MSELoss()
+        self.loss_fn = _LOSSES[loss]()
 
     def forward(self, encoder: torch.Tensor, decoder: torch.Tensor) -> torch.Tensor:
         return self.net(encoder, decoder)
@@ -132,7 +137,12 @@ class LSTMRegressor:
         max_epochs: Maximum training epochs.
         early_stopping_patience: Epochs without val-loss improvement before
             stopping (only with a validation split).
+        loss: ``"mse"`` (the forecast is the conditional mean) or ``"mae"``
+            (the conditional median).
         random_state: Seed for weights and batching.
+
+    Raises:
+        ValueError: If ``loss`` is unknown.
     """
 
     requires_context = True
@@ -148,8 +158,11 @@ class LSTMRegressor:
         learning_rate: float = 0.001,
         max_epochs: int = 10,
         early_stopping_patience: int = 5,
+        loss: str = "mse",
         random_state: int = 42,
     ) -> None:
+        if loss not in _LOSSES:
+            raise ValueError(f"loss must be one of {sorted(_LOSSES)}, got {loss!r}")
         self.hidden_size = hidden_size
         self.num_layers = num_layers
         self.dropout = dropout
@@ -158,6 +171,7 @@ class LSTMRegressor:
         self.learning_rate = learning_rate
         self.max_epochs = max_epochs
         self.early_stopping_patience = early_stopping_patience
+        self.loss = loss
         self.random_state = random_state
         self.n_features_in_: int | None = None
         self.horizon_: int | None = None
@@ -180,7 +194,7 @@ class LSTMRegressor:
             for name in (
                 "hidden_size", "num_layers", "dropout", "sequence_length",
                 "batch_size", "learning_rate", "max_epochs",
-                "early_stopping_patience", "random_state",
+                "early_stopping_patience", "loss", "random_state",
             )
         }
 
@@ -260,7 +274,7 @@ class LSTMRegressor:
         self._net = _LSTMNet(
             self.n_features_in_, self.hidden_size, self.num_layers, self.dropout
         )
-        lit = _LitLSTM(self._net, self.learning_rate)
+        lit = _LitLSTM(self._net, self.learning_rate, self.loss)
         history = _HistoryCallback()
         callbacks: list[Callback] = [history]
         if val_loader is not None:
@@ -335,5 +349,8 @@ class LSTMRegressor:
         return state
 
     def __setstate__(self, state: dict[str, Any]) -> None:
-        """Restore the pickled state; the network is rebuilt lazily."""
-        self.__dict__.update(state)
+        """Restore the pickled state; the network is rebuilt lazily.
+
+        A state without ``loss`` belongs to a model trained on the default.
+        """
+        self.__dict__.update({"loss": "mse", **state})

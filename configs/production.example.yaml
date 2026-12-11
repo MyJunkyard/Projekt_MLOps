@@ -191,7 +191,7 @@ features:
       enabled: true
       window_hours: 672                 # 28 days
   # Day-ahead forecasts FOR the target hour (forecastable, target-aligned;
-  # lead 0 only: hourly, horizon <= 24, not native). Off by default: enabling
+  # lead 0 only: hourly, horizon <= 24). Off by default: enabling
   # needs `make ingest` (forecast caches) and a new superset. Series H / EXP-033.
   forecast:
     # Open-Meteo Previous Runs: {variable}_previous_day{lead_days} of the pinned

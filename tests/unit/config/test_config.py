@@ -1085,8 +1085,8 @@ class TestForecastFeatures:
         ("temporal", "match"),
         [
             ({"resolution": "daily", "target_aggregation": "mean"}, "hourly"),
-            ({"strategy": "native", "horizon": 24}, "native"),
             ({"strategy": "shared", "horizon": 48}, "horizon <= 24"),
+            ({"strategy": "native", "horizon": 48}, "horizon <= 24"),
         ],
     )
     def test_lead_zero_only(self, temporal, match):
@@ -1100,6 +1100,7 @@ class TestForecastFeatures:
         [
             {"strategy": "shared", "horizon": 24},
             {"strategy": "direct", "horizon": 24},
+            {"strategy": "native", "horizon": 24},
             {"strategy": "single_step", "horizon": 48},
         ],
     )

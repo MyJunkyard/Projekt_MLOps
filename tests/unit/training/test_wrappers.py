@@ -107,10 +107,32 @@ class TestLSTMRegressor:
         with pytest.raises(ValueError, match="encoder length"):
             self._model(sequence_length=12).fit(samples[0])
 
-    def test_fit_predict_all_steps(self, samples):
+    def test_unknown_loss_raises(self):
+        """Negative: only mse and mae are offered."""
+        with pytest.raises(ValueError, match="loss must be one of"):
+            self._model(loss="huber")
+
+    def test_loss_changes_the_fit(self, samples):
+        """Positive: same seed, another loss, other weights."""
+        train, val, test = samples
+        squared = self._model().fit(train, val).predict(test)
+        absolute = self._model(loss="mae").fit(train, val).predict(test)
+        assert self._model(loss="mae").get_params()["loss"] == "mae"
+        assert not np.allclose(squared, absolute)
+
+    def test_state_without_loss_is_squared_error(self):
+        """Positive: a pickled state that names no loss restores as mse."""
+        state = self._model(loss="mae").__getstate__()
+        del state["loss"]
+        restored = self._model()
+        restored.__setstate__(state)
+        assert restored.get_params()["loss"] == "mse"
+
+    @pytest.mark.parametrize("loss", ["mse", "mae"])
+    def test_fit_predict_all_steps(self, samples, loss):
         """Positive: one finite row of H forecasts per origin."""
         train, val, test = samples
-        model = self._model().fit(train, val)
+        model = self._model(loss=loss).fit(train, val)
         preds = model.predict(test)
         assert preds.shape == (len(test), 24)
         assert np.isfinite(preds).all()

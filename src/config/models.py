@@ -1465,22 +1465,19 @@ class PipelineConfig(_Strict):
         """Forecast features are served for the first delivery day only.
 
         A target-aligned forecast for ``D + 1`` would be read from a row whose
-        forecast was made after the origin.
+        forecast was made after the origin. The encoder rows of ``native``
+        models hold the forecasts made for their own, earlier days, all known
+        at the origin.
 
         Raises:
-            ValueError: For a non-hourly resolution, the ``native`` strategy, or
-                a multi-step horizon beyond 24 hours.
+            ValueError: For a non-hourly resolution or a multi-step horizon
+                beyond 24 hours.
         """
         if not self.features.forecast.enabled:
             return self
         temporal = self.temporal
         if temporal.resolution != "hourly":
             raise ValueError("features.forecast.* needs temporal.resolution: hourly")
-        if temporal.strategy == "native":
-            raise ValueError(
-                "features.forecast.* is not supported with temporal.strategy: "
-                "native yet (sequence models)"
-            )
         if temporal.strategy != "single_step" and temporal.horizon > 24:
             raise ValueError(
                 f"features.forecast.* needs temporal.horizon <= 24 (got "
