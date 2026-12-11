@@ -72,8 +72,29 @@ jobs:
       - name: Build the MLflow image
         run: docker build -f Dockerfile.mlflow -t energy-mlflow:ci .
 
-      - name: Build the API image (EXTRAS=models)
-        run: docker build --build-arg EXTRAS=models -t energy-api:ci .
+      # The default image serves every model type (EXTRAS=models,deep).
+      - name: Build the API image (default extras)
+        run: docker build -t energy-api:ci .
 
-      # TODO: Stage 5 - build the API image with EXTRAS=models,deep (WS5)
-      # and the Airflow image (WS6) once they exist.
+      # The deep stack imports, and torch is the CPU build (no CUDA libraries).
+      - name: Check the deep stack in the API image
+        run: >
+          docker run --rm energy-api:ci python -c
+          "import lightning, pytorch_forecasting, torch;
+          assert torch.version.cuda is None, torch.__version__;
+          print('torch', torch.__version__, 'threads', torch.get_num_threads())"
+
+      - name: Build the small API image (EXTRAS=models)
+        run: docker build --build-arg EXTRAS=models -t energy-api:ci-small .
+
+      # Without the deep extra torch is absent; xgboost still imports.
+      - name: Check the small API image
+        run: >
+          docker run --rm energy-api:ci-small python -c
+          "import importlib.util, xgboost;
+          assert importlib.util.find_spec('torch') is None"
+
+      - name: Image sizes
+        run: docker images energy-api
+
+      # TODO: Stage 5 - build the Airflow image (WS6) once it exists.
