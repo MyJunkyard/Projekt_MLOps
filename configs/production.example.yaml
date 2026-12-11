@@ -101,7 +101,7 @@ features:
   # before (day-ahead gate closure). Observed series get two kinds:
   #   recent_hours / rolling_windows - values up to the series' last known
   #     hour (prices: 23:00 of the day before; actuals: the publication
-  #     cutoff, availability_lag_hours after the hour ends -> 10:00 local)
+  #     cutoff, availability_lag_hours after the hour ends -> 08:00 local at 3 h)
   #   seasonal - same-slot values of earlier periods: fresh (freshest known),
   #     weekly (one week earlier), extra_periods (further lags, >= 2)
   calendar:
@@ -151,7 +151,7 @@ features:
   external:
     load:
       enabled: true
-      availability_lag_hours: 1
+      availability_lag_hours: 3
       recent_hours: [0, 1, 2]
       rolling_windows: [24]
       seasonal: {fresh: true, weekly: true}
@@ -160,7 +160,7 @@ features:
       # No 'nuclear': Poland has no operating nuclear plants, so the column
       # would be all-NaN and drop_long_gaps would delete every row at ingest.
       sources: [wind, solar, coal, gas, hydro]
-      availability_lag_hours: 1
+      availability_lag_hours: 3
       recent_hours: [0, 1, 2]
       rolling_windows: [24]
       seasonal: {fresh: true, weekly: true}
@@ -168,7 +168,7 @@ features:
       # Physical net import per neighbour (flow_{zone}_mw, positive = import).
       enabled: true
       neighbours: [DE_LU, CZ, SK, LT, SE_4]   # ENTSO-E Area codes (checked at load)
-      availability_lag_hours: 1
+      availability_lag_hours: 3
       recent_hours: [0, 1, 2]
       rolling_windows: [24]
       seasonal: {fresh: true, weekly: true}
@@ -352,7 +352,7 @@ serving:
     log_dir: data/serving/forecasts/  # served forecasts, one parquet per delivery day
     weather_past_days: null       # forecast-API recent past; null = from the feature lookback (<= 70)
     weather_forecast_days: 2      # days after today collected per fetch (0..15; stored, not model inputs yet)
-    max_stale_hours: 6            # an observed series (ENTSO-E, weather) may end this far before its cutoff
+    max_stale_hours: 3            # an observed series (ENTSO-E, weather) may end this far before its cutoff
     collect_entsoe_forecasts: true  # store fetch also collects ENTSO-E day-ahead load + wind/solar forecasts
     max_fill_hours: 2             # live inputs: fill gaps of at most this many hours between known values
     fill_method: ffill            # live gap fill: ffill | interpolate

@@ -86,10 +86,23 @@ used for any stage without editing `params.yaml`:
   convert the 2018-01-01..2019-11-19 era with ECB reference exchange rates
   and move `start_date` back to recover ~22 months of history.
 - **No `nuclear` in the generation mix**: Poland has no operating nuclear
-  plants, so ENTSO-E has no matching PSR type — the column would be all-NaN
-  and, with `data.drop_long_gaps: true`, would drop every row at ingest.
-  `nuclear_mw` is therefore absent from
+  plants, so ENTSO-E publishes no nuclear values and `nuclear_mw` would be
+  0 MW throughout. It is therefore absent from
   `features.external.generation.sources`.
+- **Generation is mapped by exact ENTSO-E production type**
+  (`src/ingestion/entsoe_frames.py`): "Fossil Coal-derived gas" counts as
+  coal, and `hydro_mw` is generation only (pumped-storage consumption,
+  published from 2025, is ignored). A production type that is not published
+  yet makes its source missing, except Wind Offshore and Nuclear (0 MW).
+  ENTSO-E publishes PL solar only from 2020-04-10, so `solar_mw` is missing
+  before; training drops those rows only for runs that select solar.
+- **"Other" production types start on 2024-06-14**, so the hourly energy
+  balance (generation + net imports − load) has a level step of about 1 GW
+  there. It is a publication change, not a reading error.
+- **No imputation of training data**: a missing price hour stops ingest,
+  and input gaps are not filled (`data.max_gap_periods: 0`). Only live
+  serving fills short gaps (`serving.forecast.max_fill_hours`). The December
+  2026 audit of every source is in `docs/data_audit_2026-12.md`.
 
 ## Usage
 
@@ -284,18 +297,22 @@ superset). LightGBM/CatBoost need `pip install -e ".[models]"`; LSTM/TFT need
 
 #### Recommended setup so far
 
-The best configuration found so far is
-`configs/series_f/exp_029_z_and_residual_relative.yaml`. It uses XGBoost with the
-`shared` strategy, predicting H = 24 hours from the daily 12:00 D−1 origin with
-the squared-error loss. Its inputs are:
+The production setup (`configs/production.example.yaml`, experiment EXP-033 in
+`configs/series_h/`) uses XGBoost with the `shared` strategy, predicting
+H = 24 hours from the daily 12:00 D−1 origin. Its inputs are:
 
 - the calendar, recent/seasonal/rolling target lags and weather level features;
 - `target.scale` together with the asinh `model.target_transform`;
-- the `_z_` relative external columns and `external.residual_relative`.
+- the `_z_` relative external columns and `external.residual_relative`;
+- day-ahead forecasts for the delivery day (`features.forecast.*`): JMA GSM
+  weather forecasts from Open-Meteo Previous Runs, the ENTSO-E day-ahead load
+  forecast, and wind/solar generation implied from the weather forecasts.
 
-CatBoost with the same inputs performs about as well. On the test period this
-setup has roughly 20 % lower MAE than the persistence baseline. Details for
-every arm are in `EXPERIMENTS.md`.
+On the test period this setup has about 30 % lower MAE than the persistence
+baseline; the forecast features alone account for about 14 %. Swapping the
+relative residual features for the absolute ones (EXP-034) or XGBoost for
+CatBoost gives results that are statistically tied. Details for every arm are
+in `EXPERIMENTS.md`.
 
 Known problems that are still open:
 
@@ -303,11 +320,15 @@ Known problems that are still open:
   hours over-predicted.
 - Midday hours are the weakest part of the day.
 - The model beats persistence on only about two thirds of the days.
-- Accuracy decays with distance from the training period, and there is no
-  retraining or recalibration yet.
+- Accuracy decays with distance from the training period. Production
+  retrains on a rolling split, but there is no scheduler yet (Stage 5 WS6).
 - The 182-day validation window cannot separate arms whose results are close.
-- LSTM/TFT models cannot be served yet. Official day-ahead load/RES forecasts
-  and archived weather forecasts are not used yet.
+- LSTM/TFT models and the daily/weekly resolutions cannot be served yet.
+- The ENTSO-E day-ahead wind/solar forecast is published only after the
+  12:00 gate closure, so the model relies on wind/solar implied from weather
+  forecasts.
+- The production ENTSO-E availability lag (3 h) is provisional: it rests on a
+  few days of publication-time data and will be checked against a few weeks.
 
 Accuracy and input drift of fixed runs by distance from the end of training
 (skill vs persistence per bucket, same-season table, gap trends, input drift

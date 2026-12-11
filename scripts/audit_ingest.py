@@ -82,6 +82,10 @@ REFERENCE_SOURCES: dict[str, tuple[str, ...]] = {
     "nuclear": ("Nuclear",),
 }
 
+#: Production types that count as 0 MW on a day they are not published
+#: (Poland has no nuclear; offshore wind starts in 2026).
+REFERENCE_ZERO_WHEN_ABSENT = frozenset({"Wind Offshore", "Nuclear"})
+
 #: Sample days: one per half-year, both DST days of 2020/2024/2026, the
 #: resolution switches (load and generation 2024, prices 2025-10-01) and the
 #: newest complete days.
@@ -145,15 +149,23 @@ def hourly_types(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def source_sums(hourly_gen: pd.DataFrame, hours: pd.DatetimeIndex) -> pd.DataFrame:
-    """Per-source sums; an absent type (no value that day) adds 0."""
+    """Per-source sums of the types published that day.
+
+    A type with no value that day adds 0 only if it is in
+    ``REFERENCE_ZERO_WHEN_ABSENT``; any other absent type makes the source
+    missing for the whole day.
+    """
     frame = hourly_gen.reindex(hours)
     out = {}
     for source, names in REFERENCE_SOURCES.items():
         present = [n for n in names if n in frame.columns and frame[n].notna().any()]
-        if not present:
+        absent = [n for n in names if n not in present]
+        if any(n not in REFERENCE_ZERO_WHEN_ABSENT for n in absent):
+            out[f"{source}_mw"] = pd.Series(np.nan, index=hours)
+        elif not present:
             out[f"{source}_mw"] = pd.Series(0.0, index=hours)
-            continue
-        out[f"{source}_mw"] = frame[present].sum(axis=1, min_count=len(present))
+        else:
+            out[f"{source}_mw"] = frame[present].sum(axis=1, min_count=len(present))
     return pd.DataFrame(out)
 
 
@@ -366,6 +378,8 @@ def _compare(
     only_ref = int((joined["ref"].notna() & joined["stored"].isna()).sum())
     only_stored = int((joined["ref"].isna() & joined["stored"].notna()).sum())
     max_diff = float(diff.max()) if len(diff) else np.nan
+    if joined["ref"].isna().all() and joined["stored"].isna().all():
+        return {**row, "verdict": "ok", "note": "unpublished: missing in both"}
     if both.empty and joined["stored"].isna().all():
         verdict = "not stored"
     elif len(both) and max_diff > TOLERANCE:
