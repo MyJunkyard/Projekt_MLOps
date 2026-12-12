@@ -7,8 +7,10 @@
 # features (except select) and serving are identical, so the superset of
 # `make featurise CONFIG=configs/production.yaml` serves it too (a test keeps
 # the templates in sync). Use it for the LSTM's own retrain and promotion:
-#   make train evaluate CONFIG=configs/production_lstm.yaml
+#   make train CONFIG=configs/production_lstm.yaml             (registers the challenger)
 #   make promote MODEL_TYPE=lstm CONFIG=configs/production_lstm.yaml   (DRY_RUN=1 to only print)
+#   make evaluate CONFIG=configs/production_lstm.yaml          (the lstm champion;
+#                                                    RUN_ID=<run> scores a given run)
 # and serve it with `python -m src forecast --model-type lstm` / POST /forecast.
 # Needs the `deep` extra (pip install -e ".[models,deep]").
 # =============================================================================

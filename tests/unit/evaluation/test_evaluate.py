@@ -1,4 +1,4 @@
-﻿"""Unit tests for the evaluation package.
+"""Unit tests for the evaluation package.
 
 Covers test feature loading, the results table, plots, residual breakdown,
 and MLflow result logging.
@@ -345,6 +345,30 @@ class TestGetModelRunId:
         assert get_model_run_id(sample_config) is None
 
 
+class TestEvaluateDefaultRun:
+    """Without a run id, evaluate scores the champion of the config's model type."""
+
+    def test_champion_of_the_configured_model_type(self, sample_config):
+        """Positive: an lstm config resolves the lstm champion, not the default."""
+        from src.evaluation import main as evaluate_main
+
+        sample_config.model.model_type = "lstm"
+        sample_config.serving.default_model_type = "xgboost"
+        with (
+            mock.patch.object(evaluate_main, "load_config", return_value=sample_config),
+            mock.patch.object(evaluate_main, "setup_logging"),
+            mock.patch.object(
+                evaluate_main, "open_superset", return_value=(None, None)
+            ),
+            mock.patch.object(
+                evaluate_main, "get_model_run_id", side_effect=RuntimeError("stop")
+            ) as resolve,
+            pytest.raises(RuntimeError, match="stop"),
+        ):
+            evaluate_main.main()
+        resolve.assert_called_once_with(sample_config, "lstm")
+
+
 class TestLogEvaluationResults:
     @mock.patch("src.evaluation.reporting.get_model_run_id", return_value="train-run-1")
     @mock.patch("src.evaluation.reporting.mlflow")
@@ -448,7 +472,6 @@ class TestLogPredictions:
             pd.testing.assert_frame_equal(loaded, predictions)
         finally:
             os.unlink(path)
-
 
 
 class TestLogPredictionsName:

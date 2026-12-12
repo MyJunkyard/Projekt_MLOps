@@ -180,7 +180,8 @@ def main(run_id: str | None = None) -> None:
             that run, its columns come from that run's own schema artifact, and
             the metrics attach to that run — so a non-champion run (a baseline,
             or one arm of EXP-022) can be scored via ``make evaluate RUN_ID=``.
-            ``None`` (the default) scores the champion alias.
+            ``None`` (the default) scores the champion alias of the
+            config's own model type (``model.model_type``).
     """
     cfg = load_config()
     # Package-scope logger by explicit name (never `__name__`: under
@@ -195,7 +196,9 @@ def main(run_id: str | None = None) -> None:
     # Resolve the scored run ONCE, then pass it to every consumer
     # so load, column resolution, and metric logging all agree on the same
     # run (no alias re-resolution between them).
-    target_run = run_id if run_id is not None else get_model_run_id(cfg)
+    target_run = (
+        run_id if run_id is not None else get_model_run_id(cfg, cfg.model.model_type)
+    )
     logger.info(
         "Resolving feature columns for run %s",
         target_run if target_run is not None else "champion (alias)",

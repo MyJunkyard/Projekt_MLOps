@@ -109,8 +109,10 @@ class FetchWindow:
         start: First UTC hour of the ENTSO-E queries.
         end: Last UTC hour (the end of ``delivery_date``: prices are known a
             day ahead; actuals simply stop at the present).
-        forecast_start: First UTC hour of the ENTSO-E forecast queries (the
-            start of today, local).
+        forecast_start: First UTC hour of the ENTSO-E forecast queries: the
+            start of today, local, or earlier by a sequence model's encoder
+            context (the encoder rows read the forecasts made for their
+            days).
         weather_past_days: ``past_days`` of the forecast-API request.
         weather_forecast_days: Days after today of the forecast-API request.
     """
@@ -138,8 +140,8 @@ def fetch_window(
             probe); ``None`` = the feature lookback of tomorrow's delivery
             day, widened by ``serving.forecast.max_stale_hours``.
         context_hours: Extra history of a sequence model's encoder
-            (``features.lookback.encoder_context_hours``); unused with
-            ``days``.
+            (``features.lookback.encoder_context_hours``); also moves the
+            ENTSO-E forecast queries back by as much. Unused with ``days``.
 
     Returns:
         The :class:`FetchWindow`.
@@ -175,7 +177,8 @@ def fetch_window(
         end=end,
         weather_past_days=min(past_days, 70),
         weather_forecast_days=forecast.weather_forecast_days,
-        forecast_start=day_start_utc([delivery - _ONE_DAY], tz)[0],
+        forecast_start=day_start_utc([delivery - _ONE_DAY], tz)[0]
+        - (0 if days is not None else context_hours) * _ONE_HOUR,
     )
 
 
