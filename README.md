@@ -148,6 +148,12 @@ make serve
 
 This builds the API image from `Dockerfile` and starts the FastAPI container. The API loads the model tagged with the `champion` alias from MLflow at startup.
 
+The default image installs the `models,deep` extras (CPU PyTorch, versions
+pinned by `constraints.txt`), so it serves every model type, LSTM and TFT
+included. `docker compose build --build-arg EXTRAS=models api` builds a
+smaller image without PyTorch; there, LSTM/TFT requests answer HTTP 503
+naming the missing extra.
+
 **Verify the API is running:**
 
 ```bash
@@ -166,9 +172,9 @@ Expected response when a model is registered (one entry per
 If no model is registered yet, the API starts in degraded mode
 (`"status": "degraded"`, `"loaded": false`). `predict` / `forecast` give,
 per endpoint, either `"servable"` or why the champion is refused there:
-multi-output models (the `direct` strategy) are served by `/forecast` only;
-sequence models (LSTM, TFT) by neither yet (Stage 5,
-`docs/bugfix_tft_plan.md`). Refused requests return HTTP 400.
+multi-output models (the `direct` strategy) and sequence models (LSTM, TFT,
+which need the history before the forecast origin) are served by `/forecast`
+only. Refused requests return HTTP 400.
 
 **Rebuilding images after Dockerfile changes:**
 
@@ -212,8 +218,11 @@ Once a model is trained and registered (see below), the API at **http://localhos
 **Example forecast request:** the API computes the forecast from the
 day's input snapshot, which `python -m src forecast --date D` (live inputs,
 run before the 12:00 gate closure) or `... --inputs archive` (backfills)
-writes under `data/serving/inputs/`; without it the answer is HTTP 503
-naming that command.
+writes under `data/serving/inputs/{builder}/{model_type}/`; without it the
+answer is HTTP 503 naming that command. Each model type has its own snapshot:
+for another type than the default, add `--model-type lstm` (or `tft`) to the
+command and `"model_type": "lstm"` to the request. The LSTM/TFT snapshots
+also hold the week of history before D the models read.
 
 ```bash
 curl -X POST http://localhost:8000/forecast   -H "Content-Type: application/json" -d '{"delivery_date": "2026-12-10"}'
@@ -222,7 +231,8 @@ curl -X POST http://localhost:8000/forecast   -H "Content-Type: application/json
 The response lists one point per market hour (23/24/25 on DST days) with the
 model version and the inputs it used (`builder`, `decision_time`, and the
 `stale_hours` of inputs that were late and featurised at their last known
-hour).
+hour). For the LSTM/TFT, `encoder_filled` lists the history hours that had
+gaps and were filled as in training.
 
 **Example prediction request:**
 
@@ -282,7 +292,7 @@ docker compose down -v
 
 ### Run experiments
 
-Experiment configs live under `configs/series_a` … `series_f` (one file per
+Experiment configs live under `configs/series_a` … `series_i` (one file per
 experiment arm). Run them without touching `params.yaml`:
 
 ```bash
@@ -314,6 +324,14 @@ relative residual features for the absolute ones (EXP-034) or XGBoost for
 CatBoost gives results that are statistically tied. Details for every arm are
 in `EXPERIMENTS.md`.
 
+The LSTM and TFT have their own production configs
+(`configs/production_lstm.example.yaml`, `production_tft.example.yaml`;
+experiments EXP-039 and EXP-042 in `configs/series_i/`). They share the
+data, features and serving blocks with `production.yaml`, so one ingest and
+one featurise serve all three; each is trained and promoted on its own
+(`make train CONFIG=…`, `make promote MODEL_TYPE=lstm CONFIG=…`). XGBoost stays
+the default model; the sequence models are served for comparison.
+
 Known problems that are still open:
 
 - Price extremes are smoothed: spikes are under-predicted and negative-price
@@ -323,7 +341,10 @@ Known problems that are still open:
 - Accuracy decays with distance from the training period. Production
   retrains on a rolling split, but there is no scheduler yet (Stage 5 WS6).
 - The 182-day validation window cannot separate arms whose results are close.
-- LSTM/TFT models and the daily/weekly resolutions cannot be served yet.
+- The daily/weekly resolutions cannot be served yet.
+- The LSTM and TFT are still less accurate than XGBoost, and a TFT forecast
+  takes about 1 s of CPU; concurrent requests to one sequence model are
+  served one at a time.
 - The ENTSO-E day-ahead wind/solar forecast is published only after the
   12:00 gate closure, so the model relies on wind/solar implied from weather
   forecasts.

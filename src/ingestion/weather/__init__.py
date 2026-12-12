@@ -24,10 +24,9 @@ Policies (see ``docs/stage3_ws3_design_decisions.md``):
   :func:`load_weather_cache` refuses them unless that flag is set.
 - **Leakage note:** historical (actual) weather is legitimate for
   training, but a deployed forecaster needs *forecast* weather at
-  inference time.
-
-TODO: Stage 5 - at serving, take weather features from a forecast API, not
-this historical archive.
+  inference time: live serving reads it from the information store
+  (``src.store``, Open-Meteo forecast API); this archive feeds training and
+  archive snapshots only.
 """
 
 from src.ingestion.weather.cache import ingest_weather, load_weather_cache

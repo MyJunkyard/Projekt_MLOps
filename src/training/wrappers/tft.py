@@ -23,7 +23,9 @@ The wrapper:
   dataloaders), so ``mlflow.sklearn.log_model`` (cloudpickle) works;
 - exposes ``feature_importances_`` from the variable-selection weights.
 
-TODO: Stage 5 - serve the TFT (docs/bugfix_tft_plan.md, "What TFT needs").
+Served by ``POST /forecast`` and ``python -m src forecast``
+(``src.serving.forecast``); :meth:`TFTRegressor.prepare` rebuilds the network
+at load.
 
 Requires the ``[deep]`` extra; imported lazily by ``training.wrappers``.
 """
@@ -51,7 +53,7 @@ _TIME_IDX = "time_idx"
 
 _SAMPLES_NEEDED = (
     "TFTRegressor.predict needs SequenceSamples (the history before each "
-    "origin); /predict cannot provide it yet (docs/bugfix_tft_plan.md)."
+    "origin); use POST /forecast"
 )
 
 _PARAM_NAMES = (

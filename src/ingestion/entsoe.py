@@ -21,8 +21,8 @@ The day-ahead load forecast (article 6.1.B) and wind/solar forecast
 :func:`download_wind_solar_forecast` for the information store
 (``src.store``), which collects them as vintages.
 
-TODO: Stage 5 - day-ahead forecast features (load, wind/solar) trained on the
-collected vintages, as an alternative to the lagged actuals (EXP-005).
+The training-side ENTSO-E load forecast lives in ``src.ingestion.forecasts``
+(``features.forecast.load``).
 """
 
 import logging

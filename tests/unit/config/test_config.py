@@ -1012,7 +1012,7 @@ class TestServingForecastConfig:
 
 
 # ---------------------------------------------------------------------------
-# sequence models are not servable (planned for Stage 5)
+# features.forecast leaves
 # ---------------------------------------------------------------------------
 class TestForecastFeatures:
     """``features.forecast`` — leaves, dependencies, the lead-0 rule."""
