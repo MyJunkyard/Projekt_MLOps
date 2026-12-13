@@ -40,7 +40,7 @@ jobs:
         run: make init
 
       - name: Lint
-        run: ruff check src/ tests/ scripts/
+        run: ruff check src/ tests/ scripts/ orchestration/
 
       - name: Type check
         run: mypy

@@ -16,7 +16,7 @@
 # commands.
 # =============================================================================
 
-.PHONY: init ingest featurise train evaluate promote monitor store-fetch forecast report report-dm serve test lint lock all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh clean clean-raw check-env check-config check-params
+.PHONY: init ingest featurise train evaluate promote monitor store-fetch forecast report report-dm serve test lint lock all up down rebuild rebuild-api rebuild-mlflow rebuild-fresh airflow-up airflow-down rebuild-airflow airflow-password clean clean-raw check-env check-config check-params
 
 # --- Setup ---
 
@@ -134,8 +134,9 @@ report-dm: check-config
 up: check-params
 	docker compose --env-file secrets/.env up -d
 
+# --profile airflow: also stops the Airflow services when they run.
 down:
-	docker compose down
+	docker compose --profile airflow down
 
 serve: check-params
 	docker compose --env-file secrets/.env up -d api
@@ -153,13 +154,36 @@ rebuild-fresh: check-params
 	docker compose --env-file secrets/.env build --no-cache
 	docker compose --env-file secrets/.env up -d
 
+# --- Airflow (compose profile "airflow"; UI at http://localhost:8080) ---
+# airflow-init creates the metadata database and pools, then the scheduler,
+# API server and DAG processor start (`airflow standalone`). Each pipeline task
+# runs in its own container of the energy-app image (the api's image, built by
+# `make rebuild-api`), which needs the project's host path for its mounts.
+# Every DAG starts paused; enable them in the UI. Login: user admin, password
+# from `make airflow-password`.
+AIRFLOW_COMPOSE = HOST_PROJECT_DIR="$(CURDIR)" docker compose --profile airflow --env-file secrets/.env
+
+airflow-up: check-params
+	$(AIRFLOW_COMPOSE) up -d airflow
+
+airflow-down:
+	docker compose --profile airflow stop airflow docker-proxy
+	docker compose --profile airflow rm -f airflow airflow-init docker-proxy
+
+rebuild-airflow: check-params
+	$(AIRFLOW_COMPOSE) build airflow-init api
+	$(AIRFLOW_COMPOSE) up -d --force-recreate airflow
+
+airflow-password:
+	docker exec energy-airflow cat /opt/airflow/state/passwords.json
+
 # --- Testing and static analysis ---
 
 test:
 	pytest tests/ -v
 
 lint:
-	ruff check src/ tests/ scripts/
+	ruff check src/ tests/ scripts/ orchestration/
 	mypy
 
 # --- Dependency lock ---

@@ -1,0 +1,16 @@
+# Airflow, the scheduler of the pipeline (retrain, daily forecast, store fetches).
+#
+# Airflow only orchestrates. Every pipeline task runs in its own short-lived
+# container of the app image (energy-app, built from ./Dockerfile), started
+# through the Docker API by the docker provider that ships with this image.
+# This image holds no project code and no project dependencies.
+FROM apache/airflow:3.4.1-python3.14
+
+# Mount point of the airflow-state volume (the generated login password); a
+# new named volume takes over this directory's owner.
+USER root
+RUN mkdir -p /opt/airflow/state && chown airflow:root /opt/airflow/state
+USER airflow
+
+# Metadata-database helpers (AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD, airflow-init).
+COPY --chown=airflow:root orchestration/docker/ /opt/orchestration/

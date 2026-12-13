@@ -65,6 +65,8 @@ services:
 
   api:
     build: .
+    # Also the image of the Airflow task containers (one per pipeline task).
+    image: energy-app
     container_name: energy-api
     secrets:
       - entsoe_api_token
@@ -84,6 +86,113 @@ services:
       mlflow:
         condition: service_healthy
 
+  # --- Airflow (profile "airflow": `make airflow-up`; `make up` leaves it out) ---
+  # Airflow only orchestrates: each pipeline task runs in its own container of
+  # the energy-app image (the api's image), which gets the data mounts and the
+  # ENTSO-E secret; the airflow container gets neither. Models pass between
+  # those containers and the api through the MLflow registry.
+  #
+  # The metadata database `airflow` lives in the postgres service above. The
+  # pgdata volume already exists, so postgres init scripts never run again:
+  # airflow-init creates the database (idempotent), migrates it and sets the
+  # pools, then exits.
+  airflow-init:
+    profiles: [airflow]
+    build:
+      context: .
+      dockerfile: Dockerfile.airflow
+    image: energy-airflow
+    env_file:
+      - secrets/.env
+    secrets:
+      - postgres_password
+    environment: &airflow-env
+      # The URL is printed by a helper that reads the password secret, so the
+      # password never enters the environment.
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN_CMD: python /opt/orchestration/sql_conn.py airflow
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__CORE__LOAD_EXAMPLES: "False"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "True"
+      AIRFLOW__CORE__DEFAULT_TIMEZONE: Europe/Warsaw
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: admin:admin
+      AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/state/passwords.json
+      # The image's entrypoint would wait for the database before it exists.
+      CONNECTION_CHECK_MAX_COUNT: "0"
+    command:
+      - bash
+      - -c
+      - >-
+        python /opt/orchestration/init_db.py
+        && airflow db migrate
+        && airflow pools set store_writer 1 "Writers of the information store (one at a time)"
+        && airflow pools set training 1 "Model training (one model at a time)"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # The Docker API for the task containers. Only this service sees the socket;
+  # it passes the container, image and network endpoints (create, start, wait,
+  # logs, stop, remove) and refuses the rest (volumes, exec, swarm, ...).
+  # Whoever can create containers can still mount host paths, so this narrows
+  # the API, it is not a sandbox: the Airflow UI stays on localhost.
+  docker-proxy:
+    profiles: [airflow]
+    image: tecnativa/docker-socket-proxy:v0.4.2
+    container_name: energy-docker-proxy
+    environment:
+      CONTAINERS: 1
+      IMAGES: 1
+      NETWORKS: 1
+      POST: 1
+      ALLOW_START: 1
+      ALLOW_STOP: 1
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  airflow:
+    profiles: [airflow]
+    image: energy-airflow
+    container_name: energy-airflow
+    env_file:
+      - secrets/.env
+    secrets:
+      - postgres_password
+    environment:
+      <<: *airflow-env
+      DOCKER_HOST: tcp://docker-proxy:2375
+      # Bind sources of the task containers are resolved by the Docker daemon
+      # on the host, so the DAGs need the project's host path (set by the
+      # Makefile's airflow targets).
+      HOST_PROJECT_DIR: ${HOST_PROJECT_DIR:-}
+    command: standalone
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./orchestration/dags:/opt/airflow/dags
+      - airflow-logs:/opt/airflow/logs
+      - airflow-state:/opt/airflow/state
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+      docker-proxy:
+        condition: service_started
+      mlflow:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/api/v2/monitor/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+
 volumes:
   pgdata:
   mlartifacts:
+  airflow-logs:
+  airflow-state:
+
+# A fixed name, so the Airflow task containers (started outside compose) can
+# join it and reach mlflow:5000.
+networks:
+  default:
+    name: energy-forecast

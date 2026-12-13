@@ -1,0 +1,25 @@
+# Build context of every image (api, mlflow, airflow). The images COPY only
+# pyproject.toml, README.md, constraints.txt, src/, params.example.yaml and
+# orchestration/docker/; data, secrets and local environments never enter a
+# build context (compose mounts what the containers need at run time).
+.git/
+.venv/
+venv/
+data/
+secrets/
+logs/
+reports/
+models/
+mlruns/
+mlartifacts/
+notebooks/
+docs/
+configs/
+params.yaml
+**/__pycache__/
+**/*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
