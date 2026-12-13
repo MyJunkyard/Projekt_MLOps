@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 
 from src.config.models import PipelineConfig
+from src.ingestion.entsoe import MissingApiKeyError
 from src.ingestion.entsoe_frames import psr_frame
 from src.store import KIND_ACTUAL, KIND_FORECAST, InformationStore
 from src.store import fetch as store_fetch
@@ -255,6 +256,35 @@ class TestRunFetch:
             retry_pause_seconds=0,
         )
         assert summary.log["rows_written"].tolist() == [1]
+
+
+class TestMissingApiKey:
+    """No ENTSO-E key is a configuration error, not a failed group."""
+
+    def test_raised_after_every_group_is_logged(self, sample_config, tmp_path):
+        """Negative: not retried, the other group still stored, then raised."""
+        calls = []
+
+        def no_key(_window):
+            calls.append(1)
+            raise MissingApiKeyError("no key")
+
+        hours = pd.date_range("2026-12-08 05:00", periods=1, freq="h", tz="UTC")
+        store = InformationStore(tmp_path / "store")
+        groups = [
+            FetchGroup("prices", KIND_ACTUAL, "stub", no_key),
+            _stub_group(
+                "weather", KIND_FORECAST, pd.DataFrame({"timestamp": hours, "t": [1.0]})
+            ),
+        ]
+        with pytest.raises(MissingApiKeyError):
+            run_fetch(
+                sample_config, store, groups, clock=_clock(), retry_pause_seconds=0
+            )
+        assert calls == [1]
+        log = store.read_fetch_log().set_index("group")
+        assert log.loc["prices", "status"] == "error"
+        assert log.loc["weather", "rows_written"] == 1
 
 
 class _Flaky:

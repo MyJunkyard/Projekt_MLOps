@@ -171,7 +171,27 @@ def score_run_predictions(
     )
 
 
-def main(run_id: str | None = None) -> None:
+def _challenger_run_id(cfg: PipelineConfig) -> str:
+    """The run behind the challenger alias of the config's model type.
+
+    Raises:
+        ValueError: If the alias cannot be resolved (none yet, or the registry
+            is unreachable).
+    """
+    alias = cfg.mlflow.challenger_alias
+    model_type = cfg.model.model_type
+    run_id = get_model_run_id(cfg, model_type, alias=alias)
+    if run_id is None:
+        logger.error("no '%s' alias resolved on model %s", alias, model_type)
+        raise ValueError(
+            f"Model {model_type!r} has no resolvable {alias!r} alias — train a "
+            "model first (`make train`) and check that MLflow is reachable."
+        )
+    logger.info("Scoring the %s of %s: run %s", alias, model_type, run_id)
+    return run_id
+
+
+def main(run_id: str | None = None, challenger: bool = False) -> None:
     """Orchestrate evaluation: metrics, plots, and residual breakdown.
 
     Args:
@@ -182,6 +202,13 @@ def main(run_id: str | None = None) -> None:
             or one arm of EXP-022) can be scored via ``make evaluate RUN_ID=``.
             ``None`` (the default) scores the champion alias of the
             config's own model type (``model.model_type``).
+        challenger: Score the challenger alias (``mlflow.challenger_alias``)
+            of the config's own model type instead of the champion, i.e. the
+            model the last ``train`` registered. Ignored when ``run_id`` is
+            given.
+
+    Raises:
+        ValueError: If ``challenger`` is set and the alias cannot be resolved.
     """
     cfg = load_config()
     # Package-scope logger by explicit name (never `__name__`: under
@@ -190,6 +217,9 @@ def main(run_id: str | None = None) -> None:
     reports_dir = Path("reports")
 
     logger.info("Stage: evaluation")
+    if run_id is None and challenger:
+        run_id = _challenger_run_id(cfg)
+
     logger.info("Opening feature superset")
     df, schema = open_superset(cfg)
 

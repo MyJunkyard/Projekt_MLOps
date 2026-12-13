@@ -5,8 +5,9 @@ Usage: ``python -m src <command>`` with one of:
 - ``ingest``    — download/validate/save raw data (src.ingestion.main)
 - ``featurise`` — engineer features and save splits (src.features.main)
 - ``train``     — train model + baselines, log to MLflow (src.training.main)
-- ``evaluate``  — evaluate the champion model on the test split (or a
-                  specific run via --run-id) (src.evaluation.main)
+- ``evaluate``  — evaluate the champion model on the test split (or the
+                  challenger via --challenger, or a specific run via
+                  --run-id) (src.evaluation.main)
 - ``report``    — compare MLflow runs as a markdown table (src.evaluation.report)
 - ``promote``   — challenger → champion promotion gate (src.training.promote)
 - ``monitor``   — input-drift report for the champion (src.monitoring.main);
@@ -24,6 +25,10 @@ for every stage — e.g. an experiment config under ``configs/`` — without
 touching ``params.yaml``. It is exported as ``$ENERGY_FORECAST_CONFIG``,
 which ``config.load_config()`` and the provenance hashes resolve.
 
+Every command exits with :data:`CONFIG_EXIT_CODE` on a configuration error (a
+config that fails validation, or no ENTSO-E API key), which a scheduler must
+not retry.
+
 Pipeline order is expressed here (and in the Makefile), not in the
 directory tree.
 """
@@ -33,10 +38,13 @@ import os
 import sys
 from collections.abc import Callable
 
+from pydantic import ValidationError
+
 from src.config.loader import CONFIG_ENV_VAR
 from src.evaluation.main import main as evaluate_main
 from src.evaluation.report import main as report_main
 from src.features.main import main as featurise_main
+from src.ingestion.entsoe import MissingApiKeyError, redact_api_key
 from src.ingestion.main import main as ingest_main
 from src.monitoring.main import main as monitor_main
 from src.serving.forecast import main as forecast_main
@@ -80,10 +88,17 @@ def build_parser() -> argparse.ArgumentParser:
         "evaluate",
         help="Evaluate the champion model (or a given run) on the test split.",
     )
-    evaluate_parser.add_argument(
+    evaluate_target = evaluate_parser.add_mutually_exclusive_group()
+    evaluate_target.add_argument(
         "--run-id",
         default=None,
         help="Score this MLflow run on the test split instead of the champion.",
+    )
+    evaluate_target.add_argument(
+        "--challenger",
+        action="store_true",
+        help="Score the challenger of the config's model type (the model the "
+        "last train registered) instead of the champion.",
     )
 
     report_parser = subparsers.add_parser(
@@ -227,6 +242,10 @@ DRIFT_EXIT_CODE = 2
 #: Exit code of ``store fetch`` when a request group failed.
 FETCH_FAILED_EXIT_CODE = 4
 
+#: Exit code of any command on a configuration error (invalid config, no
+#: ENTSO-E API key): retrying cannot help.
+CONFIG_EXIT_CODE = 5
+
 
 COMMANDS: dict[str, Callable[[], object]] = {
     "featurise": featurise_main,
@@ -238,6 +257,29 @@ COMMANDS: dict[str, Callable[[], object]] = {
 }
 
 
+def is_config_error(exc: BaseException) -> bool:
+    """Whether ``exc``, or an exception it was raised from, is a config error.
+
+    Ingest wraps a missing API key in a ``RuntimeError``, so the whole
+    ``__cause__`` / ``__context__`` chain is searched.
+
+    Args:
+        exc: The exception a command raised.
+
+    Returns:
+        True for a :class:`MissingApiKeyError` or a pydantic
+        ``ValidationError`` anywhere in the chain.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, (MissingApiKeyError, ValidationError)):
+            return True
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return False
+
+
 def main(argv: list[str] | None = None) -> None:
     """Parse the command line and dispatch to the selected stage's entry point.
 
@@ -246,7 +288,8 @@ def main(argv: list[str] | None = None) -> None:
     stages keep their zero-arg signatures. ``monitor`` exits with
     :data:`DRIFT_EXIT_CODE` when its result failed, ``store fetch`` with
     :data:`FETCH_FAILED_EXIT_CODE` when a request group failed, ``forecast``
-    with :data:`FORECAST_INPUTS_EXIT_CODE` when its inputs are incomplete.
+    with :data:`FORECAST_INPUTS_EXIT_CODE` when its inputs are incomplete. Every
+    command exits with :data:`CONFIG_EXIT_CODE` on a configuration error.
 
     Args:
         argv: Arguments to parse (default: ``sys.argv[1:]``).
@@ -257,10 +300,22 @@ def main(argv: list[str] | None = None) -> None:
         if not os.path.isfile(args.config):
             parser.error(f"--config file not found: {args.config}")
         os.environ[CONFIG_ENV_VAR] = args.config
+    try:
+        _dispatch(args)
+    except Exception as exc:
+        if not is_config_error(exc):
+            raise
+        message = redact_api_key(f"{type(exc).__name__}: {exc}")
+        sys.stderr.write(f"configuration error: {message}\n")
+        sys.exit(CONFIG_EXIT_CODE)
+
+
+def _dispatch(args: argparse.Namespace) -> None:
+    """Run the parsed command (see :func:`main` for the exit codes)."""
     if args.command == "ingest":
         ingest_main(full_refresh=args.full_refresh)
     elif args.command == "evaluate":
-        evaluate_main(run_id=args.run_id)
+        evaluate_main(run_id=args.run_id, challenger=args.challenger)
     elif args.command == "promote":
         promote_main(model_type=args.model_type, dry_run=args.dry_run)
     elif args.command == "monitor":

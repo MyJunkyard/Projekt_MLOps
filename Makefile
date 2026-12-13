@@ -54,6 +54,7 @@ RUN_ID ?=
 SERIES ?=
 EXP_ID ?=
 MODEL_TYPE ?=
+CHALLENGER ?=
 DRY_RUN ?=
 
 # Preflight: fail `make ingest` early with an actionable message when no
@@ -82,8 +83,10 @@ featurise: check-config
 train: check-config
 	python -m src --config $(CONFIG) train
 
+# CHALLENGER=1 scores the challenger alias (the model the last train
+# registered) instead of the champion; RUN_ID scores one run.
 evaluate: check-config
-	python -m src --config $(CONFIG) evaluate $(if $(RUN_ID),--run-id $(RUN_ID))
+	python -m src --config $(CONFIG) evaluate $(if $(RUN_ID),--run-id $(RUN_ID)) $(if $(CHALLENGER),--challenger)
 
 # Challenger -> champion gate (src/training/promote.py). MODEL_TYPE picks the
 # registered model (default serving.default_model_type); DRY_RUN=1 only

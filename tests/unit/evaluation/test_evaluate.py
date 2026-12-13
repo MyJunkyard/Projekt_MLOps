@@ -337,6 +337,17 @@ class TestGetModelRunId:
         )
 
     @mock.patch("src.evaluation.reporting.mlflow")
+    def test_other_alias(self, mock_mlflow, sample_config):
+        """Positive: an explicit alias replaces serving.model_alias."""
+        mock_client = mock_mlflow.MlflowClient.return_value
+        mock_client.get_model_version_by_alias.return_value.run_id = "chal-1"
+
+        assert get_model_run_id(sample_config, "lstm", alias="challenger") == "chal-1"
+        mock_client.get_model_version_by_alias.assert_called_once_with(
+            "lstm", "challenger"
+        )
+
+    @mock.patch("src.evaluation.reporting.mlflow")
     def test_returns_none_on_registry_error(self, mock_mlflow, sample_config):
         """Negative: registry failure returns None instead of raising."""
         client = mock_mlflow.MlflowClient.return_value
@@ -367,6 +378,61 @@ class TestEvaluateDefaultRun:
         ):
             evaluate_main.main()
         resolve.assert_called_once_with(sample_config, "lstm")
+
+
+class TestEvaluateChallenger:
+    """``evaluate --challenger`` scores the challenger of the config's type."""
+
+    def test_resolves_the_challenger_of_the_configured_type(self, sample_config):
+        """Positive: the lstm config resolves the lstm challenger alias."""
+        from src.evaluation import main as evaluate_main
+
+        sample_config.model.model_type = "lstm"
+        with (
+            mock.patch.object(evaluate_main, "load_config", return_value=sample_config),
+            mock.patch.object(evaluate_main, "setup_logging"),
+            mock.patch.object(
+                evaluate_main, "get_model_run_id", return_value="chal-1"
+            ) as resolve,
+            mock.patch.object(
+                evaluate_main, "open_superset", side_effect=RuntimeError("stop")
+            ),
+            pytest.raises(RuntimeError, match="stop"),
+        ):
+            evaluate_main.main(challenger=True)
+        resolve.assert_called_once_with(
+            sample_config, "lstm", alias=sample_config.mlflow.challenger_alias
+        )
+
+    def test_missing_challenger_fails_naming_train(self, sample_config):
+        """Negative: no alias -> error naming `make train`, superset untouched."""
+        from src.evaluation import main as evaluate_main
+
+        with (
+            mock.patch.object(evaluate_main, "load_config", return_value=sample_config),
+            mock.patch.object(evaluate_main, "setup_logging"),
+            mock.patch.object(evaluate_main, "get_model_run_id", return_value=None),
+            mock.patch.object(evaluate_main, "open_superset") as superset,
+            pytest.raises(ValueError, match="make train"),
+        ):
+            evaluate_main.main(challenger=True)
+        superset.assert_not_called()
+
+    def test_run_id_wins_over_challenger(self, sample_config):
+        """Positive: an explicit run id is not re-resolved."""
+        from src.evaluation import main as evaluate_main
+
+        with (
+            mock.patch.object(evaluate_main, "load_config", return_value=sample_config),
+            mock.patch.object(evaluate_main, "setup_logging"),
+            mock.patch.object(evaluate_main, "get_model_run_id") as resolve,
+            mock.patch.object(
+                evaluate_main, "open_superset", side_effect=RuntimeError("stop")
+            ),
+            pytest.raises(RuntimeError, match="stop"),
+        ):
+            evaluate_main.main(run_id="r1", challenger=True)
+        resolve.assert_not_called()
 
 
 class TestLogEvaluationResults:

@@ -205,20 +205,27 @@ def _split_from_logged_config(data: DataConfig, run_id: str) -> DataConfig | Non
     return data.model_copy(update={"split": split, **boundaries})
 
 
-def get_model_run_id(cfg: PipelineConfig, model_type: str | None = None) -> str | None:
-    """Resolve the MLflow run ID that produced the champion model version.
+def get_model_run_id(
+    cfg: PipelineConfig,
+    model_type: str | None = None,
+    alias: str | None = None,
+) -> str | None:
+    """Resolve the MLflow run ID that produced an aliased model version.
 
-    Uses the model alias from ``serving.model_alias`` to look up the
-    registered version and returns the run that created it, so evaluation
-    results can be attached to the model's own run page. This is the *single*
-    alias→run_id resolver; callers that already hold a run id (an explicit
-    ``run_id`` override) pass it through directly instead of calling here.
+    Looks up the registered version behind the alias (``serving.model_alias``,
+    the champion, by default) and returns the run that created it, so
+    evaluation results can be attached to the model's own run page. This is
+    the *single* alias→run_id resolver; callers that already hold a run id
+    (an explicit ``run_id`` override) pass it through directly instead of
+    calling here.
 
     Args:
-        cfg: The validated ``PipelineConfig`` (uses ``mlflow`` and.
-        model_type: Optional model type (short key, doubles as registered-model.
-            name). Defaults to ``serving.default_model_type``.
+        cfg: The validated ``PipelineConfig`` (uses the ``mlflow`` and
             ``serving`` sections).
+        model_type: Optional model type (short key, doubles as the
+            registered-model name). Defaults to ``serving.default_model_type``.
+        alias: Optional registry alias, e.g. ``mlflow.challenger_alias``.
+            Defaults to ``serving.model_alias``.
 
     Returns:
         The training run ID, or None if it cannot be resolved (e.g. the
@@ -229,7 +236,7 @@ def get_model_run_id(cfg: PipelineConfig, model_type: str | None = None) -> str 
         client = mlflow.MlflowClient()
         name = model_type or cfg.serving.default_model_type
         version = client.get_model_version_by_alias(
-            name, cfg.serving.model_alias
+            name, alias or cfg.serving.model_alias
         )
         return version.run_id
     except Exception as e:

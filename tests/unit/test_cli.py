@@ -190,3 +190,89 @@ class TestForecastCommand:
             with pytest.raises(SystemExit):
                 cli.main(["forecast", "--inputs", "guess"])
         forecast.assert_not_called()
+
+
+class TestEvaluateChallenger:
+    """``python -m src evaluate --challenger``."""
+
+    def test_challenger_flag_reaches_evaluate(self):
+        """Positive: --challenger scores the challenger alias."""
+        with patch.object(cli, "evaluate_main") as evaluate:
+            cli.main(["evaluate", "--challenger"])
+        evaluate.assert_called_once_with(run_id=None, challenger=True)
+
+    def test_challenger_and_run_id_are_exclusive(self):
+        """Negative: one target only; nothing runs."""
+        with patch.object(cli, "evaluate_main") as evaluate:
+            with pytest.raises(SystemExit) as exit_info:
+                cli.main(["evaluate", "--challenger", "--run-id", "r1"])
+        assert exit_info.value.code == 2
+        evaluate.assert_not_called()
+
+
+def _validation_error() -> Exception:
+    """A real pydantic ValidationError from the config schema."""
+    from pydantic import ValidationError
+
+    from src.config.models import SplitConfig
+
+    try:
+        SplitConfig.model_validate({"mode": "sometimes"})
+    except ValidationError as exc:
+        return exc
+    raise AssertionError("SplitConfig accepted an invalid mode")
+
+
+class TestConfigExitCode:
+    """Configuration errors exit with CONFIG_EXIT_CODE (never retried)."""
+
+    def test_missing_api_key_exits_with_code_5(self, capsys):
+        """Negative: no ENTSO-E key -> configuration exit code."""
+        error = cli.MissingApiKeyError("no key")
+        with patch.object(cli, "forecast_main", side_effect=error):
+            with pytest.raises(SystemExit) as exit_info:
+                cli.main(["forecast"])
+        assert exit_info.value.code == cli.CONFIG_EXIT_CODE == 5
+        assert "MissingApiKeyError" in capsys.readouterr().err
+
+    def test_wrapped_missing_key_is_found_in_the_chain(self):
+        """Negative: ingest's RuntimeError raised from the key error -> code 5."""
+
+        def ingest(full_refresh):
+            try:
+                raise cli.MissingApiKeyError("no key")
+            except cli.MissingApiKeyError as exc:
+                raise RuntimeError("ENTSO-E download unavailable") from exc
+
+        with patch.object(cli, "ingest_main", side_effect=ingest):
+            with pytest.raises(SystemExit) as exit_info:
+                cli.main(["ingest"])
+        assert exit_info.value.code == cli.CONFIG_EXIT_CODE
+
+    def test_invalid_config_exits_with_code_5(self):
+        """Negative: a config that fails validation -> code 5."""
+        with patch.dict(cli.COMMANDS, {"train": _raise(_validation_error())}):
+            with pytest.raises(SystemExit) as exit_info:
+                cli.main(["train"])
+        assert exit_info.value.code == cli.CONFIG_EXIT_CODE
+
+    def test_other_errors_propagate(self):
+        """Positive: anything else keeps its traceback (exit 1, retryable)."""
+        with patch.dict(cli.COMMANDS, {"train": _raise(RuntimeError("599"))}):
+            with pytest.raises(RuntimeError, match="599"):
+                cli.main(["train"])
+
+    def test_is_config_error_survives_a_cycle(self):
+        """Positive: a self-referencing chain terminates."""
+        exc = RuntimeError("loop")
+        exc.__context__ = exc
+        assert not cli.is_config_error(exc)
+
+
+def _raise(exc: Exception):
+    """A zero-argument command that raises ``exc``."""
+
+    def command():
+        raise exc
+
+    return command

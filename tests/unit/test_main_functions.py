@@ -581,7 +581,7 @@ class TestCliDispatch:
         with mock.patch.object(cli, "evaluate_main") as mock_eval:
             with mock.patch("sys.argv", ["src", "evaluate", "--run-id", "abc123"]):
                 cli.main()
-        mock_eval.assert_called_once_with(run_id="abc123")
+        mock_eval.assert_called_once_with(run_id="abc123", challenger=False)
 
     def test_evaluate_default_run_id_none(self):
         """Positive: bare `evaluate` passes run_id=None (champion alias)."""
@@ -590,7 +590,7 @@ class TestCliDispatch:
         with mock.patch.object(cli, "evaluate_main") as mock_eval:
             with mock.patch("sys.argv", ["src", "evaluate"]):
                 cli.main()
-        mock_eval.assert_called_once_with(run_id=None)
+        mock_eval.assert_called_once_with(run_id=None, challenger=False)
 
     def test_report_dispatches_to_report_main(self):
         """Positive: `report --series B` reaches report.main with the flag."""
