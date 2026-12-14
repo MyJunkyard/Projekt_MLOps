@@ -64,7 +64,11 @@ services:
       start_period: 15s
 
   api:
-    build: .
+    build:
+      context: .
+      args:
+        # Set by the Makefile (git rev-parse HEAD); see Dockerfile.
+        GIT_COMMIT: ${GIT_COMMIT:-unknown}
     # Also the image of the Airflow task containers (one per pipeline task).
     image: energy-app
     container_name: energy-api

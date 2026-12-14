@@ -231,17 +231,25 @@ class TestGetGitCommitHash:
         assert len(result) > 0
 
     @mock.patch("src.common.hashing.subprocess.run", side_effect=FileNotFoundError)
-    def test_returns_unknown_when_not_git(self, mock_run):
+    def test_returns_unknown_when_not_git(self, mock_run, monkeypatch):
         """Negative: returns 'unknown' when git is unavailable."""
+        monkeypatch.delenv("GIT_COMMIT", raising=False)
         assert get_git_commit_hash() == "unknown"
 
     @mock.patch(
         "src.common.hashing.subprocess.run",
         side_effect=subprocess.CalledProcessError(1, "git"),
     )
-    def test_returns_unknown_on_error(self, mock_run):
+    def test_returns_unknown_on_error(self, mock_run, monkeypatch):
         """Negative: returns 'unknown' when git command fails."""
+        monkeypatch.delenv("GIT_COMMIT", raising=False)
         assert get_git_commit_hash() == "unknown"
+
+    @mock.patch("src.common.hashing.subprocess.run", side_effect=FileNotFoundError)
+    def test_image_commit_without_git(self, mock_run, monkeypatch):
+        """Positive: in a container without git, the image's build commit."""
+        monkeypatch.setenv("GIT_COMMIT", "abc123")
+        assert get_git_commit_hash() == "abc123"
 
 
 class TestComputeParamsHash:

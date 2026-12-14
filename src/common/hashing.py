@@ -6,10 +6,15 @@ not training logic. They live in ``common`` so every stage (including
 """
 
 import hashlib
+import os
 import subprocess
 from pathlib import Path
 
 from src.config.loader import get_active_config_path
+
+#: Environment variable with the commit an image was built from (the app
+#: image sets it; containers have no ``.git``).
+GIT_COMMIT_ENV_VAR = "GIT_COMMIT"
 
 
 def compute_params_hash(config_path: str | None = None) -> str:
@@ -57,8 +62,9 @@ def get_git_commit_hash() -> str:
     function.
 
     Returns:
-        The ``HEAD`` commit hash, or ``"unknown"`` outside a git repo or
-        when git is not installed.
+        The ``HEAD`` commit hash. Outside a git repo or without git, the
+        commit in ``$GIT_COMMIT`` (the image's build commit), else
+        ``"unknown"``.
     """
     try:
         result = subprocess.run(
@@ -69,4 +75,4 @@ def get_git_commit_hash() -> str:
         )
         return result.stdout.strip()
     except (subprocess.CalledProcessError, FileNotFoundError):
-        return "unknown"
+        return os.environ.get(GIT_COMMIT_ENV_VAR, "").strip() or "unknown"

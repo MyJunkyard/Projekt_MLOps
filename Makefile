@@ -131,6 +131,10 @@ report-dm: check-config
 
 # --- Docker management ---
 
+# The commit the app image is built from (its runs' git_commit tag; the
+# containers have no .git). Exported, so compose passes it as a build arg.
+export GIT_COMMIT ?= $(shell git rev-parse HEAD 2>/dev/null)
+
 up: check-params
 	docker compose --env-file secrets/.env up -d
 

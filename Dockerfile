@@ -25,6 +25,12 @@ RUN pip install --no-cache-dir ".${EXTRAS:+[$EXTRAS]}"         -c constraints.tx
 # the local params.yaml over it, so the image carries no local values.
 COPY params.example.yaml params.yaml
 
+# The commit this image was built from (Make passes `git rev-parse HEAD`):
+# containers have no .git, so runs record it from here (git_commit tag).
+# Declared after the install so a new commit does not invalidate that layer.
+ARG GIT_COMMIT=unknown
+ENV GIT_COMMIT=${GIT_COMMIT}
+
 # Expose FastAPI port
 EXPOSE 8000
 
