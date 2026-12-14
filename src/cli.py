@@ -26,8 +26,8 @@ touching ``params.yaml``. It is exported as ``$ENERGY_FORECAST_CONFIG``,
 which ``config.load_config()`` and the provenance hashes resolve.
 
 Every command exits with :data:`CONFIG_EXIT_CODE` on a configuration error (a
-config that fails validation, or no ENTSO-E API key), which a scheduler must
-not retry.
+config that fails validation, an invalid bidding zone, or no usable ENTSO-E
+API key), which a scheduler must not retry.
 
 Pipeline order is expressed here (and in the Makefile), not in the
 directory tree.
@@ -44,7 +44,12 @@ from src.config.loader import CONFIG_ENV_VAR
 from src.evaluation.main import main as evaluate_main
 from src.evaluation.report import main as report_main
 from src.features.main import main as featurise_main
-from src.ingestion.entsoe import MissingApiKeyError, redact_api_key
+from src.ingestion.entsoe import (
+    ApiKeyConfigError,
+    InvalidBiddingZoneError,
+    MissingApiKeyError,
+    redact_api_key,
+)
 from src.ingestion.main import main as ingest_main
 from src.monitoring.main import main as monitor_main
 from src.serving.forecast import main as forecast_main
@@ -242,8 +247,8 @@ DRIFT_EXIT_CODE = 2
 #: Exit code of ``store fetch`` when a request group failed.
 FETCH_FAILED_EXIT_CODE = 4
 
-#: Exit code of any command on a configuration error (invalid config, no
-#: ENTSO-E API key): retrying cannot help.
+#: Exit code of any command on a configuration error (invalid config, no or a
+#: misconfigured ENTSO-E API key): retrying cannot help.
 CONFIG_EXIT_CODE = 5
 
 
@@ -257,6 +262,15 @@ COMMANDS: dict[str, Callable[[], object]] = {
 }
 
 
+#: Exceptions that mean the configuration is wrong (see :func:`is_config_error`).
+_CONFIG_ERRORS = (
+    MissingApiKeyError,
+    ApiKeyConfigError,
+    InvalidBiddingZoneError,
+    ValidationError,
+)
+
+
 def is_config_error(exc: BaseException) -> bool:
     """Whether ``exc``, or an exception it was raised from, is a config error.
 
@@ -267,13 +281,13 @@ def is_config_error(exc: BaseException) -> bool:
         exc: The exception a command raised.
 
     Returns:
-        True for a :class:`MissingApiKeyError` or a pydantic
-        ``ValidationError`` anywhere in the chain.
+        True for a missing or misconfigured ENTSO-E key, an invalid bidding
+        zone or a pydantic ``ValidationError`` anywhere in the chain.
     """
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
-        if isinstance(current, (MissingApiKeyError, ValidationError)):
+        if isinstance(current, _CONFIG_ERRORS):
             return True
         seen.add(id(current))
         current = current.__cause__ or current.__context__

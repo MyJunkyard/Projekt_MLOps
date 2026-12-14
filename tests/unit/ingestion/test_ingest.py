@@ -17,6 +17,7 @@ import pytest
 
 from src.config.models import DataConfig, EntsoeConfig, PipelineConfig
 from src.ingestion.entsoe import (
+    ApiKeyConfigError,
     InvalidBiddingZoneError,
     MissingApiKeyError,
     _read_api_key,
@@ -519,7 +520,7 @@ class TestDownloadEntsoeData:
         with (
             mock.patch.dict("os.environ", env, clear=False),
             caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe"),
-            pytest.raises(ValueError, match="exactly one"),
+            pytest.raises(ApiKeyConfigError, match="exactly one"),
         ):
             _read_api_key()
         assert "Both ENTSOE_API_KEY" in caplog.text
@@ -533,13 +534,16 @@ class TestDownloadEntsoeData:
             assert _read_api_key() == "file-key"
 
     def test_read_api_key_unreadable_secret_file(self, tmp_path):
-        """Negative: unreadable secret file raises ValueError (never silent)."""
+        """Negative: an unreadable secret file is a key setup error (never silent)."""
         env = {"ENTSOE_API_TOKEN_FILE": str(tmp_path / "missing-token.txt")}
         with (
             mock.patch.dict("os.environ", env, clear=True),
-            pytest.raises(ValueError, match="Unable to read ENTSOE secret file"),
+            pytest.raises(
+                ApiKeyConfigError, match="Unable to read ENTSOE secret file"
+            ) as info,
         ):
             _read_api_key()
+        assert not isinstance(info.value, MissingApiKeyError)
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
     @mock.patch("src.ingestion.entsoe.EntsoeClient")

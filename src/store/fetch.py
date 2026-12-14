@@ -58,6 +58,7 @@ from src.features.lookback import required_history_hours, weather_history_hours
 from src.ingestion.cross_border import download_flow_direction
 from src.ingestion.entsoe import (
     PRICE_COLUMN,
+    ApiKeyConfigError,
     MissingApiKeyError,
     download_entsoe_data,
     download_generation_psr,
@@ -452,20 +453,22 @@ def _fetch_group(
 ) -> tuple[pd.DataFrame, int, pd.Timestamp]:
     """Download and store one group, retrying a failed download.
 
-    A missing API key is not retried: another try cannot succeed.
+    A missing or misconfigured API key is not retried: another try cannot
+    succeed.
 
     Returns:
         ``(records, rows written, knowledge time)``.
 
     Raises:
         MissingApiKeyError: At once, when no ENTSO-E key is configured.
+        ApiKeyConfigError: At once, when the key sources are misconfigured.
         Exception: The last download error after ``attempts`` tries.
     """
     for attempt in range(1, max(attempts, 1) + 1):
         try:
             frame = group.download(window)
             break
-        except MissingApiKeyError:
+        except (MissingApiKeyError, ApiKeyConfigError):
             raise
         except Exception as exc:  # noqa: BLE001 - retried, then re-raised
             if attempt >= attempts:
@@ -500,8 +503,9 @@ def run_fetch(
     The ``knowledge_time`` of a group's records is the clock reading right
     after its download returned. A failing group is retried (ENTSO-E answers
     transient 5xx, e.g. 599, every few runs); its last error is logged.
-    A missing ENTSO-E key is a configuration error, not a failed group: every
-    group is still tried and logged, then the error is raised.
+    A missing or misconfigured ENTSO-E key is a configuration error, not a
+    failed group: every group is still tried and logged, then the error is
+    raised.
 
     Args:
         cfg: Pipeline config.
@@ -519,6 +523,7 @@ def run_fetch(
     Raises:
         MissingApiKeyError: When no ENTSO-E key is configured (after the fetch
             log is written).
+        ApiKeyConfigError: When the key sources are misconfigured (likewise).
     """
     fetch_time = as_utc(clock())
     window = fetch_window(cfg, fetch_time, days, context_hours)
@@ -532,15 +537,15 @@ def run_fetch(
         window.weather_forecast_days,
     )
     entries = []
-    missing_key: MissingApiKeyError | None = None
+    key_error: MissingApiKeyError | ApiKeyConfigError | None = None
     for group in groups:
         try:
             records, written, knowledge_time = _fetch_group(
                 group, window, store, clock, attempts, retry_pause_seconds
             )
         except Exception as exc:  # noqa: BLE001 - one group must not stop the rest
-            if isinstance(exc, MissingApiKeyError):
-                missing_key = exc
+            if isinstance(exc, (MissingApiKeyError, ApiKeyConfigError)):
+                key_error = exc
             message = redact_api_key(f"{type(exc).__name__}: {exc}")
             logger.error("store fetch %s failed: %s", group.name, message)
             entries.append(_log_entry(fetch_time, group, status="error", error=message))
@@ -565,7 +570,7 @@ def run_fetch(
         )
     log = pd.DataFrame(entries, columns=FETCH_LOG_COLUMNS)
     store.log_fetch(log)
-    if missing_key is not None:
-        logger.error("store fetch needs an ENTSO-E API key: %s", missing_key)
-        raise missing_key
+    if key_error is not None:
+        logger.error("store fetch needs a usable ENTSO-E API key: %s", key_error)
+        raise key_error
     return FetchSummary(window=window, log=log)

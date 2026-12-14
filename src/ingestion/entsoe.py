@@ -126,7 +126,17 @@ class MissingApiKeyError(ValueError):
     Single key source per runtime (no dual lookup): Docker Compose sets
     ``ENTSOE_API_TOKEN_FILE`` and the key is read from that secret file;
     local runs set ``ENTSOE_API_KEY`` and the key is read from the env
-    var. Setting both at once is a configuration error and raises.
+    var. Setting both at once is a configuration error and raises
+    :class:`ApiKeyConfigError`.
+    """
+
+
+class ApiKeyConfigError(ValueError):
+    """The ENTSO-E key sources are misconfigured.
+
+    Both ``ENTSOE_API_KEY`` and ``ENTSOE_API_TOKEN_FILE`` are set, or the
+    secret file cannot be read. Unlike :class:`MissingApiKeyError` it never
+    triggers the synthetic-data fallback: a broken secret mount must fail.
     """
 
 
@@ -145,7 +155,7 @@ def _read_api_key() -> str:
         ``ENTSOE_API_KEY`` nor ``ENTSOE_API_TOKEN_FILE`` yields one.
 
     Raises:
-        ValueError: If both sources are set at once, or if
+        ApiKeyConfigError: If both sources are set at once, or if
             ``ENTSOE_API_TOKEN_FILE`` points to an unreadable file.
     """
     env_key = os.environ.get("ENTSOE_API_KEY", "").strip()
@@ -155,7 +165,7 @@ def _read_api_key() -> str:
             "Both ENTSOE_API_KEY and ENTSOE_API_TOKEN_FILE are set; "
             "configure exactly one key source"
         )
-        raise ValueError(
+        raise ApiKeyConfigError(
             "Both ENTSOE_API_KEY and ENTSOE_API_TOKEN_FILE are set — "
             "configure exactly one ENTSO-E API key source."
         )
@@ -164,7 +174,7 @@ def _read_api_key() -> str:
             api_key = Path(secret_path).read_text(encoding="utf-8").strip()
         except OSError as exc:
             logger.error("Unable to read ENTSOE secret file: %s", secret_path)
-            raise ValueError(
+            raise ApiKeyConfigError(
                 f"Unable to read ENTSOE secret file: {secret_path}"
             ) from exc
         if api_key:

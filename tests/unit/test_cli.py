@@ -249,6 +249,20 @@ class TestConfigExitCode:
                 cli.main(["ingest"])
         assert exit_info.value.code == cli.CONFIG_EXIT_CODE
 
+    @pytest.mark.parametrize(
+        "error",
+        [
+            cli.ApiKeyConfigError("Unable to read ENTSOE secret file: /x"),
+            cli.InvalidBiddingZoneError("PSE"),
+        ],
+    )
+    def test_key_setup_and_zone_errors_exit_with_code_5(self, error):
+        """Negative: a broken key source or an invalid zone -> code 5."""
+        with patch.object(cli, "forecast_main", side_effect=error):
+            with pytest.raises(SystemExit) as exit_info:
+                cli.main(["forecast"])
+        assert exit_info.value.code == cli.CONFIG_EXIT_CODE
+
     def test_invalid_config_exits_with_code_5(self):
         """Negative: a config that fails validation -> code 5."""
         with patch.dict(cli.COMMANDS, {"train": _raise(_validation_error())}):

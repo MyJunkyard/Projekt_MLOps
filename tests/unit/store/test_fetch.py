@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from src.config.models import PipelineConfig
-from src.ingestion.entsoe import MissingApiKeyError
+from src.ingestion.entsoe import ApiKeyConfigError, MissingApiKeyError
 from src.ingestion.entsoe_frames import psr_frame
 from src.store import KIND_ACTUAL, KIND_FORECAST, InformationStore
 from src.store import fetch as store_fetch
@@ -259,15 +259,16 @@ class TestRunFetch:
 
 
 class TestMissingApiKey:
-    """No ENTSO-E key is a configuration error, not a failed group."""
+    """A missing or misconfigured key is a configuration error, not a failed group."""
 
-    def test_raised_after_every_group_is_logged(self, sample_config, tmp_path):
+    @pytest.mark.parametrize("error", [MissingApiKeyError, ApiKeyConfigError])
+    def test_raised_after_every_group_is_logged(self, sample_config, tmp_path, error):
         """Negative: not retried, the other group still stored, then raised."""
         calls = []
 
         def no_key(_window):
             calls.append(1)
-            raise MissingApiKeyError("no key")
+            raise error("no key")
 
         hours = pd.date_range("2026-12-08 05:00", periods=1, freq="h", tz="UTC")
         store = InformationStore(tmp_path / "store")
@@ -277,7 +278,7 @@ class TestMissingApiKey:
                 "weather", KIND_FORECAST, pd.DataFrame({"timestamp": hours, "t": [1.0]})
             ),
         ]
-        with pytest.raises(MissingApiKeyError):
+        with pytest.raises(error):
             run_fetch(
                 sample_config, store, groups, clock=_clock(), retry_pause_seconds=0
             )
