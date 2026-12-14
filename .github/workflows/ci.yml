@@ -66,13 +66,15 @@ jobs:
           echo "ci-stub" > secrets/entsoe_api_token.txt
           make init
 
+      # --profile airflow: the Airflow services are validated too.
       - name: Validate docker-compose.yml
-        run: docker compose --env-file secrets/.env config -q
+        run: docker compose --profile airflow --env-file secrets/.env config -q
 
       - name: Build the MLflow image
         run: docker build -f Dockerfile.mlflow -t energy-mlflow:ci .
 
       # The default image serves every model type (EXTRAS=models,deep).
+      # Also the image of the Airflow task containers (energy-app in compose).
       - name: Build the API image (default extras)
         run: docker build -t energy-api:ci .
 
@@ -97,4 +99,23 @@ jobs:
       - name: Image sizes
         run: docker images energy-api
 
-      # TODO: Stage 5 - build the Airflow image (WS6) once it exists.
+      # Airflow only orchestrates: its image holds no project code.
+      - name: Build the Airflow image
+        run: docker build -f Dockerfile.airflow -t energy-airflow:ci .
+
+      # The DAG tests need Airflow and its docker provider, so they run inside
+      # the Airflow image (the main job skips them). --noconftest: the repo
+      # conftest imports the project, which the image does not have. The
+      # checkout is mounted read-only; nothing is written into it.
+      - name: DAG tests in the Airflow image
+        run: >
+          docker run --rm --entrypoint bash
+          -v "$PWD:/opt/app:ro" -w /opt/app
+          -e PYTHONDONTWRITEBYTECODE=1
+          -e AIRFLOW__CORE__LOAD_EXAMPLES=False
+          energy-airflow:ci -c
+          "pip install --quiet pytest==9.2.0
+          && python -m pytest --noconftest -p no:cacheprovider tests/orchestration -m airflow"
+
+      - name: Airflow image size
+        run: docker images energy-airflow
