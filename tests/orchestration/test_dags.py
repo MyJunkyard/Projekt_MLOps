@@ -102,7 +102,7 @@ class TestCliTasks:
             for task in _cli_tasks(dagbag.dags[dag_id]):
                 assert task.image == "energy-app"
                 assert task.network_mode == "energy-forecast"
-                assert task.auto_remove == "success"
+                assert task.auto_remove == "never"
                 assert task.execution_timeout is not None
                 sources = {m["Source"] for m in task.mounts}
                 assert f"{HOST_DIR}/data" in sources
@@ -281,6 +281,16 @@ class TestCliOperator:
         with pytest.raises(AirflowException):
             self._run_failing(operator, 3, client)
         client.remove_container.assert_called_once_with("abc", force=True)
+
+    def test_successful_container_removed(self, operator):
+        """Positive: the operator removes the container after a success too."""
+        client = MagicMock()
+        operator.container = {"Id": "abc"}
+        parent, docker_client = self._patched(client, return_value=None)
+        with parent, docker_client:
+            operator.execute({})
+        client.remove_container.assert_called_once_with("abc", force=True)
+        client.inspect_container.assert_not_called()
 
     def test_interrupted_container_removed(self, operator):
         """Edge: a timeout while the container runs removes the container."""

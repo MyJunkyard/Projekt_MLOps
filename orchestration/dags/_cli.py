@@ -121,7 +121,10 @@ class CliOperator(DockerOperator):
 
     The container's output goes to the task log. A non-zero exit fails the
     task; :func:`_exit_codes.retry_decision` decides whether Airflow retries
-    it. Containers are removed after the run, also after a failure or a kill.
+    it. The operator removes the container itself after every run, failed,
+    timed out or killed included. Create it with ``auto_remove="never"``:
+    the provider's ``"success"`` also removes a failed container before its
+    exit code can be read.
     """
 
     def execute(self, context: Any) -> None:
@@ -131,27 +134,23 @@ class CliOperator(DockerOperator):
         try:
             super().execute(context)
         except DockerContainerFailedException as exc:
-            exit_code = self._exit_code_and_remove()
+            exit_code = self._exit_code()
             outcome = f"`{' '.join(self.command)}`: {describe_exit(exit_code)}"
             if retry_decision(exit_code) == "fail":
                 raise AirflowFailException(f"{outcome}; not retried") from exc
             raise AirflowException(outcome) from exc
-        except BaseException:
-            # Timeout or any other interruption: the container must not run on.
+        finally:
             if self.container is not None:
                 self._remove_container()
-            raise
 
     def on_kill(self) -> None:
         super().on_kill()
         if self.container is not None:
             self._remove_container()
 
-    def _exit_code_and_remove(self) -> int:
-        """Read the failed container's exit code, then remove the container."""
-        container_id = self.container["Id"]
-        state = self.cli.inspect_container(container_id)["State"]
-        self._remove_container()
+    def _exit_code(self) -> int:
+        """The exit code of the task's (stopped) container."""
+        state = self.cli.inspect_container(self.container["Id"])["State"]
         return int(state["ExitCode"])
 
     def _remove_container(self) -> None:
@@ -196,7 +195,7 @@ def cli_task(
         environment=dict(TASK_ENVIRONMENT),
         mounts=task_mounts(host_project_dir()),
         network_mode=NETWORK,
-        auto_remove="success",
+        auto_remove="never",
         mount_tmp_dir=False,
         do_xcom_push=False,
         labels={"energy-forecast.task": task_id},
