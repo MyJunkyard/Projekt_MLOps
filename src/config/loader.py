@@ -11,6 +11,10 @@ variable (set by ``python -m src --config PATH`` and by
 ``scripts/run_experiment.py``), then ``params.yaml`` in the working
 directory. Every stage and every provenance hash goes through it, so an
 experiment config never has to be copied over ``params.yaml``.
+
+``$MLFLOW_TRACKING_URI``, when set, replaces ``mlflow.tracking_uri``: the
+config files name the host's ``http://localhost:5000``, while containers
+(the API, the Airflow task containers) reach the server as ``mlflow:5000``.
 """
 
 import os
@@ -28,6 +32,9 @@ DEFAULT_CONFIG_PATH = "params.yaml"
 
 #: Committed template of :data:`DEFAULT_CONFIG_PATH`.
 EXAMPLE_CONFIG_PATH = "params.example.yaml"
+
+#: Environment variable that overrides ``mlflow.tracking_uri`` (MLflow's own).
+TRACKING_URI_ENV_VAR = "MLFLOW_TRACKING_URI"
 
 
 def get_active_config_path(config_path: str | None = None) -> str:
@@ -54,7 +61,8 @@ def load_config(config_path: str | None = None) -> PipelineConfig:
             through :func:`get_active_config_path`.
 
     Returns:
-        The validated ``PipelineConfig`` model.
+        The validated ``PipelineConfig`` model, with ``mlflow.tracking_uri``
+        replaced by ``$MLFLOW_TRACKING_URI`` when that is set.
 
     Raises:
         FileNotFoundError: If the config file does not exist. A missing
@@ -73,4 +81,8 @@ def load_config(config_path: str | None = None) -> PipelineConfig:
         )
     with open(path, "r", encoding="utf-8") as f:
         raw = yaml.safe_load(f)
-    return PipelineConfig.model_validate(raw)
+    cfg = PipelineConfig.model_validate(raw)
+    tracking_uri = os.environ.get(TRACKING_URI_ENV_VAR, "").strip()
+    if tracking_uri:
+        cfg.mlflow.tracking_uri = tracking_uri
+    return cfg

@@ -142,6 +142,18 @@ class TestLoadConfig:
         with pytest.raises(yaml.YAMLError):
             load_config(str(cfg_path))
 
+    def test_tracking_uri_from_environment(self, repo_root, monkeypatch):
+        """Positive: $MLFLOW_TRACKING_URI wins over the file (containers)."""
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", "http://mlflow:5000")
+        cfg = load_config(str(repo_root / "params.example.yaml"))
+        assert cfg.mlflow.tracking_uri == "http://mlflow:5000"
+
+    def test_tracking_uri_from_file_without_environment(self, repo_root, monkeypatch):
+        """Positive: without the variable (or blank) the file's URI stays."""
+        monkeypatch.setenv("MLFLOW_TRACKING_URI", "  ")
+        cfg = load_config(str(repo_root / "params.example.yaml"))
+        assert cfg.mlflow.tracking_uri == "http://localhost:5000"
+
 
 # ---------------------------------------------------------------------------
 # PipelineConfig schema

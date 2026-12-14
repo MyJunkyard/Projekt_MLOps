@@ -32,7 +32,6 @@ answers 503 with the extra to install and is not retried until
 """
 
 import logging
-import os
 import time
 from contextlib import asynccontextmanager
 
@@ -232,11 +231,7 @@ async def lifespan(app: FastAPI):
         cfg.serving.default_model_type,
     )
 
-    # The environment (docker-compose) wins over the config file; the model
-    # loader reads the URI from ``cfg``.
-    cfg.mlflow.tracking_uri = (
-        os.environ.get("MLFLOW_TRACKING_URI") or cfg.mlflow.tracking_uri
-    )
+    # load_config applied $MLFLOW_TRACKING_URI (docker-compose) already.
     mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
     logger.debug("MLflow tracking URI: %s", cfg.mlflow.tracking_uri)
 
