@@ -175,7 +175,9 @@ class PriceScaler:
         """Normalise sequence samples (encoder by row, decoder by origin).
 
         Encoder rows without statistics (the start of the data) use the
-        origin's.
+        origin's. The decoder and targets are normalised here; the encoder
+        windows are normalised batch by batch when read
+        (:meth:`SequenceSamples.batch`), so the encoder rows are not copied.
 
         Args:
             samples: Raw samples.
@@ -183,25 +185,53 @@ class PriceScaler:
         Returns:
             ``(normalised samples, m, s)`` with the ``(n, H)`` decoder
             statistics that :meth:`inverse_target` needs.
+
+        Raises:
+            KeyError: If the statistics are not sequence features.
         """
         names = list(samples.feature_names)
         dec_level, dec_scale = self.sequence_stats(samples.decoder, names)
-        encoder = samples.encoder.astype(float, copy=True)
-        # Rows before the statistics exist (start of the data): the origin's.
-        for col, origin in ((self.level_col, dec_level), (self.scale_col, dec_scale)):
-            i = names.index(col)
-            encoder[..., i] = np.where(
-                np.isnan(encoder[..., i]), origin[:, :1], encoder[..., i]
-            )
-        enc_level, enc_scale = self.sequence_stats(encoder, names)
-        normalised = SequenceSamples.from_windows(
-            encoder=self._normalise_array(encoder, names, enc_level, enc_scale),
-            encoder_y=np.arcsinh((samples.encoder_y - enc_level) / enc_scale),
+        normalised = samples.with_transform(
+            _EncoderPriceTransform(
+                self, tuple(names), dec_level[:, :1], dec_scale[:, :1]
+            ),
             decoder=self._normalise_array(samples.decoder, names, dec_level, dec_scale),
             y=np.arcsinh((samples.y - dec_level) / dec_scale),
-            feature_names=names,
         )
         return normalised, dec_level, dec_scale
+
+    def normalise_encoder(
+        self,
+        encoder: np.ndarray,
+        encoder_y: np.ndarray,
+        feature_names: Sequence[str],
+        origin_level: np.ndarray,
+        origin_scale: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Normalise encoder windows by each row's own statistics.
+
+        Args:
+            encoder: ``(b, L, F)`` raw encoder features (modified: missing
+                statistics are filled in).
+            encoder_y: ``(b, L)`` raw encoder targets.
+            feature_names: The ``F`` feature names.
+            origin_level: ``(b, 1)`` origin ``m``, for rows without statistics.
+            origin_scale: ``(b, 1)`` origin ``s``, likewise.
+
+        Returns:
+            ``(encoder, encoder_y)`` normalised.
+        """
+        names = list(feature_names)
+        fallback = ((self.level_col, origin_level), (self.scale_col, origin_scale))
+        for col, origin in fallback:
+            i = names.index(col)
+            column = encoder[..., i]
+            encoder[..., i] = np.where(np.isnan(column), origin, column)
+        enc_level, enc_scale = self.sequence_stats(encoder, names)
+        return (
+            self._normalise_array(encoder, names, enc_level, enc_scale),
+            np.arcsinh((encoder_y - enc_level) / enc_scale),
+        )
 
     def transform_features(self, X: pd.DataFrame) -> pd.DataFrame:
         """A copy of ``X`` with the price inputs normalised."""
@@ -293,6 +323,31 @@ class TargetTransformedModel:
     def feature_importances_(self) -> np.ndarray:
         """The wrapped model's feature importances."""
         return np.asarray(self.model.feature_importances_)
+
+
+@dataclass(frozen=True)
+class _EncoderPriceTransform:
+    """Encoder transform of :meth:`PriceScaler.transform_sequence_samples`.
+
+    A picklable callable (DataLoader workers): normalises a batch of encoder
+    windows with the origin statistics of their samples.
+    """
+
+    scaler: PriceScaler
+    feature_names: tuple[str, ...]
+    origin_level: np.ndarray
+    origin_scale: np.ndarray
+
+    def __call__(
+        self, encoder: np.ndarray, encoder_y: np.ndarray, samples: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        return self.scaler.normalise_encoder(
+            encoder,
+            encoder_y,
+            self.feature_names,
+            self.origin_level[samples],
+            self.origin_scale[samples],
+        )
 
 
 class SequenceTargetTransformedModel:

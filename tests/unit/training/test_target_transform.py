@@ -288,6 +288,103 @@ def _seq_scaler(floor=1.0):
     )
 
 
+def _reference_transform(scaler, samples):
+    """The previous eager ``transform_sequence_samples`` (full copies)."""
+    names = list(samples.feature_names)
+    dec_level, dec_scale = scaler.sequence_stats(samples.decoder, names)
+    encoder = samples.encoder.astype(float, copy=True)
+    for col, origin in ((scaler.level_col, dec_level), (scaler.scale_col, dec_scale)):
+        i = names.index(col)
+        encoder[..., i] = np.where(
+            np.isnan(encoder[..., i]), origin[:, :1], encoder[..., i]
+        )
+    enc_level, enc_scale = scaler.sequence_stats(encoder, names)
+    return (
+        scaler._normalise_array(encoder, names, enc_level, enc_scale),
+        np.arcsinh((samples.encoder_y - enc_level) / enc_scale),
+        scaler._normalise_array(samples.decoder, names, dec_level, dec_scale),
+        np.arcsinh((samples.y - dec_level) / dec_scale),
+        dec_level,
+        dec_scale,
+    )
+
+
+def _grid_samples(seed=3, n=9, length=12, horizon=4):
+    """Row-grid samples: overlapping windows, gaps, statistics starting late."""
+    rng = np.random.default_rng(seed)
+    total = length + (n - 1) * 3
+    rows = rng.normal(100.0, 20.0, size=(total, len(SEQ_NAMES)))
+    rows[:, 4] = rng.uniform(5.0, 15.0, size=total)
+    rows[:5, 3:] = np.nan  # no statistics at the start of the data
+    rows[rng.random(rows.shape) < 0.1] = np.nan
+    rows_y = rng.normal(100.0, 20.0, size=total)
+    rows_y[rng.random(total) < 0.1] = np.nan
+    decoder = rng.normal(100.0, 20.0, size=(n, horizon, len(SEQ_NAMES)))
+    decoder[..., 4] = rng.uniform(5.0, 15.0, size=(n, horizon))
+    return SequenceSamples(
+        rows=rows,
+        rows_y=rows_y,
+        starts=np.arange(n) * 3,
+        known_mask=np.ones(length, dtype=bool),
+        decoder=decoder,
+        y=rng.normal(100.0, 20.0, size=(n, horizon)),
+        feature_names=list(SEQ_NAMES),
+    )
+
+
+class TestLazySequenceTransform:
+    """The per-batch transform equals the previous eager transform exactly."""
+
+    @pytest.mark.parametrize(
+        "make",
+        [_grid_samples, lambda: _samples([np.nan, 80.0, 120.0], [np.nan, 20.0, 0.0])],
+    )
+    def test_equals_reference(self, make):
+        """Positive: encoder, targets, decoder and the decoder statistics."""
+        raw = make()
+        scaler = _seq_scaler()
+        z, level, scale = scaler.transform_sequence_samples(raw)
+        enc, enc_y, dec, y, ref_level, ref_scale = _reference_transform(scaler, raw)
+        np.testing.assert_array_equal(z.encoder, enc)
+        np.testing.assert_array_equal(z.encoder_y, enc_y)
+        np.testing.assert_array_equal(z.decoder, dec)
+        np.testing.assert_array_equal(z.y, y)
+        np.testing.assert_array_equal(level, ref_level)
+        np.testing.assert_array_equal(scale, ref_scale)
+
+    def test_batch_equals_rows_of_the_full_set(self):
+        """Positive: a batch uses the origin statistics of its own samples."""
+        z, _, _ = _seq_scaler().transform_sequence_samples(_grid_samples())
+        index = np.array([7, 1, 4])
+        enc, enc_y, dec, y = z.batch(index)
+        np.testing.assert_array_equal(enc, z.encoder[index])
+        np.testing.assert_array_equal(enc_y, z.encoder_y[index])
+        np.testing.assert_array_equal(dec, z.decoder[index])
+        np.testing.assert_array_equal(y, z.y[index])
+
+    def test_rows_are_shared_not_copied(self):
+        """Positive: the transformed samples keep the raw rows."""
+        raw = _grid_samples()
+        z, _, _ = _seq_scaler().transform_sequence_samples(raw)
+        assert z.rows is raw.rows and z.rows_y is raw.rows_y
+        assert np.isnan(raw.rows[:5, 3:]).all()  # raw rows untouched
+
+    def test_transform_twice_refused(self):
+        """Negative: transformed samples cannot be transformed again."""
+        scaler = _seq_scaler()
+        z, _, _ = scaler.transform_sequence_samples(_grid_samples())
+        with pytest.raises(ValueError, match="already transformed"):
+            scaler.transform_sequence_samples(z)
+
+    def test_picklable(self):
+        """Positive: transformed samples pickle (DataLoader workers)."""
+        import pickle
+
+        z, _, _ = _seq_scaler().transform_sequence_samples(_grid_samples())
+        restored = pickle.loads(pickle.dumps(z))
+        np.testing.assert_array_equal(restored.encoder, z.encoder)
+
+
 class TestSequenceSamples:
     def test_encoder_rows_use_their_own_day(self):
         """Positive: each history row is normalised by its own day's m/s."""

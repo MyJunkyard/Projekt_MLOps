@@ -33,8 +33,8 @@ package stays importable without the ``[deep]`` extra.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import numpy as np
@@ -58,6 +58,13 @@ if TYPE_CHECKING:
 #: fill's temporaries).
 _CHUNK = 64
 
+#: Transform of encoder windows: ``(encoder, encoder_y, samples)`` →
+#: ``(encoder, encoder_y)``, where ``samples`` are the windows' sample
+#: positions. It may modify its input arrays.
+EncoderTransform = Callable[
+    [np.ndarray, np.ndarray, np.ndarray], tuple[np.ndarray, np.ndarray]
+]
+
 
 @dataclass(frozen=True)
 class SequenceSamples:
@@ -79,6 +86,8 @@ class SequenceSamples:
         feature_names: The ``F`` feature names.
         fill_missing: Fill missing encoder values along time in :meth:`batch`
             (off for :meth:`from_windows`, whose windows are final).
+        encoder_transform: Applied to the windows in :meth:`batch`, after the
+            fill (:meth:`with_transform`); ``None`` returns them raw.
     """
 
     rows: np.ndarray
@@ -89,6 +98,7 @@ class SequenceSamples:
     y: np.ndarray
     feature_names: list[str]
     fill_missing: bool = True
+    encoder_transform: EncoderTransform | None = None
 
     @classmethod
     def from_windows(
@@ -126,6 +136,26 @@ class SequenceSamples:
             fill_missing=False,
         )
 
+    def with_transform(
+        self, encoder_transform: EncoderTransform, decoder: np.ndarray, y: np.ndarray
+    ) -> SequenceSamples:
+        """The same samples, transformed; the encoder rows are not copied.
+
+        Args:
+            encoder_transform: Applied to every batch of encoder windows.
+            decoder: The transformed ``(n, H, F)`` decoder.
+            y: The transformed ``(n, H)`` targets.
+
+        Returns:
+            Samples sharing ``rows`` / ``rows_y`` with these.
+
+        Raises:
+            ValueError: If these samples are already transformed.
+        """
+        if self.encoder_transform is not None:
+            raise ValueError("the samples are already transformed")
+        return replace(self, encoder_transform=encoder_transform, decoder=decoder, y=y)
+
     def __len__(self) -> int:
         return int(self.starts.shape[0])
 
@@ -142,7 +172,7 @@ class SequenceSamples:
     def batch(
         self, index: np.ndarray | Sequence[int] | slice | None = None
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        """The windows of some samples, masked and filled along time.
+        """The windows of some samples, masked, filled along time, transformed.
 
         Args:
             index: Sample positions (default: every sample).
@@ -152,7 +182,10 @@ class SequenceSamples:
             y (b, H))``; the encoder arrays are new, ``decoder`` and ``y``
             may be views.
         """
-        selected = np.asarray(self.starts if index is None else self.starts[index])
+        samples = np.arange(len(self))
+        if index is not None:
+            samples = samples[index]
+        selected = self.starts[samples]
         steps = np.arange(self.encoder_length)
         encoder = np.empty((len(selected), self.encoder_length, self.rows.shape[1]))
         encoder_y = np.empty((len(selected), self.encoder_length))
@@ -163,6 +196,10 @@ class SequenceSamples:
             window_y = np.where(self.known_mask, self.rows_y[positions], np.nan)
             if self.fill_missing:
                 window, window_y = _fill_along_time(window), _fill_along_time(window_y)
+            if self.encoder_transform is not None:
+                window, window_y = self.encoder_transform(
+                    window, window_y, samples[lo : lo + _CHUNK]
+                )
             encoder[lo : lo + _CHUNK] = window
             encoder_y[lo : lo + _CHUNK] = window_y
         decoder = self.decoder if index is None else self.decoder[index]
