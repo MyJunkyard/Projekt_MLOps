@@ -323,7 +323,7 @@ def main(run_id: str | None = None, challenger: bool = False) -> None:
             cfg, logged_metrics, artifact_paths, run_id=target_run
         )
         shutil.rmtree(Path(pred_path).parent, ignore_errors=True)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - MLflow logging is best-effort here
         logger.warning("Could not log results to MLflow: %s", e)
 
     logger.info("Evaluation complete")

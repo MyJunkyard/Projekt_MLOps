@@ -124,7 +124,7 @@ def diagnose_split(
             if cfg.evaluation.generate_plots
             else []
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - diagnostics never fail a run
         logger.warning("Could not compute %s diagnostics: %s", split, exc)
         return None
     metrics = prefixed(result.metrics, split)

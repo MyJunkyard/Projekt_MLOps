@@ -132,7 +132,7 @@ def diagnose_run(cfg, run, history, splits: Sequence[str], dry_run: bool) -> int
                     artifact_path=f"predictions_{split}.parquet",
                     dst_path=str(workdir),
                 )
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 - a backfill skips what it cannot read
                 logger.warning("%s: no predictions_%s.parquet (%s)", label, split, exc)
                 continue
             result = diagnose_split(

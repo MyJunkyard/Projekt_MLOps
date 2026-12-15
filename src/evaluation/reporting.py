@@ -239,7 +239,7 @@ def get_model_run_id(
             name, alias or cfg.serving.model_alias
         )
         return version.run_id
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 - None means "no run" to every caller
         logger.warning("Could not resolve model run ID: %s", e)
         return None
 

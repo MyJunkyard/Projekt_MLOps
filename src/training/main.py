@@ -180,7 +180,7 @@ def _attach_val_analysis(
         log_evaluation_results(
             cfg, {}, list(result.artifact_paths), run_id=primary_run_id
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - a train-time hook never fails training
         logger.warning("Could not attach val-split analysis artifacts: %s", exc)
     logger.info("Val-split residual analysis attached to run %s", primary_run_id)
 
@@ -228,7 +228,7 @@ def _attach_val_diagnostics(cfg: PipelineConfig, outcome: TrainOutcome) -> None:
             diagnostics.artifact_paths,
             run_id=outcome.run_id,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - a train-time hook never fails training
         logger.warning("Could not attach val diagnostics: %s", exc)
 
 
@@ -243,7 +243,7 @@ def _monitor_after_train(cfg: PipelineConfig, run_id: str) -> None:
         return
     try:
         result = monitor(cfg, run_id=run_id, log_to_run=True)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - a train-time hook never fails training
         logger.warning("Could not attach the drift report to run %s: %s", run_id, exc)
         return
     if result.failed:

@@ -157,7 +157,7 @@ class CliOperator(DockerOperator):
         """Remove the task's container (stops it first if it still runs)."""
         try:
             self.cli.remove_container(self.container["Id"], force=True)
-        except Exception as exc:  # already gone, or the daemon refused
+        except Exception as exc:  # noqa: BLE001 - already gone, or the daemon refused
             self.log.warning("Could not remove container: %s", exc)
 
 
