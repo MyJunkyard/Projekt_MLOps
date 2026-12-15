@@ -186,6 +186,80 @@ class TestLSTMRegressor:
         assert model.x_std_[0] == 1.0
 
 
+def _gappy(samples):
+    """The same samples with missing feature and target values in the rows."""
+    from dataclasses import replace
+
+    rng = np.random.default_rng(11)
+    rows = samples.rows.copy()
+    rows[rng.random(rows.shape) < 0.15] = np.nan
+    rows[:, 2] = np.nan  # a feature without any encoder value
+    rows_y = samples.rows_y.copy()
+    rows_y[rng.random(rows_y.shape) < 0.1] = np.nan
+    return replace(samples, rows=rows, rows_y=rows_y)
+
+
+@pytest.mark.deep
+class TestLSTMChunkedScaling:
+    """Chunked statistics and tensors equal the previous whole-set versions."""
+
+    @pytest.fixture(autouse=True)
+    def _small_chunks(self, monkeypatch):
+        pytest.importorskip("torch")
+        pytest.importorskip("lightning")
+        import src.training.wrappers.lstm as lstm
+
+        monkeypatch.setattr(lstm, "_CHUNK", 3)  # several chunks per split
+
+    @staticmethod
+    def _fitted_scaling(train):
+        from src.training.wrappers.lstm import LSTMRegressor
+
+        model = LSTMRegressor(sequence_length=ENCODER)
+        model.x_mean_, std = model._feature_stats(train)
+        model.x_std_ = np.where(std == 0, 1.0, std)
+        model.y_mean_ = float(np.nanmean(train.y))
+        model.y_std_ = float(np.nanstd(train.y)) or 1.0
+        return model, std
+
+    @pytest.mark.parametrize("gaps", [False, True])
+    def test_stats_equal_stacked(self, samples, gaps):
+        """Positive: nanmean / nanstd of all stacked encoder + decoder rows."""
+        import warnings
+
+        train = _gappy(samples[0]) if gaps else samples[0]
+        model, std = self._fitted_scaling(train)
+        names = len(train.feature_names)
+        stacked = np.concatenate(
+            [train.encoder.reshape(-1, names), train.decoder.reshape(-1, names)]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            ref_mean = np.nan_to_num(np.nanmean(stacked, axis=0))
+            ref_std = np.nan_to_num(np.nanstd(stacked, axis=0))
+        np.testing.assert_allclose(model.x_mean_, ref_mean, rtol=1e-12, atol=1e-12)
+        # A constant feature has std 0 up to float noise; both versions fall
+        # below the wrapper's constant-feature threshold (scale 1).
+        np.testing.assert_allclose(std, ref_std, rtol=1e-12, atol=1e-9)
+
+    @pytest.mark.parametrize("gaps", [False, True])
+    def test_tensors_equal_whole_set(self, samples, gaps):
+        """Positive: the previous whole-set scaling, value for value."""
+        train = _gappy(samples[0]) if gaps else samples[0]
+        model, _ = self._fitted_scaling(train)
+        enc_X = (train.encoder - model.x_mean_) / model.x_std_
+        enc_y = (train.encoder_y - model.y_mean_) / model.y_std_
+        ref = [
+            np.nan_to_num(np.concatenate([enc_X, enc_y[..., None]], axis=-1)),
+            np.nan_to_num((train.decoder - model.x_mean_) / model.x_std_),
+            (train.y - model.y_mean_) / model.y_std_,
+        ]
+        tensors = model._tensors(train, with_target=True)
+        for tensor, expected in zip(tensors, ref, strict=True):
+            np.testing.assert_array_equal(tensor.numpy(), expected.astype(np.float32))
+        assert tensors[0].dtype == tensors[1].dtype == tensors[2].dtype
+
+
 @pytest.mark.deep
 class TestTFTRegressor:
     """``TFTRegressor`` — natively multi-horizon Temporal Fusion Transformer."""

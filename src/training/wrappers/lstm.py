@@ -11,10 +11,12 @@ A natively multi-horizon encoder–head network on the per-origin samples of
   all H steps (``temporal.strategy: native``).
 
 Features and target are standardised with the training statistics (missing
-values become the mean). The loss is the squared (default) or the absolute
-error of the scaled target; training tracks a validation loss with early
-stopping and restores the best epoch's weights. Implements the
-``training.sequence.SequenceForecaster`` contract.
+values become the mean). The statistics are accumulated over chunks of samples
+and the float32 tensors are filled chunk by chunk, so the float64 encoder
+windows of the whole training set never exist at once. The loss is the
+squared (default) or the absolute error of the scaled target; training tracks
+a validation loss with early stopping and restores the best epoch's weights.
+Implements the ``training.sequence.SequenceForecaster`` contract.
 
 Requires the ``[deep]`` extra; imported lazily by ``training.wrappers``.
 """
@@ -41,6 +43,9 @@ logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 #: Relative std below which a training feature counts as constant.
 _CONSTANT_STD = 1e-9
+
+#: Samples whose float64 windows exist at once (statistics, tensors).
+_CHUNK = 256
 
 #: Training losses by parameter value.
 _LOSSES: dict[str, type[nn.Module]] = {"mse": nn.MSELoss, "mae": nn.L1Loss}
@@ -209,18 +214,64 @@ class LSTMRegressor:
 
     # -- scaling -------------------------------------------------------------
 
+    @staticmethod
+    def _chunks(samples: SequenceSamples) -> list[slice]:
+        """Consecutive sample slices of at most :data:`_CHUNK` samples."""
+        return [slice(lo, lo + _CHUNK) for lo in range(0, len(samples), _CHUNK)]
+
+    def _feature_stats(self, samples: SequenceSamples) -> tuple[np.ndarray, np.ndarray]:
+        """Per-feature mean and std over every encoder and decoder row.
+
+        The values of ``nanmean`` / ``nanstd`` (ddof 0) of the stacked rows,
+        accumulated chunk by chunk in two passes; a feature without any value
+        gets 0 for both.
+        """
+        n_features = len(samples.feature_names)
+
+        def row_blocks():
+            for part in self._chunks(samples):
+                yield samples.batch(part)[0].reshape(-1, n_features)
+            yield samples.decoder.reshape(-1, n_features)
+
+        total = np.zeros(n_features)
+        count = np.zeros(n_features)
+        for rows in row_blocks():
+            valid = ~np.isnan(rows)
+            total += np.where(valid, rows, 0.0).sum(axis=0)
+            count += valid.sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mean = total / count
+        squares = np.zeros(n_features)
+        for rows in row_blocks():
+            deviation = rows - mean
+            squares += np.nansum(deviation * deviation, axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            std = np.sqrt(squares / count)
+        return np.nan_to_num(mean), np.nan_to_num(std)
+
     def _tensors(
         self, samples: SequenceSamples, with_target: bool
     ) -> tuple[torch.Tensor, ...]:
-        """Scaled ``(encoder, decoder[, y])`` tensors; NaN becomes the mean."""
-        enc_X = (samples.encoder - self.x_mean_) / self.x_std_
-        enc_y = (samples.encoder_y - self.y_mean_) / self.y_std_
-        encoder = np.concatenate([enc_X, enc_y[..., None]], axis=-1)
-        decoder = (samples.decoder - self.x_mean_) / self.x_std_
-        arrays = [np.nan_to_num(encoder), np.nan_to_num(decoder)]
+        """Scaled ``(encoder, decoder[, y])`` tensors; NaN becomes the mean.
+
+        Computed in float64 per chunk of samples and stored as float32.
+        """
+        n, length, horizon = len(samples), samples.encoder_length, samples.horizon
+        n_features = len(samples.feature_names)
+        encoder = np.empty((n, length, n_features + 1), dtype=np.float32)
+        decoder = np.empty((n, horizon, n_features), dtype=np.float32)
+        for part in self._chunks(samples):
+            enc, enc_y, dec, _ = samples.batch(part)
+            enc_X = (enc - self.x_mean_) / self.x_std_
+            enc_y = (enc_y - self.y_mean_) / self.y_std_
+            encoder[part] = np.nan_to_num(
+                np.concatenate([enc_X, enc_y[..., None]], axis=-1)
+            )
+            decoder[part] = np.nan_to_num((dec - self.x_mean_) / self.x_std_)
+        arrays = [encoder, decoder]
         if with_target:
-            arrays.append((samples.y - self.y_mean_) / self.y_std_)
-        return tuple(torch.from_numpy(a.astype(np.float32)) for a in arrays)
+            arrays.append(((samples.y - self.y_mean_) / self.y_std_).astype(np.float32))
+        return tuple(torch.from_numpy(a) for a in arrays)
 
     # -- fit / predict -------------------------------------------------------
 
@@ -251,12 +302,7 @@ class LSTMRegressor:
         self.feature_names_ = list(train.feature_names)
         self.n_features_in_ = len(self.feature_names_)
         self.horizon_ = train.horizon
-        stacked = np.concatenate(
-            [train.encoder.reshape(-1, self.n_features_in_),
-             train.decoder.reshape(-1, self.n_features_in_)]
-        )
-        self.x_mean_ = np.nan_to_num(np.nanmean(stacked, axis=0))
-        std = np.nan_to_num(np.nanstd(stacked, axis=0))
+        self.x_mean_, std = self._feature_stats(train)
         # A feature constant in training up to float noise keeps scale 1: a
         # std near 0 would turn rounding differences into large inputs.
         constant = std <= _CONSTANT_STD * np.maximum(1.0, np.abs(self.x_mean_))
