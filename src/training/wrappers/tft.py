@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import copy
 import io
+import itertools
 import logging
 import warnings
 from collections.abc import Sequence
@@ -76,6 +77,15 @@ _PARAM_NAMES = (
     "num_workers",
     "random_state",
 )
+
+
+#: Samples whose float64 windows exist at once (fill values, long frame).
+_CHUNK = 256
+
+
+def _chunks(n: int) -> list[slice]:
+    """Consecutive sample slices of at most :data:`_CHUNK` samples."""
+    return [slice(lo, min(lo + _CHUNK, n)) for lo in range(0, n, _CHUNK)]
 
 
 def _import_deep() -> tuple[Any, Any, Any]:
@@ -210,20 +220,59 @@ class TFTRegressor:
     # -- frames ------------------------------------------------------------------
 
     def _long_frame(
-        self, samples: SequenceSamples, prefix: str, with_target: bool
+        self,
+        samples: SequenceSamples,
+        prefix: str,
+        with_target: bool,
+        dtype: type[np.floating] = np.float64,
     ) -> pd.DataFrame:
-        """One series per sample: ``encoder + H`` rows, ``time_idx`` 0.."""
+        """One series per sample: ``encoder + H`` rows, ``time_idx`` 0..
+
+        Filled chunk by chunk into one preallocated feature array, so the
+        windows of all samples never exist twice.
+
+        Args:
+            samples: The samples.
+            prefix: Group-id prefix (``t``rain, ``v``al, ``p``redict).
+            with_target: Use the step targets (else zeros).
+            dtype: Feature dtype (``fit`` uses float32 for the large training
+                frame; predictions keep float64).
+        """
         n, length = len(samples), samples.encoder_length + samples.horizon
-        X = np.concatenate([samples.encoder, samples.decoder], axis=1)
+        n_features = len(samples.feature_names)
         fill = self.x_fill_ if self.x_fill_ is not None else 0.0
-        X = np.where(np.isnan(X), fill, X).reshape(n * length, -1)
-        decoder_y = samples.y if with_target else np.zeros((n, samples.horizon))
-        y = np.concatenate([samples.encoder_y, decoder_y], axis=1).reshape(-1)
-        frame = pd.DataFrame(X, columns=self.feature_names_)
+        X = np.empty((n * length, n_features), dtype=dtype)
+        targets = np.empty((n, length))
+        for part in _chunks(n):
+            enc, enc_y, dec, dec_y = samples.batch(part)
+            block = np.concatenate([enc, dec], axis=1)
+            block = np.where(np.isnan(block), fill, block)
+            X[part.start * length : part.stop * length] = block.reshape(-1, n_features)
+            targets[part, : samples.encoder_length] = enc_y
+            targets[part, samples.encoder_length :] = dec_y if with_target else 0.0
+        y = targets.reshape(-1)
+        frame = pd.DataFrame(X, columns=self.feature_names_, copy=False)
         frame[_TARGET] = np.nan_to_num(y, nan=float(np.nanmean(y)) if n else 0.0)
         frame[_GROUP] = np.repeat([f"{prefix}{i}" for i in range(n)], length)
         frame[_TIME_IDX] = np.tile(np.arange(length), n)
         return frame
+
+    def _fill_values(self, samples: SequenceSamples) -> np.ndarray:
+        """Per-feature ``nanmean`` over every encoder and decoder row (0 if none).
+
+        Accumulated chunk by chunk.
+        """
+        n_features = len(samples.feature_names)
+        total = np.zeros(n_features)
+        count = np.zeros(n_features)
+        blocks = (samples.batch(part)[0] for part in _chunks(len(samples)))
+        for block in itertools.chain(blocks, [samples.decoder]):
+            rows = block.reshape(-1, n_features)
+            valid = ~np.isnan(rows)
+            total += np.where(valid, rows, 0.0).sum(axis=0)
+            count += valid.sum(axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            return np.nan_to_num(total / count)
 
     def _dataset_kwargs(self, pf: Any) -> dict[str, Any]:
         normalizer = (
@@ -275,16 +324,12 @@ class TFTRegressor:
         pl.seed_everything(self.random_state, workers=True, verbose=False)
         self.feature_names_ = list(train.feature_names)
         self.max_prediction_length = train.horizon
-        stacked = np.concatenate(
-            [train.encoder.reshape(-1, len(self.feature_names_)),
-             train.decoder.reshape(-1, len(self.feature_names_))]
-        )
-        self.x_fill_ = np.nan_to_num(np.nanmean(stacked, axis=0))
+        self.x_fill_ = self._fill_values(train)
 
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
             train_ds = pf.TimeSeriesDataSet(
-                self._long_frame(train, "t", with_target=True),
+                self._long_frame(train, "t", with_target=True, dtype=np.float32),
                 **self._dataset_kwargs(pf),
             )
         self.dataset_parameters_ = train_ds.get_parameters()
@@ -295,7 +340,7 @@ class TFTRegressor:
                 warnings.simplefilter("ignore", UserWarning)
                 val_ds = pf.TimeSeriesDataSet.from_dataset(
                     train_ds,
-                    self._long_frame(val, "v", with_target=True),
+                    self._long_frame(val, "v", with_target=True, dtype=np.float32),
                     stop_randomization=True,
                     predict=True,
                 )

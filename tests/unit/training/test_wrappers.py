@@ -366,3 +366,83 @@ class TestTFTRegressor:
         """Negative: nothing to rebuild."""
         with pytest.raises(RuntimeError, match="fit"):
             self._model().prepare()
+
+
+@pytest.mark.deep
+class TestTFTChunkedFrame:
+    """Chunked fill values and long frame equal the previous whole-set versions."""
+
+    @pytest.fixture(autouse=True)
+    def _small_chunks(self, monkeypatch):
+        pytest.importorskip("torch")
+        pytest.importorskip("pytorch_forecasting")
+        import src.training.wrappers.tft as tft
+
+        monkeypatch.setattr(tft, "_CHUNK", 3)  # several chunks per split
+
+    @staticmethod
+    def _model(train):
+        from src.training.wrappers.tft import TFTRegressor
+
+        model = TFTRegressor(max_encoder_length=ENCODER)
+        model.feature_names_ = list(train.feature_names)
+        model.x_fill_ = model._fill_values(train)
+        return model
+
+    @staticmethod
+    def _reference_frame(model, samples, prefix, with_target):
+        """The previous ``_long_frame`` (whole-set concatenation, float64)."""
+        import pandas as pd
+
+        from src.training.wrappers.tft import _GROUP, _TARGET, _TIME_IDX
+
+        n, length = len(samples), samples.encoder_length + samples.horizon
+        X = np.concatenate([samples.encoder, samples.decoder], axis=1)
+        X = np.where(np.isnan(X), model.x_fill_, X).reshape(n * length, -1)
+        dec_y = samples.y if with_target else np.zeros((n, samples.horizon))
+        y = np.concatenate([samples.encoder_y, dec_y], axis=1).reshape(-1)
+        frame = pd.DataFrame(X, columns=model.feature_names_)
+        frame[_TARGET] = np.nan_to_num(y, nan=float(np.nanmean(y)))
+        frame[_GROUP] = np.repeat([f"{prefix}{i}" for i in range(n)], length)
+        frame[_TIME_IDX] = np.tile(np.arange(length), n)
+        return frame
+
+    @pytest.mark.parametrize("gaps", [False, True])
+    def test_fill_values_equal_stacked(self, samples, gaps):
+        """Positive: nanmean of all stacked encoder + decoder rows (0 if none)."""
+        import warnings
+
+        train = _gappy(samples[0]) if gaps else samples[0]
+        names = len(train.feature_names)
+        stacked = np.concatenate(
+            [train.encoder.reshape(-1, names), train.decoder.reshape(-1, names)]
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            expected = np.nan_to_num(np.nanmean(stacked, axis=0))
+        np.testing.assert_allclose(
+            self._model(train).x_fill_, expected, rtol=1e-12, atol=1e-12
+        )
+
+    @pytest.mark.parametrize("gaps", [False, True])
+    @pytest.mark.parametrize("with_target", [True, False])
+    def test_frame_equals_whole_set(self, samples, gaps, with_target):
+        """Positive: float64 frame value for value; float32 frame its rounding."""
+        import pandas as pd
+
+        train = _gappy(samples[0]) if gaps else samples[0]
+        model = self._model(train)
+        reference = self._reference_frame(model, train, "t", with_target)
+        frame = model._long_frame(train, "t", with_target=with_target)
+        pd.testing.assert_frame_equal(frame, reference)
+        small = model._long_frame(
+            train, "t", with_target=with_target, dtype=np.float32
+        )
+        names = model.feature_names_
+        assert (small[names].dtypes == np.float32).all()
+        np.testing.assert_array_equal(
+            small[names].to_numpy(), reference[names].to_numpy().astype(np.float32)
+        )
+        pd.testing.assert_frame_equal(
+            small.drop(columns=names), reference.drop(columns=names)
+        )
