@@ -46,11 +46,11 @@ from src.ingestion.entsoe import (
     EntsoeClient,
     InvalidBiddingZoneError,
     MissingApiKeyError,
-    _require_api_key,
     _resolve_area_tz,
     _resolve_bidding_zone,
     query_bounds_for,
     query_in_year_chunks,
+    require_api_key,
 )
 from src.ingestion.entsoe_frames import complete_hour_means
 from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC
@@ -123,7 +123,7 @@ def download_flow_direction(
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
     origin = _resolve_bidding_zone(origin)
     target = _resolve_bidding_zone(target)
-    client = EntsoeClient(api_key=_require_api_key(), timeout=REQUEST_TIMEOUT_SECONDS)
+    client = EntsoeClient(api_key=require_api_key(), timeout=REQUEST_TIMEOUT_SECONDS)
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = query_bounds_for(entsoe, start, end, area_tz)
     return query_in_year_chunks(
@@ -168,7 +168,7 @@ def download_cross_border_flows(
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
     for zone in neighbours:
         _resolve_bidding_zone(zone)
-    client = EntsoeClient(api_key=_require_api_key(), timeout=REQUEST_TIMEOUT_SECONDS)
+    client = EntsoeClient(api_key=require_api_key(), timeout=REQUEST_TIMEOUT_SECONDS)
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = query_bounds_for(entsoe, start, end, area_tz)
     logger.info(

@@ -185,7 +185,7 @@ def _attach_val_analysis(
     logger.info("Val-split residual analysis attached to run %s", primary_run_id)
 
 
-def _fit_inputs(
+def fit_inputs(
     scaler: PriceScaler | None,
     X_train: pd.DataFrame,
     y_train: Any,
@@ -203,7 +203,7 @@ def _fit_inputs(
     )
 
 
-def _wrap_transformed(model: Any, scaler: PriceScaler | None) -> Any:
+def wrap_transformed(model: Any, scaler: PriceScaler | None) -> Any:
     """The model that predicts raw prices (wrapped when a scaler is used)."""
     return model if scaler is None else TargetTransformedModel(model, scaler)
 
@@ -305,11 +305,11 @@ def _run_single_step(
     logger.info("Training %s (single_step)", cfg.model.model_type)
     fit: FitResult = fit_model(
         model,
-        *_fit_inputs(scaler, X_train, y_train, X_val, y_val),
+        *fit_inputs(scaler, X_train, y_train, X_val, y_val),
         fit_options,
         feature_names=feature_names,
     )
-    model = _wrap_transformed(model, scaler)
+    model = wrap_transformed(model, scaler)
     logger.info("Training complete")
 
     logger.info("Evaluating on validation set")
@@ -513,7 +513,7 @@ def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
         fits.append(
             fit_model(
                 model,
-                *_fit_inputs(
+                *fit_inputs(
                     scaler,
                     train.X_steps[h - 1],
                     train.Y[f"y_h{h}"],
@@ -526,7 +526,7 @@ def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
         )
         # Each step model predicts raw prices; the step features carry the
         # origin's target.scale statistics, so one scaler serves every step.
-        members.append(_wrap_transformed(model, scaler))
+        members.append(wrap_transformed(model, scaler))
     ensemble = DirectEnsemble(members, [f.best_iteration for f in fits])
     curves = {
         f"val_h{h}": f.learning_curve["val_0"]
@@ -566,11 +566,11 @@ def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     )
     fit = fit_model(
         model,
-        *_fit_inputs(scaler, X_tr, y_tr, X_va, y_va),
+        *fit_inputs(scaler, X_tr, y_tr, X_va, y_va),
         fit_options,
         feature_names=feature_names,
     )
-    model = _wrap_transformed(model, scaler)
+    model = wrap_transformed(model, scaler)
     Y_pred = unstack_shared(model.predict(X_va), len(val), bundle.horizon)
     return _finish_multi_step(
         cfg,

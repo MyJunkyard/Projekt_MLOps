@@ -103,6 +103,7 @@ import sys
 import time
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -145,7 +146,7 @@ from src.training.horizon import (  # noqa: E402
     unstack_shared,
 )
 from src.training.loader import build_horizon_bundle, load_model  # noqa: E402
-from src.training.main import _fit_inputs, _wrap_transformed  # noqa: E402
+from src.training.main import fit_inputs, wrap_transformed  # noqa: E402
 from src.training.target_transform import build_price_scaler  # noqa: E402
 
 MODULE_LOGGER_NAME = "scripts.forecast_feature_value"
@@ -624,11 +625,11 @@ def train_and_score(
     scaler = build_price_scaler(cfg, names, bundle.subset_schema)
     fit = fit_model(
         model,
-        *_fit_inputs(scaler, X_tr, y_tr, X_va, y_va),
+        *fit_inputs(scaler, X_tr, y_tr, X_va, y_va),
         fit_options,
         feature_names=names,
     )
-    model = _wrap_transformed(model, scaler)
+    model = wrap_transformed(model, scaler)
     X_te = stack_shared_features(test.X_steps)
     Y_pred = unstack_shared(model.predict(X_te[names]), len(test), bundle.horizon)
     return long_predictions(test, bundle.layout, Y_pred), int(fit.best_iteration or 0)
@@ -646,7 +647,7 @@ def comparison_table(
     rows = []
     for arm, scored in results.items():
         part = scored.loc[common].reset_index()
-        row = {
+        row: dict[str, Any] = {
             "arm": arm,
             "n_scored": len(scored),
             "mae": float(np.mean(np.abs(part["y_pred"] - part["y_true"]))),

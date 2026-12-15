@@ -354,7 +354,7 @@ def _query_with_retries(
     raise AssertionError("unreachable")  # pragma: no cover
 
 
-def _require_api_key() -> str:
+def require_api_key() -> str:
     """The ENTSO-E API key, or :class:`MissingApiKeyError` when none is set.
 
     Raises:
@@ -681,7 +681,7 @@ def download_entsoe_data(
             ``ValueError`` and must propagate.
     """
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-    client = entsoe_client(_require_api_key())
+    client = entsoe_client(require_api_key())
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = query_bounds_for(entsoe, start, end, area_tz)
 
@@ -893,7 +893,7 @@ def download_generation_psr(
         ValueError: If a query fails.
     """
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-    api_key = _require_api_key()
+    api_key = require_api_key()
     # Query bounds in the area tz (see download_entsoe_data): entsoe-py
     # truncates in area tz internally; chunks come back normalized to UTC.
     area_tz = _resolve_area_tz(bidding_zone)
@@ -939,7 +939,7 @@ def download_load_forecast(
         ValueError: If the query fails or returns no data.
     """
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-    api_key = _require_api_key()
+    api_key = require_api_key()
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = _entsoe_query_bounds(start, end, area_tz)
     client = entsoe_client(api_key)
@@ -988,7 +988,7 @@ def download_wind_solar_forecast(
         ValueError: If the query fails or returns no data.
     """
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-    api_key = _require_api_key()
+    api_key = require_api_key()
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = _entsoe_query_bounds(start, end, area_tz)
     client = entsoe_client(api_key)
