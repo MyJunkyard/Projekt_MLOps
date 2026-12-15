@@ -1,4 +1,4 @@
-﻿"""training/main.py — Training orchestration.
+"""training/main.py — Training orchestration.
 
 Orchestrates: load features → fit the configured model (strategy-specific)
 → score on val → log to MLflow (primary run: challenger alias, champion

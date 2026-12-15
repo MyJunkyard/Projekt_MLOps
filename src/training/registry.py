@@ -1,4 +1,4 @@
-﻿"""training/registry.py — MLflow logging, registration, and promotion.
+"""training/registry.py — MLflow logging, registration, and promotion.
 
 The MLflow mechanics are a separate role from the training orchestration.
 """

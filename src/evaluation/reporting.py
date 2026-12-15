@@ -1,4 +1,4 @@
-﻿"""evaluation/reporting.py — MLflow result reporting and test-feature loading."""
+"""evaluation/reporting.py — MLflow result reporting and test-feature loading."""
 
 import logging
 import tempfile
