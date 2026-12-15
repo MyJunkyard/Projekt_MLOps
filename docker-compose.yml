@@ -8,6 +8,13 @@ services:
   postgres:
     image: postgres:17-alpine
     container_name: energy-postgres
+    # Long-running services come back when Docker starts. "always", because
+    # Docker Desktop stops the containers when it quits, and "unless-stopped"
+    # counts that as a manual stop. `make down` / `make airflow-down` remove
+    # the containers, so they stay down. The daemon ignores depends_on here,
+    # so a service restarts until what it needs is up. One-shot airflow-init
+    # and the task containers have no restart policy.
+    restart: always
     env_file:
       - secrets/.env
     secrets:
@@ -29,6 +36,7 @@ services:
       context: .
       dockerfile: Dockerfile.mlflow
     container_name: energy-mlflow
+    restart: always
     ports:
       - "5000:5000"
     env_file:
@@ -72,6 +80,7 @@ services:
     # Also the image of the Airflow task containers (one per pipeline task).
     image: energy-app
     container_name: energy-api
+    restart: always
     secrets:
       - entsoe_api_token
     ports:
@@ -143,6 +152,7 @@ services:
     profiles: [airflow]
     image: tecnativa/docker-socket-proxy:v0.4.2
     container_name: energy-docker-proxy
+    restart: always
     environment:
       CONTAINERS: 1
       IMAGES: 1
@@ -157,6 +167,7 @@ services:
     profiles: [airflow]
     image: energy-airflow
     container_name: energy-airflow
+    restart: always
     env_file:
       - secrets/.env
     secrets:
