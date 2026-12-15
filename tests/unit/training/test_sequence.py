@@ -206,3 +206,181 @@ class TestFeatureAvailability:
         assert is_known_future(availability["hour"])
         assert not is_known_future(availability["warsaw__temperature_2m_recent_0h"])
         assert not is_known_future(availability["price_eur_mwh_seasonal_fresh"])
+
+
+# ---------------------------------------------------------------------------
+# Row grid + windows per batch: equal to the per-origin gather it replaced
+# ---------------------------------------------------------------------------
+
+
+def _reference_windows(frame, layout, target_lag, origin_dates, length):
+    """The previous ``origin_samples`` encoder: gather, mask, pandas fill."""
+    from src.common.clock import (
+        DAYS_PER_PERIOD,
+        DELIVERY_DATE_COL,
+        SLOT_COL,
+        SLOTS_PER_DAY,
+        fresh_lag,
+    )
+
+    spp = SLOTS_PER_DAY if layout.resolution == "hourly" else 1
+    period = pd.Timedelta(days=DAYS_PER_PERIOD[layout.resolution])
+    keyed = frame.set_index([DELIVERY_DATE_COL, SLOT_COL]).sort_index()
+    dates = pd.DatetimeIndex(keyed.index.get_level_values(0).unique())
+    all_dates = pd.date_range(dates.min(), dates.max(), freq=period)
+    grid = keyed.reindex(
+        pd.MultiIndex.from_product(
+            [all_dates, range(spp)], names=[DELIVERY_DATE_COL, SLOT_COL]
+        )
+    )
+    grid_X = grid[FEATURES].to_numpy(dtype=float)
+    grid_y = grid["price_eur_mwh"].to_numpy(dtype=float)
+    grid_slots = np.tile(np.arange(spp), len(all_dates))
+    first = all_dates.get_indexer(pd.DatetimeIndex(origin_dates)) * spp
+    offsets = np.arange(-length, 0)
+    positions = first[:, None] + offsets[None, :]
+    inside = positions >= 0
+    safe = np.where(inside, positions, 0)
+    encoder = np.where(inside[..., None], grid_X[safe], np.nan)
+    encoder_y = np.where(inside, grid_y[safe], np.nan)
+    known = fresh_lag(layout.resolution, grid_slots[safe], target_lag)
+    encoder_y = np.where(-(offsets // spp)[None, :] >= known, encoder_y, np.nan)
+
+    def fill(values):
+        shape = values.shape
+        flat = values.reshape(shape[0], shape[1], -1)
+        out = np.empty_like(flat)
+        for i in range(shape[0]):
+            out[i] = pd.DataFrame(flat[i]).ffill().bfill().to_numpy()
+        return out.reshape(shape)
+
+    return fill(encoder), fill(encoder_y)
+
+
+def _with_gaps(frame):
+    """A copy with missing values: single hours, a whole day, a column run."""
+    gappy = frame.copy()
+    rng = np.random.default_rng(7)
+    rows = rng.choice(len(gappy), size=len(gappy) // 10, replace=False)
+    gappy.loc[gappy.index[rows], FEATURES[1]] = np.nan
+    gappy.loc[gappy.index[rows[::3]], "price_eur_mwh"] = np.nan
+    day = gappy["delivery_date"] == gappy["delivery_date"].unique()[5]
+    gappy.loc[day, FEATURES + ["price_eur_mwh"]] = np.nan
+    gappy.loc[gappy.index[100:160], FEATURES[2]] = np.nan
+    return gappy
+
+
+class TestRowGridEquivalence:
+    """``batch`` / ``encoder`` equal the previous per-origin windows exactly."""
+
+    @pytest.mark.parametrize("gaps", [False, True])
+    @pytest.mark.parametrize("length", [24, 48, 200])
+    def test_hourly_splits(self, sample_superset_frame, gaps, length):
+        """Positive: every split, gaps, windows reaching before the data."""
+        frame, bundle = _bundle(sample_superset_frame)
+        if gaps:
+            frame = _with_gaps(frame)
+            bundle = replace(bundle, frame=frame)
+        for split in (0, 1, 2):
+            samples = build_sequence_samples(bundle, split, length, "price_eur_mwh")
+            dates = pd.DatetimeIndex(bundle.parts[split].origin_dates)
+            enc, enc_y = _reference_windows(
+                frame, bundle.layout, None, dates, length
+            )
+            np.testing.assert_array_equal(samples.encoder, enc)
+            np.testing.assert_array_equal(samples.encoder_y, enc_y)
+
+    def test_daily_masked_target(self, sample_superset_frame):
+        """Positive: a load-weighted daily target hides the unpublished period."""
+        from src.training.horizon import step_layout
+
+        frame, bundle = _bundle(sample_superset_frame)
+        daily = replace(bundle, layout=step_layout("daily", 1), target_lag=1)
+        samples = build_sequence_samples(daily, 1, 5, "price_eur_mwh")
+        dates = pd.DatetimeIndex(daily.parts[1].origin_dates)
+        enc, enc_y = _reference_windows(frame, daily.layout, 1, dates, 5)
+        np.testing.assert_array_equal(samples.encoder, enc)
+        np.testing.assert_array_equal(samples.encoder_y, enc_y)
+        assert not samples.known_mask[-1]
+
+    def test_origin_missing_from_the_frame(self, sample_superset_frame):
+        """Edge: an origin outside the grid gets an all-NaN encoder."""
+        frame, bundle = _bundle(sample_superset_frame)
+        part = bundle.parts[1]
+        last = pd.Timestamp(frame["delivery_date"].max())
+        late = pd.DatetimeIndex([last + pd.Timedelta(days=30)])
+        samples = origin_samples(
+            frame, bundle.layout, FEATURES, "price_eur_mwh", None, late,
+            [X.iloc[[0]].reset_index(drop=True) for X in part.X_steps],
+            part.Y.to_numpy(dtype=float)[[0]], 24,
+        )
+        enc, enc_y = _reference_windows(frame, bundle.layout, None, late, 24)
+        np.testing.assert_array_equal(samples.encoder, enc)
+        assert np.isnan(samples.encoder).all()
+
+    def test_batch_equals_rows_of_the_full_set(self, sample_superset_frame):
+        """Positive: any index selects the same windows as materialising all."""
+        frame, bundle = _bundle(sample_superset_frame)
+        samples = build_sequence_samples(bundle, 0, 48, "price_eur_mwh")
+        index = np.array([4, 0, 2])
+        enc, enc_y, dec, y = samples.batch(index)
+        np.testing.assert_array_equal(enc, samples.encoder[index])
+        np.testing.assert_array_equal(enc_y, samples.encoder_y[index])
+        np.testing.assert_array_equal(dec, samples.decoder[index])
+        np.testing.assert_array_equal(y, samples.y[index])
+
+    def test_rows_are_stored_once(self, sample_superset_frame):
+        """Positive: overlapping encoders share rows instead of copying them."""
+        _, bundle = _bundle(sample_superset_frame)
+        samples = build_sequence_samples(bundle, 0, 72, "price_eur_mwh")
+        assert len(samples) > 3
+        assert samples.rows.shape[0] < len(samples) * samples.encoder_length
+        assert samples.encoder.shape == (len(samples), 72, len(FEATURES))
+
+
+class TestFillAlongTime:
+    """The vectorised fill equals ``ffill().bfill()`` per sample."""
+
+    def test_matches_pandas(self):
+        """Positive: leading, inner, trailing and all-NaN runs."""
+        from src.training.sequence import _fill_along_time
+
+        rng = np.random.default_rng(0)
+        values = rng.normal(size=(6, 9, 4))
+        values[rng.random(values.shape) < 0.4] = np.nan
+        values[0, :, 0] = np.nan
+        values[1, :3, :] = np.nan
+        values[2, -3:, :] = np.nan
+        expected = np.stack(
+            [pd.DataFrame(v).ffill().bfill().to_numpy() for v in values]
+        )
+        np.testing.assert_array_equal(_fill_along_time(values.copy()), expected)
+        flat = values[..., 1]
+        np.testing.assert_array_equal(
+            _fill_along_time(flat.copy()),
+            np.stack([pd.Series(v).ffill().bfill().to_numpy() for v in flat]),
+        )
+
+    def test_without_gaps_unchanged(self):
+        """Positive: nothing to fill returns the input."""
+        from src.training.sequence import _fill_along_time
+
+        values = np.arange(12.0).reshape(2, 3, 2)
+        assert _fill_along_time(values) is values
+
+
+class TestFromWindows:
+    def test_windows_are_returned_as_given(self):
+        """Positive: finished windows keep their NaN (no mask, no fill)."""
+        from src.training.sequence import SequenceSamples
+
+        encoder = np.arange(24.0).reshape(2, 3, 4)
+        encoder[0, 0, 1] = np.nan
+        encoder_y = np.array([[1.0, np.nan, 3.0], [4.0, 5.0, 6.0]])
+        samples = SequenceSamples.from_windows(
+            encoder, encoder_y, np.zeros((2, 2, 4)), np.ones((2, 2)), list("abcd")
+        )
+        np.testing.assert_array_equal(samples.encoder, encoder)
+        np.testing.assert_array_equal(samples.encoder_y, encoder_y)
+        assert len(samples) == 2 and samples.encoder_length == 3
+        assert samples.horizon == 2

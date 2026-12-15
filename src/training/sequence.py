@@ -18,6 +18,12 @@ Missing encoder values (data gaps, the start of the data, masked targets) are
 forward-filled within the sample, then back-filled; a column with no value at
 all is left to the wrapper's scaling (zero = mean).
 
+Consecutive origins share most of their encoder rows (daily origins, a
+168-hour encoder: each row belongs to 7 samples), so the samples keep the rows
+**once** and cut the windows on demand (:meth:`SequenceSamples.batch`).
+Training reads them batch by batch; ``encoder`` / ``encoder_y`` materialise
+every window and are meant for small sample sets (serving, evaluation).
+
 The pipeline recognises sequence models by capability probe
 (``docs/contracts.md``: duck typing only as a capability probe):
 ``requires_context`` and ``native_horizon`` class flags. They run under
@@ -48,36 +54,130 @@ if TYPE_CHECKING:
     from src.training.loader import HorizonBundle
 
 
+#: Samples filled at once in :meth:`SequenceSamples.batch` (bounds the
+#: fill's temporaries).
+_CHUNK = 64
+
+
 @dataclass(frozen=True)
 class SequenceSamples:
-    """One sample per forecast origin.
+    """One sample per forecast origin, its encoder rows stored once.
+
+    Sample ``i``'s encoder is ``rows[starts[i] : starts[i] + L]`` with the
+    targets ``rows_y`` at the same positions, the targets outside
+    ``known_mask`` hidden, and missing values filled along time
+    (:meth:`batch`). Rows outside the data are NaN rows of ``rows``.
 
     Attributes:
-        encoder: ``(n, L, F)`` features of the ``L`` rows before each origin.
-        encoder_y: ``(n, L)`` their targets (as known at the origin).
+        rows: ``(T, F)`` feature rows the encoders are cut from.
+        rows_y: ``(T,)`` their targets.
+        starts: ``(n,)`` position in ``rows`` of each sample's first encoder row.
+        known_mask: ``(L,)`` encoder positions whose target is known at the
+            origin (the same for every sample).
         decoder: ``(n, H, F)`` features of each step, as known at the origin.
         y: ``(n, H)`` targets of the steps.
         feature_names: The ``F`` feature names.
+        fill_missing: Fill missing encoder values along time in :meth:`batch`
+            (off for :meth:`from_windows`, whose windows are final).
     """
 
-    encoder: np.ndarray
-    encoder_y: np.ndarray
+    rows: np.ndarray
+    rows_y: np.ndarray
+    starts: np.ndarray
+    known_mask: np.ndarray
     decoder: np.ndarray
     y: np.ndarray
     feature_names: list[str]
+    fill_missing: bool = True
+
+    @classmethod
+    def from_windows(
+        cls,
+        encoder: np.ndarray,
+        encoder_y: np.ndarray,
+        decoder: np.ndarray,
+        y: np.ndarray,
+        feature_names: Sequence[str],
+    ) -> SequenceSamples:
+        """Samples from finished ``(n, L, F)`` / ``(n, L)`` encoder windows.
+
+        The windows are used exactly as they are (each sample keeps its own
+        rows; no mask, no fill).
+
+        Args:
+            encoder: ``(n, L, F)`` encoder features.
+            encoder_y: ``(n, L)`` encoder targets.
+            decoder: ``(n, H, F)`` step features.
+            y: ``(n, H)`` step targets.
+            feature_names: The ``F`` feature names.
+
+        Returns:
+            The samples; :meth:`batch` returns the given windows.
+        """
+        n, length = encoder_y.shape
+        return cls(
+            rows=np.asarray(encoder, dtype=float).reshape(n * length, -1),
+            rows_y=np.asarray(encoder_y, dtype=float).reshape(n * length),
+            starts=np.arange(n) * length,
+            known_mask=np.ones(length, dtype=bool),
+            decoder=np.asarray(decoder, dtype=float),
+            y=np.asarray(y, dtype=float),
+            feature_names=list(feature_names),
+            fill_missing=False,
+        )
 
     def __len__(self) -> int:
-        return int(self.encoder.shape[0])
+        return int(self.starts.shape[0])
 
     @property
     def encoder_length(self) -> int:
         """Encoder length ``L``."""
-        return int(self.encoder.shape[1])
+        return int(self.known_mask.shape[0])
 
     @property
     def horizon(self) -> int:
         """Number of steps H."""
         return int(self.decoder.shape[1])
+
+    def batch(
+        self, index: np.ndarray | Sequence[int] | slice | None = None
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        """The windows of some samples, masked and filled along time.
+
+        Args:
+            index: Sample positions (default: every sample).
+
+        Returns:
+            ``(encoder (b, L, F), encoder_y (b, L), decoder (b, H, F),
+            y (b, H))``; the encoder arrays are new, ``decoder`` and ``y``
+            may be views.
+        """
+        selected = np.asarray(self.starts if index is None else self.starts[index])
+        steps = np.arange(self.encoder_length)
+        encoder = np.empty((len(selected), self.encoder_length, self.rows.shape[1]))
+        encoder_y = np.empty((len(selected), self.encoder_length))
+        # In chunks, so the fill's temporaries stay small for a large index.
+        for lo in range(0, len(selected), _CHUNK):
+            positions = selected[lo : lo + _CHUNK, None] + steps
+            window = self.rows[positions]
+            window_y = np.where(self.known_mask, self.rows_y[positions], np.nan)
+            if self.fill_missing:
+                window, window_y = _fill_along_time(window), _fill_along_time(window_y)
+            encoder[lo : lo + _CHUNK] = window
+            encoder_y[lo : lo + _CHUNK] = window_y
+        decoder = self.decoder if index is None else self.decoder[index]
+        y = self.y if index is None else self.y[index]
+        return encoder, encoder_y, decoder, y
+
+    @property
+    def encoder(self) -> np.ndarray:
+        """``(n, L, F)`` encoder features of every sample (materialised)."""
+        return self.batch()[0]
+
+    @property
+    def encoder_y(self) -> np.ndarray:
+        """``(n, L)`` encoder targets of every sample (materialised)."""
+        return self.batch()[1]
 
 
 @runtime_checkable
@@ -129,16 +229,27 @@ def feature_availability(
 
 
 def _fill_along_time(values: np.ndarray) -> np.ndarray:
-    """Forward-, then back-fill NaN along axis 1 of ``(n, L[, F])``."""
-    if not np.isnan(values).any():
+    """Forward-, then back-fill NaN along axis 1 of ``(n, L[, F])``.
+
+    The same result as ``DataFrame.ffill().bfill()`` per sample; values with
+    no finite neighbour on either side stay NaN.
+    """
+    nan = np.isnan(values)
+    if not nan.any():
         return values
-    shape = values.shape
-    flat = values.reshape(shape[0], shape[1], -1)
-    out = np.empty_like(flat)
-    for i in range(shape[0]):
-        frame = pd.DataFrame(flat[i])
-        out[i] = frame.ffill().bfill().to_numpy()
-    return out.reshape(shape)
+    length = values.shape[1]
+    steps = np.arange(length, dtype=np.int32).reshape(
+        (1, length) + (1,) * (values.ndim - 2)
+    )
+    last = np.maximum.accumulate(np.where(nan, 0, steps), axis=1)
+    values = np.take_along_axis(values, last, axis=1)
+    nan = np.isnan(values)
+    if nan.any():
+        nxt = np.minimum.accumulate(
+            np.where(nan, length - 1, steps)[:, ::-1], axis=1
+        )[:, ::-1]
+        values = np.take_along_axis(values, nxt, axis=1)
+    return values
 
 
 def build_sequence_samples(
@@ -222,24 +333,31 @@ def origin_samples(
     grid = keyed.reindex(grid_keys)
     grid_X = grid[list(feature_cols)].to_numpy(dtype=float)
     grid_y = grid[target_col].to_numpy(dtype=float)
-    grid_slots = np.tile(np.arange(slots_per_period), len(all_dates))
 
+    # Each sample's first encoder row on the grid; positions before the data
+    # (or of an origin missing from it) become NaN rows.
     first_rows = (
         all_dates.get_indexer(pd.DatetimeIndex(origin_dates)) * slots_per_period
     )
-    offsets = np.arange(-encoder_length, 0)
-    positions = first_rows[:, None] + offsets[None, :]
-    inside = positions >= 0
-    safe = np.where(inside, positions, 0)
-
-    encoder = np.where(inside[..., None], grid_X[safe], np.nan)
-    encoder_y = np.where(inside, grid_y[safe], np.nan)
+    starts = first_rows - encoder_length
+    low = int(starts.min()) if len(starts) else 0
+    high = int(first_rows.max()) if len(first_rows) else 0
+    rows = np.full((max(high - low, 0), len(feature_cols)), np.nan)
+    rows_y = np.full(max(high - low, 0), np.nan)
+    begin, end = max(low, 0), min(high, len(grid_X))
+    if end > begin:
+        rows[begin - low : end - low] = grid_X[begin:end]
+        rows_y[begin - low : end - low] = grid_y[begin:end]
 
     # Targets not yet known at the origin (a load-weighted period target whose
-    # load is published after the cutoff) are masked before filling.
+    # load is published after the cutoff) are hidden. Every window ends with
+    # the last slot of the period before its origin, so the positions' slots
+    # and lags are the same for every sample.
+    offsets = np.arange(-encoder_length, 0)
     periods_back = -(offsets // slots_per_period)  # 1 for the last period
-    known_lag = fresh_lag(layout.resolution, grid_slots[safe], target_lag)
-    encoder_y = np.where(periods_back[None, :] >= known_lag, encoder_y, np.nan)
+    known_lag = fresh_lag(
+        layout.resolution, offsets % slots_per_period, target_lag
+    )
 
     decoder = (
         np.stack([X.to_numpy(dtype=float) for X in X_steps], axis=1)
@@ -247,8 +365,10 @@ def origin_samples(
         else np.empty((len(origin_dates), 0, len(feature_cols)))
     )
     return SequenceSamples(
-        encoder=_fill_along_time(encoder),
-        encoder_y=_fill_along_time(encoder_y),
+        rows=rows,
+        rows_y=rows_y,
+        starts=starts - low,
+        known_mask=np.asarray(periods_back >= known_lag),
         decoder=decoder,
         y=np.asarray(Y, dtype=float),
         feature_names=list(feature_cols),

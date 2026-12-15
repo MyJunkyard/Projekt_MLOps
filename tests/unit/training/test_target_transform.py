@@ -269,7 +269,7 @@ def _samples(enc_level, enc_scale, dec_level=100.0, dec_scale=10.0):
     decoder[0, :, 2] = 20.0
     decoder[0, :, 3] = dec_level
     decoder[0, :, 4] = dec_scale
-    return SequenceSamples(
+    return SequenceSamples.from_windows(
         encoder=encoder,
         encoder_y=np.full((1, L), 120.0),
         decoder=decoder,
@@ -340,7 +340,7 @@ class TestSequenceSamples:
     def test_missing_scale_column(self):
         """Negative: the statistics must be sequence features."""
         raw = _samples([80.0, 120.0], [20.0, 10.0])
-        bad = SequenceSamples(
+        bad = SequenceSamples.from_windows(
             encoder=raw.encoder[..., :3],
             encoder_y=raw.encoder_y,
             decoder=raw.decoder[..., :3],

@@ -16,7 +16,7 @@ import pytest
 
 from src.config.models import PipelineConfig
 from src.training.loader import build_horizon_bundle
-from src.training.sequence import build_sequence_samples
+from src.training.sequence import SequenceSamples, build_sequence_samples
 
 FEATURES = [
     "hour",
@@ -172,8 +172,6 @@ class TestLSTMRegressor:
 
     def test_constant_feature_keeps_unit_scale(self, samples):
         """Negative: float noise on a constant feature must not be amplified."""
-        from dataclasses import replace
-
         train = samples[0]
         encoder, decoder = train.encoder.copy(), train.decoder.copy()
         encoder[..., 0] = 5.0 + 1e-15 * np.arange(encoder[..., 0].size).reshape(
@@ -181,7 +179,9 @@ class TestLSTMRegressor:
         )
         decoder[..., 0] = 5.0
         model = self._model(max_epochs=1).fit(
-            replace(train, encoder=encoder, decoder=decoder)
+            SequenceSamples.from_windows(
+                encoder, train.encoder_y, decoder, train.y, train.feature_names
+            )
         )
         assert model.x_std_[0] == 1.0
 

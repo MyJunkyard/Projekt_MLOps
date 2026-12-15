@@ -194,7 +194,7 @@ class PriceScaler:
                 np.isnan(encoder[..., i]), origin[:, :1], encoder[..., i]
             )
         enc_level, enc_scale = self.sequence_stats(encoder, names)
-        normalised = SequenceSamples(
+        normalised = SequenceSamples.from_windows(
             encoder=self._normalise_array(encoder, names, enc_level, enc_scale),
             encoder_y=np.arcsinh((samples.encoder_y - enc_level) / enc_scale),
             decoder=self._normalise_array(samples.decoder, names, dec_level, dec_scale),
