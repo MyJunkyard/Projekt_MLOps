@@ -33,7 +33,14 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from src.common.clock import DELIVERY_DATE_COL, SLOT_COL
+from src.common.columns import (
+    DELIVERY_DATE_COL,
+    HORIZON_STEP_COL,
+    SLOT_COL,
+    TIMESTAMP_COL,
+    Y_PRED_COL,
+    Y_TRUE_COL,
+)
 from src.common.logsetup import setup_logging
 from src.common.metrics import compute_metrics
 from src.common.schema import FeatureSchema
@@ -54,7 +61,6 @@ from src.training.baselines import (
 from src.training.ensemble import DirectEnsemble
 from src.training.fitting import FitResult, SequenceInputs, fit_model
 from src.training.horizon import (
-    HORIZON_STEP_COL,
     long_predictions,
     score_steps,
     stack_shared,
@@ -399,11 +405,11 @@ def _single_step_predictions(
     """Single-step predictions artifact: target period keys, truth, forecast."""
     return pd.DataFrame(
         {
-            "timestamp": np.asarray(df["timestamp"]),
+            TIMESTAMP_COL: np.asarray(df[TIMESTAMP_COL]),
             DELIVERY_DATE_COL: np.asarray(df[DELIVERY_DATE_COL]),
             SLOT_COL: np.asarray(df[SLOT_COL]),
-            "y_true": np.asarray(y_true, dtype=float),
-            "y_pred": np.asarray(y_pred, dtype=float),
+            Y_TRUE_COL: np.asarray(y_true, dtype=float),
+            Y_PRED_COL: np.asarray(y_pred, dtype=float),
         }
     )
 

@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.common.clock import DELIVERY_DATE_COL, SLOT_COL
+from src.common.columns import DELIVERY_DATE_COL, SLOT_COL, Y_PRED_COL, Y_TRUE_COL
 from src.config.models import PipelineConfig
 from src.evaluation.diagnostics import (
     DiagnosticsResult,
@@ -65,12 +65,11 @@ def own_day_periods(predictions: pd.DataFrame) -> pd.DataFrame:
     frame = predictions
     if _LEAD_COL in frame.columns:
         frame = frame[frame[_LEAD_COL] == 0]
-    missing = [
-        c for c in (DELIVERY_DATE_COL, SLOT_COL, "y_true", "y_pred") if c not in frame
-    ]
+    required = (DELIVERY_DATE_COL, SLOT_COL, Y_TRUE_COL, Y_PRED_COL)
+    missing = [c for c in required if c not in frame]
     if missing:
         raise KeyError(f"predictions frame lacks {missing}")
-    return frame[[DELIVERY_DATE_COL, SLOT_COL, "y_true", "y_pred"]].reset_index(
+    return frame[[DELIVERY_DATE_COL, SLOT_COL, Y_TRUE_COL, Y_PRED_COL]].reset_index(
         drop=True
     )
 

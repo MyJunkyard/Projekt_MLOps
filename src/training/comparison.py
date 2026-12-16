@@ -34,6 +34,13 @@ import numpy as np
 import pandas as pd
 from scipy.stats import t as student_t
 
+from src.common.columns import (
+    DELIVERY_DATE_COL,
+    HORIZON_STEP_COL,
+    TIMESTAMP_COL,
+    Y_PRED_COL,
+    Y_TRUE_COL,
+)
 from src.common.mlflow_errors import is_not_found, unavailable
 from src.config.models import DMMode, PipelineConfig
 
@@ -62,9 +69,7 @@ __all__ = [
 _ALPHA = 0.05
 
 _ORIGIN_COL = "origin_timestamp"
-_STEP_COL = "horizon_step"
 _LEAD_COL = "lead"
-_DATE_COL = "delivery_date"
 
 
 class NoTrajectoryError(ValueError):
@@ -288,7 +293,7 @@ def _read_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFr
         ) from exc
 
     df = pd.read_parquet(local_path)
-    required = {"timestamp", "y_true", "y_pred"}
+    required = {TIMESTAMP_COL, Y_TRUE_COL, Y_PRED_COL}
     missing = required - set(df.columns)
     if missing:
         raise ValueError(
@@ -330,8 +335,8 @@ def one_step_view(df: pd.DataFrame) -> pd.DataFrame:
     """
     if _LEAD_COL in df.columns:
         return df[df[_LEAD_COL] == 0].reset_index(drop=True)
-    if _STEP_COL in df.columns:
-        return df[df[_STEP_COL] == 1].reset_index(drop=True)
+    if HORIZON_STEP_COL in df.columns:
+        return df[df[HORIZON_STEP_COL] == 1].reset_index(drop=True)
     return df
 
 
@@ -353,7 +358,7 @@ def load_trajectories(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFr
         ValueError: If the artifact is missing.
     """
     df = _read_predictions(cfg, run_id, split)
-    if not {_STEP_COL, _ORIGIN_COL} <= set(df.columns):
+    if not {HORIZON_STEP_COL, _ORIGIN_COL} <= set(df.columns):
         raise NoTrajectoryError(
             f"Run {run_id} has no multi-step trajectory (single_step run)"
         )
@@ -374,7 +379,7 @@ def trajectory_losses(df: pd.DataFrame, loss: str) -> pd.Series:
         ValueError: If an origin lacks some of the run's steps.
     """
     per_step = loss_from_errors(
-        df["y_true"].to_numpy(dtype=float) - df["y_pred"].to_numpy(dtype=float),
+        df[Y_TRUE_COL].to_numpy(dtype=float) - df[Y_PRED_COL].to_numpy(dtype=float),
         loss,
     )
     frame = pd.DataFrame(
@@ -382,7 +387,7 @@ def trajectory_losses(df: pd.DataFrame, loss: str) -> pd.Series:
     )
     grouped = frame.groupby(_ORIGIN_COL, sort=True)["loss"]
     counts = grouped.size()
-    n_steps = df[_STEP_COL].nunique()
+    n_steps = df[HORIZON_STEP_COL].nunique()
     if (counts != n_steps).any():
         raise ValueError(
             f"{int((counts != n_steps).sum())} forecast origin(s) lack some of "
@@ -457,8 +462,8 @@ def _paired(
 
 def _one_step_losses(df: pd.DataFrame, loss: str) -> pd.Series:
     """One-step losses indexed by target timestamp."""
-    err = df["y_true"].to_numpy(dtype=float) - df["y_pred"].to_numpy(dtype=float)
-    losses = pd.Series(loss_from_errors(err, loss), index=df["timestamp"].to_numpy())
+    err = df[Y_TRUE_COL].to_numpy(dtype=float) - df[Y_PRED_COL].to_numpy(dtype=float)
+    losses = pd.Series(loss_from_errors(err, loss), index=df[TIMESTAMP_COL].to_numpy())
     if losses.index.has_duplicates:
         raise ValueError("One-step predictions hold duplicate timestamps")
     return losses
@@ -470,14 +475,14 @@ def periods_spanned(df: pd.DataFrame) -> int:
     Falls back to the number of steps for artifacts without
     ``delivery_date``.
     """
-    if _DATE_COL not in df.columns:
-        return int(df[_STEP_COL].nunique())
-    return int(df.groupby(_ORIGIN_COL)[_DATE_COL].nunique().max())
+    if DELIVERY_DATE_COL not in df.columns:
+        return int(df[HORIZON_STEP_COL].nunique())
+    return int(df.groupby(_ORIGIN_COL)[DELIVERY_DATE_COL].nunique().max())
 
 
 def _steps(df: pd.DataFrame) -> tuple[int, ...]:
     """The sorted horizon steps a long-format frame holds."""
-    return tuple(sorted(int(s) for s in df[_STEP_COL].unique()))
+    return tuple(sorted(int(s) for s in df[HORIZON_STEP_COL].unique()))
 
 
 @dataclass(frozen=True)
@@ -536,7 +541,7 @@ def compare_frames(
     """
     if mode == "trajectory":
         for name, frame in ((candidate_id, candidate), (reference_id, reference)):
-            if not {_STEP_COL, _ORIGIN_COL} <= set(frame.columns):
+            if not {HORIZON_STEP_COL, _ORIGIN_COL} <= set(frame.columns):
                 raise NoTrajectoryError(
                     f"{name} has no multi-step trajectory (single_step run)"
                 )

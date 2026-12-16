@@ -19,11 +19,8 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from src.common.clock import day_start_utc, market_tz
+from src.common.clock import ONE_DAY, ONE_HOUR, day_start_utc, market_tz
 from src.config.models import EntsoeConfig
-
-_ONE_DAY = pd.Timedelta(days=1)
-_ONE_HOUR = pd.Timedelta(hours=1)
 
 
 @dataclass(frozen=True)
@@ -44,7 +41,7 @@ class IngestWindow:
     @property
     def hours(self) -> int:
         """Number of hourly timestamps in the window."""
-        return int((self.end - self.start) / _ONE_HOUR) + 1
+        return int((self.end - self.start) / ONE_HOUR) + 1
 
 
 def ingest_window(
@@ -73,8 +70,8 @@ def ingest_window(
     if entsoe.end_date is None:
         end, pinned = current_hour, False
     else:
-        next_day = pd.Timestamp(entsoe.end_date) + _ONE_DAY
-        last_hour = day_start_utc([next_day], tz)[0] - _ONE_HOUR
+        next_day = pd.Timestamp(entsoe.end_date) + ONE_DAY
+        last_hour = day_start_utc([next_day], tz)[0] - ONE_HOUR
         end, pinned = min(last_hour, current_hour), last_hour <= current_hour
     if end < start:
         raise ValueError(

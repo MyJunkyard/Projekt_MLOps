@@ -13,6 +13,7 @@ from mlflow.sklearn import log_model
 
 from src.common.families import is_known_future
 from src.common.hashing import compute_params_hash, get_git_commit_hash
+from src.common.paths import raw_manifest
 from src.common.schema import FeatureSchema
 from src.common.schema_artifact import SCHEMA_ARTIFACT_NAME
 from src.common.splits import split_params
@@ -446,7 +447,7 @@ def log_to_mlflow(
 
 def _log_manifest_provenance(cfg: PipelineConfig) -> None:
     """Log the raw-data manifest artifact and its sha256 tag."""
-    raw_manifest_path = Path(cfg.data.raw_path) / "manifest.json"
+    raw_manifest_path = raw_manifest(cfg.data.raw_path)
     if raw_manifest_path.exists():
         mlflow.log_artifact(str(raw_manifest_path), artifact_path="config")
         import json as _json  # local import avoids any scope ambiguity

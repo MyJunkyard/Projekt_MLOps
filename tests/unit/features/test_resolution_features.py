@@ -13,6 +13,9 @@ import pytest
 from src.config.models import PipelineConfig
 from src.features.main import build_features
 
+#: Market timezone of the PL bidding zone.
+TZ = "Europe/Warsaw"
+
 
 def _hourly(n_days=40, start="2023-12-31 23:00"):
     """Hourly raw frame (target + load) over whole local (winter) days."""
@@ -56,6 +59,7 @@ def _build(cfg, df=None):
         cfg.data.target_col,
         temporal=cfg.temporal,
         drop_na=False,
+        tz=TZ,
     )
 
 
@@ -197,7 +201,8 @@ class TestLoadWeightedTargetFeaturise:
         raw["load_mw"] = np.tile(np.r_[np.ones(12), np.full(12, 3.0)], 3)
         cfg = self._cfg("load_weighted")
         out, _ = build_features(
-            raw, cfg.features, "price_eur_mwh", temporal=cfg.temporal, drop_na=False
+            raw, cfg.features, "price_eur_mwh", temporal=cfg.temporal, drop_na=False,
+            tz=TZ,
         )
         hours = np.arange(24, dtype=float)
         weights = np.r_[np.ones(12), np.full(12, 3.0)]
@@ -216,6 +221,7 @@ class TestLoadWeightedTargetFeaturise:
             "price_eur_mwh",
             temporal=cfg.temporal,
             drop_na=False,
+            tz=TZ,
         )
         assert list(out["price_eur_mwh"]) == [11.5, 35.5, 59.5]
 
@@ -225,5 +231,6 @@ class TestLoadWeightedTargetFeaturise:
         raw = _hourly(n_days=3).drop(columns="load_mw")
         with pytest.raises(ValueError, match="make ingest"):
             build_features(
-                raw, cfg.features, "price_eur_mwh", temporal=cfg.temporal
+                raw, cfg.features, "price_eur_mwh", temporal=cfg.temporal,
+                tz=TZ,
             )

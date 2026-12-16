@@ -31,6 +31,7 @@ import mlflow
 import yaml
 from pydantic import ValidationError
 
+from src.common.columns import HORIZON_STEP_COL
 from src.common.errors import ConfigError
 from src.common.mlflow_errors import alias_version, is_not_found, unavailable
 from src.common.schema import FeatureSchema
@@ -42,7 +43,6 @@ from src.evaluation.reporting import (
     load_model_from_registry,
 )
 from src.features.lookback import encoder_context_hours
-from src.training.horizon import HORIZON_STEP_COL
 from src.training.sequence import requires_context
 
 MODULE_LOGGER_NAME = "src.serving.registry"

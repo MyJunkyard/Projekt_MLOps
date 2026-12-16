@@ -40,21 +40,19 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from src.common.clock import (
-    DAYS_PER_PERIOD,
+from src.common.clock import DAYS_PER_PERIOD, SLOTS_PER_DAY, fresh_lag, origin_utc
+from src.common.columns import (
     DELIVERY_DATE_COL,
+    HORIZON_STEP_COL,
     SLOT_COL,
-    SLOTS_PER_DAY,
-    fresh_lag,
-    origin_utc,
+    TIMESTAMP_COL,
+    Y_PRED_COL,
+    Y_TRUE_COL,
 )
 from src.common.metrics import compute_metrics
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.common.splits import split_ids_for_dates
 from src.config.models import DataConfig
-
-#: Feature added to the stacked ``shared`` dataset.
-HORIZON_STEP_COL = "horizon_step"
 
 #: Longest hourly horizon: 7 delivery days.
 MAX_HOURLY_HORIZON = 7 * SLOTS_PER_DAY
@@ -243,7 +241,7 @@ def assemble_grid(
         keys = pd.MultiIndex.from_arrays([targets, np.full(n, slot)])
         at_target = keyed.reindex(keys)
         Y[:, h] = at_target[target_col].to_numpy(dtype=float)
-        stamps = pd.DatetimeIndex(at_target["timestamp"])
+        stamps = pd.DatetimeIndex(at_target[TIMESTAMP_COL])
         target_ts[:, h] = (stamps.tz_convert(None) if stamps.tz else stamps).to_numpy()
         target_dates[:, h] = targets.to_numpy()
         by_offset: dict[int, list[str]] = {}
@@ -488,13 +486,13 @@ def long_predictions(
     return pd.DataFrame(
         {
             "origin_timestamp": pd.to_datetime(origin_ts, utc=True),
-            "horizon_step": np.tile(np.arange(1, horizon + 1), n),
+            HORIZON_STEP_COL: np.tile(np.arange(1, horizon + 1), n),
             "lead": np.tile(layout.lead, n),
-            "timestamp": pd.to_datetime(part.target_ts.ravel(), utc=True),
-            "delivery_date": part.target_dates.ravel(),
-            "slot": np.tile(layout.slot, n),
-            "y_true": Y_true.ravel(),
-            "y_pred": Y_pred.ravel(),
+            TIMESTAMP_COL: pd.to_datetime(part.target_ts.ravel(), utc=True),
+            DELIVERY_DATE_COL: part.target_dates.ravel(),
+            SLOT_COL: np.tile(layout.slot, n),
+            Y_TRUE_COL: Y_true.ravel(),
+            Y_PRED_COL: Y_pred.ravel(),
         }
     )
 

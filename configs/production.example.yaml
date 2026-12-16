@@ -30,7 +30,6 @@ data:
   superset_dir: data/processed/superset/  # featurise writes the superset; train/evaluate read it
   reference_path: data/reference/reference.parquet
   target_col: price_eur_mwh
-  date_col: timestamp
   # Train/val/test split. Boundaries are local delivery dates, half-open:
   # train < train_end <= val < val_end <= test < test_end.
   #   fixed:   train_end / val_end (and optionally test_end) set below; every

@@ -31,7 +31,8 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
-from src.common.clock import DAYS_PER_PERIOD, DELIVERY_DATE_COL, SLOT_COL, fresh_lag
+from src.common.clock import DAYS_PER_PERIOD, fresh_lag
+from src.common.columns import DELIVERY_DATE_COL, SLOT_COL
 from src.common.metrics import compute_metrics
 from src.training.horizon import score_steps
 

@@ -25,7 +25,14 @@ import pandas as pd
 
 matplotlib.use("Agg")  # headless backend (no display needed)
 
-from src.common.clock import DELIVERY_DATE_COL, SLOT_COL  # noqa: E402
+from src.common.columns import (  # noqa: E402
+    DELIVERY_DATE_COL,
+    HORIZON_STEP_COL,
+    SLOT_COL,
+    TIMESTAMP_COL,
+    Y_PRED_COL,
+    Y_TRUE_COL,
+)
 from src.common.logsetup import setup_logging  # noqa: E402
 from src.common.schema import FeatureSchema  # noqa: E402
 from src.common.selection import drop_selected_nan_rows, open_superset  # noqa: E402
@@ -45,12 +52,7 @@ from src.evaluation.reporting import (  # noqa: E402
     resolve_evaluate_columns,
 )
 from src.training.baselines import target_lookup  # noqa: E402
-from src.training.horizon import (  # noqa: E402
-    HORIZON_STEP_COL,
-    long_predictions,
-    predict_origins,
-    score_steps,
-)
+from src.training.horizon import long_predictions, predict_origins, score_steps
 from src.training.loader import (  # noqa: E402
     build_horizon_bundle,
     lead0_view,
@@ -162,9 +164,9 @@ def score_run_predictions(
     test = clean[test_mask].reset_index(drop=True)
     return pd.DataFrame(
         {
-            "timestamp": test[cfg.data.date_col].to_numpy(),
-            "y_true": test[target_col].to_numpy(dtype=float),
-            "y_pred": np.asarray(model.predict(test[feature_cols]), dtype=float),
+            TIMESTAMP_COL: test[TIMESTAMP_COL].to_numpy(),
+            Y_TRUE_COL: test[target_col].to_numpy(dtype=float),
+            Y_PRED_COL: np.asarray(model.predict(test[feature_cols]), dtype=float),
             DELIVERY_DATE_COL: test[DELIVERY_DATE_COL].to_numpy(),
             SLOT_COL: test[SLOT_COL].to_numpy(),
         }

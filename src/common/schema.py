@@ -42,6 +42,13 @@ import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from src.common.atomic import write_text_atomic
+from src.common.columns import (
+    DELIVERY_DATE_COL,
+    DST_FILLED_COL,
+    IS_IMPUTED_COL,
+    SLOT_COL,
+    TIMESTAMP_COL,
+)
 from src.common.families import Availability, availability_of
 
 MODULE_LOGGER_NAME = "src.common.schema"
@@ -288,7 +295,7 @@ class FeatureSchema(BaseModel):
 
 
 #: Identifier columns of a superset besides the timestamp.
-_KEY_COLUMNS: dict[str, str] = {"delivery_date": "datetime64[ns]", "slot": "int64"}
+_KEY_COLUMNS: dict[str, str] = {DELIVERY_DATE_COL: "datetime64[ns]", SLOT_COL: "int64"}
 
 #: Families whose values describe the target period (``alignment="target"``).
 _TARGET_ALIGNED_FAMILIES = frozenset(
@@ -310,8 +317,8 @@ def schema_from_dataframe(
     *,
     target_col: str,
     families: Mapping[str, str],
-    timestamp_col: str = "timestamp",
-    meta_cols: tuple[str, ...] = ("is_imputed", "is_dst_filled"),
+    timestamp_col: str = TIMESTAMP_COL,
+    meta_cols: tuple[str, ...] = (IS_IMPUTED_COL, DST_FILLED_COL),
     alignments: Mapping[str, Alignment] | None = None,
 ) -> FeatureSchema:
     """Build a schema for a hand-made frame (tests, bootstrapping).

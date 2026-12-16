@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.common.columns import TIMESTAMP_COL
 from src.common.errors import SyntheticDataRefusedError
 from src.config.models import EntsoeConfig, ExternalCrossBorderConfig, flow_column
 from src.ingestion.cache import (
@@ -75,7 +76,7 @@ def _hourly_series(frame: pd.DataFrame, name: str) -> pd.Series:
     else:
         series = frame.iloc[:, 0].astype(float)
     hourly = complete_hour_means(series)
-    hourly.index.name = "timestamp"
+    hourly.index.name = TIMESTAMP_COL
     return hourly.rename(name)
 
 
@@ -214,7 +215,7 @@ def download_cross_border_flows(
         )
 
     out = pd.DataFrame(columns).sort_index()
-    out.index.name = "timestamp"
+    out.index.name = TIMESTAMP_COL
     return out.reset_index()
 
 
@@ -318,7 +319,7 @@ def ingest_cross_border_flows(
             entry["date_range"],
         )
         df = cache.read(_CACHE_KEY, start, end)
-        return df[["timestamp", *wanted]], entry["source"]
+        return df[[TIMESTAMP_COL, *wanted]], entry["source"]
 
     log_plan("cross-border flows", plan, entry)
     cached_window = plan.window
@@ -348,7 +349,7 @@ def ingest_cross_border_flows(
         )
         df = generate_synthetic_flows(
             pd.date_range(start=start, end=end, freq="h", tz="UTC"), neighbours
-        ).reset_index(names="timestamp")
+        ).reset_index(names=TIMESTAMP_COL)
         source = SOURCE_SYNTHETIC
         cached_window = (start, end)
 
@@ -363,4 +364,4 @@ def ingest_cross_border_flows(
         },
         window=cached_window,
     )
-    return clip_to_window(df, start, end)[["timestamp", *wanted]], source
+    return clip_to_window(df, start, end)[[TIMESTAMP_COL, *wanted]], source

@@ -23,6 +23,9 @@ from src.features.main import (
     train_val_test_split,
 )
 
+#: Market timezone of the PL bidding zone.
+TZ = "Europe/Warsaw"
+
 
 class TestLoadRawData:
     def test_loads_csv_with_timestamp(self, raw_csv_path, sample_df):
@@ -442,7 +445,8 @@ class TestWeatherDerivatives:
             smooth_windows=[3],
         )
         out, schema = build_features(
-            raw, features, "price_eur_mwh", weather=weather, drop_na=False
+            raw, features, "price_eur_mwh", weather=weather, drop_na=False,
+            tz=TZ,
         )
         expected = {
             f"{loc}__{var}_diff_{n}_w3"
@@ -463,7 +467,8 @@ class TestWeatherDerivatives:
             variables=["temperature_2m"], order=[1], smooth_windows=[1]
         )
         out, _ = build_features(
-            raw, features, "price_eur_mwh", weather=weather, drop_na=False
+            raw, features, "price_eur_mwh", weather=weather, drop_na=False,
+            tz=TZ,
         )
         known = out.dropna(subset=["warsaw__temperature_2m_diff_1_w1"])
         assert len(known) > 0
@@ -475,7 +480,8 @@ class TestWeatherDerivatives:
         raw, weather = _weather_inputs()
         features = _weather_features(variables=["temperature_2m"])
         out, _ = build_features(
-            raw, features, "price_eur_mwh", weather=weather, drop_na=False
+            raw, features, "price_eur_mwh", weather=weather, drop_na=False,
+            tz=TZ,
         )
         per_day = out.groupby("delivery_date")["warsaw__temperature_2m_recent_0h"]
         assert (per_day.nunique(dropna=False) == 1).all()
@@ -485,7 +491,8 @@ class TestWeatherDerivatives:
         raw, weather = _weather_inputs()
         features = _weather_features(variables=["wind_speed_100m"])
         out, schema = build_features(
-            raw, features, "price_eur_mwh", weather=weather, drop_na=False
+            raw, features, "price_eur_mwh", weather=weather, drop_na=False,
+            tz=TZ,
         )
         level = schema.select(family="weather.level")
         assert level and not any("_diff_" in c for c in level)
@@ -496,7 +503,8 @@ class TestWeatherDerivatives:
         raw, weather = _weather_inputs()
         features = _weather_features(enabled=False)
         _, schema = build_features(
-            raw, features, "price_eur_mwh", weather=weather, drop_na=False
+            raw, features, "price_eur_mwh", weather=weather, drop_na=False,
+            tz=TZ,
         )
         assert schema.select(family="weather.derivative") == []
 
@@ -506,7 +514,7 @@ class TestWeatherDerivatives:
         weather["gdansk"] = weather["gdansk"].drop(columns=["wind_speed_100m"])
         features = _weather_features(variables=["wind_speed_100m"])
         with pytest.raises(ValueError, match="gdansk.*make ingest"):
-            build_features(raw, features, "price_eur_mwh", weather=weather)
+            build_features(raw, features, "price_eur_mwh", weather=weather, tz=TZ)
 
 
 class TestTrainValTestSplit:
@@ -569,6 +577,7 @@ class TestMaterializeSuperset:
             config.data.target_col,
             weather=None,
             drop_na=False,
+            tz=TZ,
         )
 
     def _materialize(self, tmp_path, config, **overrides):

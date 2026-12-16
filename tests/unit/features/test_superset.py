@@ -16,6 +16,9 @@ from src.common.superset import superset_paths
 from src.config.models import PipelineConfig
 from src.features.main import build_features, materialize_superset
 
+#: Market timezone of the PL bidding zone.
+TZ = "Europe/Warsaw"
+
 
 @pytest.fixture
 def superset_config(tmp_path, sample_df):
@@ -58,6 +61,7 @@ class TestDerivativeColumnsScoped:
             superset_config.data.target_col,
             weather=None,
             drop_na=False,
+            tz=TZ,
         )
         materialize_superset(built, schema, superset_config)
 
@@ -83,6 +87,7 @@ class TestSidecarDrivesFeatureNames:
             superset_config.data.target_col,
             weather=None,
             drop_na=False,
+            tz=TZ,
         )
         materialize_superset(built, schema, superset_config)
 
@@ -108,6 +113,7 @@ class TestFrameAndSchemaPreserved:
             superset_config.data.target_col,
             weather=None,
             drop_na=False,
+            tz=TZ,
         )
         materialize_superset(built, schema, superset_config)
 
@@ -127,6 +133,7 @@ class TestWarmupNanRowsRetained:
             superset_config.data.target_col,
             weather=None,
             drop_na=False,
+            tz=TZ,
         )
         materialize_superset(built, schema, superset_config)
 

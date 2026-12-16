@@ -520,7 +520,8 @@ def sample_superset_frame() -> tuple[pd.DataFrame, FeatureSchema]:
         }
     )
     frame, schema = build_features(
-        raw, features, "price_eur_mwh", weather=weather, drop_na=False
+        raw, features, "price_eur_mwh", weather=weather, drop_na=False,
+        tz="Europe/Warsaw",
     )
     # Deliberate gap: 3 consecutive hours of delivery day 2024-01-05 missing
     # (inside the 7-day warm-up of the weekly feature).

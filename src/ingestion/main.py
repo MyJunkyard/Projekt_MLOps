@@ -9,9 +9,10 @@ acquired for one window, resolved once from ``data.entsoe.start_date`` /
 """
 
 import logging
-from pathlib import Path
 
+from src.common.columns import TIMESTAMP_COL
 from src.common.logsetup import setup_logging
+from src.common.paths import raw_prices_csv
 from src.config import load_config
 from src.ingestion.cache import RefreshPolicy, clip_to_window
 from src.ingestion.cross_border import ingest_cross_border_flows
@@ -152,7 +153,7 @@ def main(full_refresh: bool = False) -> None:
             refresh,
         )
         generation_df = clip_to_window(generation_df, window.start, window.end)
-        df = df.merge(hourly_frame(generation_df), on="timestamp", how="outer")
+        df = df.merge(hourly_frame(generation_df), on=TIMESTAMP_COL, how="outer")
         run_sources["entsoe/generation"] = generation_source
         late_start_cols = [
             f"{source}_mw" for source in cfg.features.external.generation.sources
@@ -177,7 +178,7 @@ def main(full_refresh: bool = False) -> None:
             refresh,
         )
         flows_df = clip_to_window(flows_df, window.start, window.end)
-        df = df.merge(hourly_frame(flows_df), on="timestamp", how="outer")
+        df = df.merge(hourly_frame(flows_df), on=TIMESTAMP_COL, how="outer")
         run_sources["entsoe/cross_border"] = flows_source
     else:
         logger.debug("external.cross_border disabled — skipping flow ingest")
@@ -206,7 +207,7 @@ def main(full_refresh: bool = False) -> None:
         late_start_cols=late_start_cols,
         never_fill=[cfg.data.target_col],
     )
-    target_missing = df.loc[df[cfg.data.target_col].isna(), "timestamp"]
+    target_missing = df.loc[df[cfg.data.target_col].isna(), TIMESTAMP_COL]
     if not target_missing.empty:
         shown = ", ".join(f"{t:%Y-%m-%d %H:%M}Z" for t in target_missing.iloc[:10])
         logger.error(
@@ -257,7 +258,7 @@ def main(full_refresh: bool = False) -> None:
     imputation_stats["n_dropped_rows"] = n_dropped
 
     # Save
-    output_path = Path(raw_path) / "entsoe_prices.csv"
+    output_path = raw_prices_csv(raw_path)
     csv_hash = save_raw_data(df, str(output_path))
 
     # Write manifest — includes imputation/drop stats and the provenance

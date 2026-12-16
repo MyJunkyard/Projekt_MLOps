@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from src.common.columns import TIMESTAMP_COL
 from src.config.models import LOAD_COLUMN, PipelineConfig
 from src.ingestion.cache import DEFAULT_REFRESH, CsvCache, RefreshPolicy, log_plan
 from src.ingestion.forecasts import ForecastInputs
@@ -115,7 +116,7 @@ def ingest_forecast_inputs(
                 )
                 cache.write(
                     location,
-                    frame[["timestamp", *leaf.variables]],
+                    frame[[TIMESTAMP_COL, *leaf.variables]],
                     SOURCE_PREVIOUS_RUNS,
                     list(leaf.variables),
                     extra=require,
@@ -146,7 +147,7 @@ def ingest_forecast_inputs(
             )
             cache.write(
                 _LOAD_KEY,
-                frame[["timestamp", LOAD_COLUMN]],
+                frame[[TIMESTAMP_COL, LOAD_COLUMN]],
                 SOURCE_ENTSOE,
                 [LOAD_COLUMN],
                 extra={"bidding_zone": zone},
@@ -194,7 +195,7 @@ def load_forecast_inputs(
                     f"{list(leaf.variables)} — run `make ingest`"
                 )
             frame = cache.read(location, start, end)
-            weather[location] = frame[["timestamp", *leaf.variables]]
+            weather[location] = frame[[TIMESTAMP_COL, *leaf.variables]]
     load = None
     if forecast.load.enabled:
         cache = load_forecast_cache(raw_dir)
@@ -207,5 +208,5 @@ def load_forecast_inputs(
                 f"no load forecast cache covering {start} .. {end} for {zone} — "
                 "run `make ingest`"
             )
-        load = cache.read(_LOAD_KEY, start, end)[["timestamp", LOAD_COLUMN]]
+        load = cache.read(_LOAD_KEY, start, end)[[TIMESTAMP_COL, LOAD_COLUMN]]
     return ForecastInputs(weather=weather, load=load)

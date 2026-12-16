@@ -17,6 +17,7 @@ from collections.abc import Sequence
 
 import pandas as pd
 
+from src.common.columns import TIMESTAMP_COL
 from src.config.models import MAX_WEATHER_FORECAST_DAYS, MAX_WEATHER_PAST_DAYS
 from src.ingestion.weather.locations import validate_location
 from src.ingestion.weather.openmeteo import (
@@ -86,7 +87,7 @@ def download_weather_forecast(
         "Forecast-API vintage for %s: %d hours (%s .. %s)",
         location,
         len(frame),
-        frame["timestamp"].min() if len(frame) else None,
-        frame["timestamp"].max() if len(frame) else None,
+        frame[TIMESTAMP_COL].min() if len(frame) else None,
+        frame[TIMESTAMP_COL].max() if len(frame) else None,
     )
     return frame

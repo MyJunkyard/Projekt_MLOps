@@ -17,6 +17,7 @@ from collections.abc import Sequence
 
 import pandas as pd
 
+from src.common.columns import TIMESTAMP_COL
 from src.ingestion.weather.locations import validate_location
 from src.ingestion.weather.openmeteo import (
     OpenMeteoError,
@@ -145,7 +146,7 @@ def download_previous_runs(
             location,
         )
         chunks.append(parse_hourly_response(payload, location, fields))
-    frame = pd.concat(chunks, ignore_index=True).set_index("timestamp").sort_index()
+    frame = pd.concat(chunks, ignore_index=True).set_index(TIMESTAMP_COL).sort_index()
     frame = frame[~frame.index.duplicated(keep="last")]
     frame.columns = list(variables)
     logger.info(

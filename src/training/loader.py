@@ -22,7 +22,8 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from src.common.clock import DELIVERY_DATE_COL, SLOT_COL, SLOTS_PER_DAY, market_tz
+from src.common.clock import SLOTS_PER_DAY, market_tz
+from src.common.columns import DELIVERY_DATE_COL, SLOT_COL
 from src.common.hashing import get_git_commit_hash
 from src.common.schema import FeatureSchema
 from src.common.selection import (

@@ -56,8 +56,10 @@ import numpy as np
 import pandas as pd
 
 from src.common.atomic import write_parquet_atomic, write_text_atomic
-from src.common.clock import cutoff_utc, day_start_utc, market_tz, origin_utc
+from src.common.clock import ONE_HOUR, cutoff_utc, day_start_utc, market_tz, origin_utc
+from src.common.columns import TIMESTAMP_COL
 from src.common.errors import DataUnavailableError
+from src.common.paths import raw_prices_csv
 from src.common.schema import FeatureSchema
 from src.config.models import LOAD_COLUMN, PipelineConfig
 from src.features.forecast import (
@@ -89,9 +91,6 @@ Builder = Literal["live", "archive"]
 TARGET_LEAF = "target"
 #: ``leaf`` of every weather series.
 WEATHER_LEAF = "weather"
-
-_ONE_HOUR = pd.Timedelta(hours=1)
-_RAW_FILE = "entsoe_prices.csv"
 
 
 class MissingInputsError(DataUnavailableError, RuntimeError):
@@ -150,7 +149,7 @@ def series_cutoffs(
         run_cfg.data.target_col: SeriesCutoff(
             run_cfg.data.target_col,
             TARGET_LEAF,
-            day_start_utc(dates, tz)[0] - _ONE_HOUR,
+            day_start_utc(dates, tz)[0] - ONE_HOUR,
         )
     }
     for name, leaf in run_cfg.features.external.leaves().items():
@@ -192,7 +191,7 @@ def snapshot_start(
     hours = required_history_hours(
         run_cfg.features, run_cfg.temporal, max_stale_hours, context_hours
     )
-    return day_start - hours * _ONE_HOUR
+    return day_start - hours * ONE_HOUR
 
 
 # ---------------------------------------------------------------------------
@@ -228,12 +227,12 @@ class InputSnapshot:
         if name.startswith(FORECAST_SERIES_PREFIX):
             return _forecast_series(self.forecasts, name)
         if name in self.raw.columns:
-            return self.raw.set_index("timestamp")[name]
+            return self.raw.set_index(TIMESTAMP_COL)[name]
         location, variable = parse_weather_feature_name(name)
         frame = self.weather.get(location)
         if frame is None or variable not in frame.columns:
             return pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC"))
-        return frame.set_index("timestamp")[variable]
+        return frame.set_index(TIMESTAMP_COL)[variable]
 
 
 _EMPTY = pd.Series(dtype=float, index=pd.DatetimeIndex([], tz="UTC"))
@@ -244,12 +243,12 @@ def _forecast_series(forecasts: ForecastInputs, name: str) -> pd.Series:
     bare = name.removeprefix(FORECAST_SERIES_PREFIX)
     if bare == LOAD_COLUMN:
         load = forecasts.load
-        return _EMPTY if load is None else load.set_index("timestamp")[LOAD_COLUMN]
+        return _EMPTY if load is None else load.set_index(TIMESTAMP_COL)[LOAD_COLUMN]
     location, variable = parse_weather_feature_name(bare)
     frame = forecasts.weather.get(location)
     if frame is None or variable not in frame.columns:
         return _EMPTY
-    return frame.set_index("timestamp")[variable]
+    return frame.set_index(TIMESTAMP_COL)[variable]
 
 
 def delivery_day_hours(
@@ -259,12 +258,12 @@ def delivery_day_hours(
     tz = market_tz(run_cfg.data.entsoe.bidding_zone)
     day = pd.Timestamp(delivery_date).normalize()
     bounds = day_start_utc(pd.DatetimeIndex([day, day + pd.Timedelta(days=1)]), tz)
-    return _hour_grid(bounds[0], bounds[1] - _ONE_HOUR)
+    return _hour_grid(bounds[0], bounds[1] - ONE_HOUR)
 
 
 def _hour_grid(start: pd.Timestamp, end: pd.Timestamp) -> pd.DatetimeIndex:
     """Every UTC hour from ``start`` to ``end`` (both inclusive)."""
-    return pd.date_range(start, end, freq="h", tz="UTC", unit="ns", name="timestamp")
+    return pd.date_range(start, end, freq="h", tz="UTC", unit="ns", name=TIMESTAMP_COL)
 
 
 def _clip(frame: pd.DataFrame, cutoffs: Mapping[str, SeriesCutoff]) -> pd.DataFrame:
@@ -389,12 +388,12 @@ def build_archive_snapshot(
     end = _window_end(run_cfg, delivery_date)
     cutoffs = series_cutoffs(run_cfg, delivery_date)
     columns = [c for c in cutoffs if cutoffs[c].leaf != WEATHER_LEAF]
-    raw_path = Path(cfg.data.raw_path) / _RAW_FILE
+    raw_path = raw_prices_csv(cfg.data.raw_path)
     stored = load_raw_data(str(raw_path))
     missing = [c for c in columns if c not in stored.columns]
     for column in missing:
         stored[column] = np.nan
-    stored = stored.set_index("timestamp").sort_index()
+    stored = stored.set_index(TIMESTAMP_COL).sort_index()
     raw = stored.loc[start:end, columns].reindex(_hour_grid(start, end))
     weather = {}
     area = run_cfg.features.weather
@@ -408,7 +407,7 @@ def build_archive_snapshot(
                 area.variables,
                 allow_synthetic=area.allow_synthetic,
             )
-            weather[location] = frame.set_index("timestamp")[area.variables].reindex(
+            weather[location] = frame.set_index(TIMESTAMP_COL)[area.variables].reindex(
                 _hour_grid(start, end)
             )
     forecasts = None
@@ -512,7 +511,7 @@ def build_live_snapshot(
             valid_end=end,
             # Only hours the vintage had seen end (plus the weather lag): its
             # forecast hours are never taken for observations.
-            min_age=_ONE_HOUR * (1 + area.availability_lag_hours),
+            min_age=ONE_HOUR * (1 + area.availability_lag_hours),
         )
         wide = _store_frame(vintages, grid).reindex(columns=names)
         for location in area.locations:
@@ -688,7 +687,7 @@ def check_coverage(
         if known.empty:
             missing[name] = f"no values up to {cutoff.cutoff}"
             continue
-        hours = int((cutoff.cutoff - known.index.max()) / _ONE_HOUR)
+        hours = int((cutoff.cutoff - known.index.max()) / ONE_HOUR)
         behind[name] = hours
         if hours == 0:
             continue
@@ -732,7 +731,7 @@ def _forecast_gap(
         return f"{absent} of the {len(hours)} hours of {day} missing"
     history = forecast_history_hours(run_cfg.features)
     if history and name != forecast_series(LOAD_COLUMN):
-        window = _hour_grid(hours[0] - history * _ONE_HOUR, hours[0] - _ONE_HOUR)
+        window = _hour_grid(hours[0] - history * ONE_HOUR, hours[0] - ONE_HOUR)
         present = int(values.reindex(window).notna().sum())
         if present < history // 2:
             return f"only {present} of the {history} hours of history before D"
@@ -766,7 +765,7 @@ def _forecasts_frame(forecasts: ForecastInputs) -> pd.DataFrame | None:
     parts = []
     for location, frame in forecasts.weather.items():
         parts.append(
-            frame.set_index("timestamp").rename(
+            frame.set_index(TIMESTAMP_COL).rename(
                 columns=lambda c, loc=location: forecast_series(
                     weather_feature_name(c, loc)
                 )
@@ -774,7 +773,7 @@ def _forecasts_frame(forecasts: ForecastInputs) -> pd.DataFrame | None:
         )
     if forecasts.load is not None:
         parts.append(
-            forecasts.load.set_index("timestamp").rename(
+            forecasts.load.set_index(TIMESTAMP_COL).rename(
                 columns={LOAD_COLUMN: forecast_series(LOAD_COLUMN)}
             )
         )
@@ -788,21 +787,22 @@ def _read_forecasts(path: Path) -> ForecastInputs:
     if not path.exists():
         return ForecastInputs()
     frame = pd.read_parquet(path)
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True).dt.as_unit("ns")
+    stamps = pd.to_datetime(frame[TIMESTAMP_COL], utc=True)
+    frame[TIMESTAMP_COL] = stamps.dt.as_unit("ns")
     weather: dict[str, list[str]] = {}
     load = None
-    for column in frame.columns.drop("timestamp"):
+    for column in frame.columns.drop(TIMESTAMP_COL):
         bare = column.removeprefix(FORECAST_SERIES_PREFIX)
         if bare == LOAD_COLUMN:
-            load = frame[["timestamp", column]].rename(columns={column: LOAD_COLUMN})
+            load = frame[[TIMESTAMP_COL, column]].rename(columns={column: LOAD_COLUMN})
         else:
             weather.setdefault(parse_weather_feature_name(bare)[0], []).append(column)
     return ForecastInputs(
         weather={
-            location: frame[["timestamp", *columns]].rename(
+            location: frame[[TIMESTAMP_COL, *columns]].rename(
                 columns=lambda c: (
                     c
-                    if c == "timestamp"
+                    if c == TIMESTAMP_COL
                     else parse_weather_feature_name(
                         c.removeprefix(FORECAST_SERIES_PREFIX)
                     )[1]
@@ -831,9 +831,9 @@ def save_snapshot(
         inputs_dir, snapshot.builder, model_type, snapshot.delivery_date
     )
     parquet.parent.mkdir(parents=True, exist_ok=True)
-    frame = snapshot.raw.set_index("timestamp")
+    frame = snapshot.raw.set_index(TIMESTAMP_COL)
     for location, weather in snapshot.weather.items():
-        renamed = weather.set_index("timestamp").rename(
+        renamed = weather.set_index(TIMESTAMP_COL).rename(
             columns=lambda c, loc=location: weather_feature_name(c, loc)
         )
         frame = frame.join(renamed, how="outer")
@@ -878,10 +878,11 @@ def load_snapshot(
             f"--model-type {model_type}`"
         )
     frame = pd.read_parquet(parquet)
-    frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True).dt.as_unit("ns")
+    stamps = pd.to_datetime(frame[TIMESTAMP_COL], utc=True)
+    frame[TIMESTAMP_COL] = stamps.dt.as_unit("ns")
     weather_cols: dict[str, list[str]] = {}
-    raw_cols = ["timestamp"]
-    for column in frame.columns.drop("timestamp"):
+    raw_cols = [TIMESTAMP_COL]
+    for column in frame.columns.drop(TIMESTAMP_COL):
         try:
             location, _ = parse_weather_feature_name(column)
         except ValueError:
@@ -889,9 +890,9 @@ def load_snapshot(
         else:
             weather_cols.setdefault(location, []).append(column)
     weather = {
-        location: frame[["timestamp", *columns]].rename(
+        location: frame[[TIMESTAMP_COL, *columns]].rename(
             columns=lambda c: (
-                c if c == "timestamp" else parse_weather_feature_name(c)[1]
+                c if c == TIMESTAMP_COL else parse_weather_feature_name(c)[1]
             )
         )
         for location, columns in weather_cols.items()

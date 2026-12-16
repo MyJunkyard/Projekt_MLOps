@@ -27,6 +27,14 @@ import logging
 import numpy as np
 import pandas as pd
 
+from src.common.columns import (
+    DELIVERY_DATE_COL,
+    DST_FILLED_COL,
+    IS_IMPUTED_COL,
+    SLOT_COL,
+    TIMESTAMP_COL,
+)
+
 MODULE_LOGGER_NAME = "src.common.clock"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
@@ -39,14 +47,9 @@ SLOTS_PER_DAY = 24
 #: The local hour that is missing (spring) or repeated (autumn) on DST days.
 DST_SLOT = 2
 
-#: Flag column marking the interpolated spring-DST slot.
-DST_FILLED_COL = "is_dst_filled"
-
-DELIVERY_DATE_COL = "delivery_date"
-SLOT_COL = "slot"
-
-_ONE_HOUR = pd.Timedelta(hours=1)
-_ONE_DAY = pd.Timedelta(days=1)
+#: One hour and one day, for timestamp arithmetic.
+ONE_HOUR = pd.Timedelta(hours=1)
+ONE_DAY = pd.Timedelta(days=1)
 
 
 def market_tz(zone: str) -> str:
@@ -140,7 +143,7 @@ def origin_utc(dates: pd.DatetimeIndex | pd.Series, tz: str) -> pd.DatetimeIndex
     """
     local = (
         pd.DatetimeIndex(dates).normalize()
-        - _ONE_DAY
+        - ONE_DAY
         + pd.Timedelta(hours=ORIGIN_LOCAL_HOUR)
     )
     return _local_to_utc(local, tz)
@@ -172,7 +175,7 @@ def cutoff_utc(
             f"publication_lag_hours must be >= 0, got {publication_lag_hours}"
         )
     origins = origin_utc(dates, tz)
-    return origins - _ONE_HOUR - pd.Timedelta(hours=publication_lag_hours)
+    return origins - ONE_HOUR - pd.Timedelta(hours=publication_lag_hours)
 
 
 def cutoff_slot(publication_lag_hours: int) -> int:
@@ -264,9 +267,9 @@ def slot_frame(df: pd.DataFrame, tz: str) -> pd.DataFrame:
         ValueError: If ``timestamp`` is missing or a value column is neither
             numeric nor boolean.
     """
-    if "timestamp" not in df.columns:
+    if TIMESTAMP_COL not in df.columns:
         raise ValueError("slot_frame needs a 'timestamp' column")
-    value_cols = [c for c in df.columns if c != "timestamp"]
+    value_cols = [c for c in df.columns if c != TIMESTAMP_COL]
     bool_cols = [c for c in value_cols if pd.api.types.is_bool_dtype(df[c])]
     num_cols = [
         c
@@ -278,10 +281,10 @@ def slot_frame(df: pd.DataFrame, tz: str) -> pd.DataFrame:
         logger.error("slot_frame: non-numeric value columns %s", other)
         raise ValueError(f"slot_frame: columns {other} are neither numeric nor bool")
 
-    work = df.sort_values("timestamp").copy()
-    work[DELIVERY_DATE_COL] = delivery_dates(work["timestamp"], tz)
-    work[SLOT_COL] = slots(work["timestamp"], tz)
-    aggregations: dict[str, str] = {"timestamp": "first"}
+    work = df.sort_values(TIMESTAMP_COL).copy()
+    work[DELIVERY_DATE_COL] = delivery_dates(work[TIMESTAMP_COL], tz)
+    work[SLOT_COL] = slots(work[TIMESTAMP_COL], tz)
+    aggregations: dict[str, str] = {TIMESTAMP_COL: "first"}
     aggregations.update(dict.fromkeys(num_cols, "mean"))
     aggregations.update(dict.fromkeys(bool_cols, "any"))
     grouped = work.groupby([DELIVERY_DATE_COL, SLOT_COL], sort=True).agg(aggregations)
@@ -291,7 +294,7 @@ def slot_frame(df: pd.DataFrame, tz: str) -> pd.DataFrame:
         [days, range(SLOTS_PER_DAY)], names=[DELIVERY_DATE_COL, SLOT_COL]
     )
     out = grouped.reindex(full_index)
-    missing = out["timestamp"].isna().to_numpy()
+    missing = out[TIMESTAMP_COL].isna().to_numpy()
 
     local_naive = pd.DatetimeIndex(
         full_index.get_level_values(DELIVERY_DATE_COL)
@@ -302,7 +305,7 @@ def slot_frame(df: pd.DataFrame, tz: str) -> pd.DataFrame:
     nonexistent = np.asarray(expected.isna())
     dst_filled = missing & nonexistent
 
-    timestamps = pd.Series(out["timestamp"].to_numpy(), index=out.index)
+    timestamps = pd.Series(out[TIMESTAMP_COL].to_numpy(), index=out.index)
     fill_gaps = missing & ~nonexistent
     timestamps[fill_gaps] = expected[fill_gaps]
     if dst_filled.any():
@@ -314,10 +317,10 @@ def slot_frame(df: pd.DataFrame, tz: str) -> pd.DataFrame:
         timestamps[dst_filled] = (
             prev_ts[dst_filled].to_numpy() + pd.Timedelta(minutes=30)
         )
-    out["timestamp"] = pd.to_datetime(timestamps.to_numpy(), utc=True)
+    out[TIMESTAMP_COL] = pd.to_datetime(timestamps.to_numpy(), utc=True)
     for col in bool_cols:
         filled = out[col].astype("boolean").fillna(False).astype(bool)
-        if col == "is_imputed":
+        if col == IS_IMPUTED_COL:
             filled = filled | dst_filled
         out[col] = filled
     out[DST_FILLED_COL] = dst_filled
@@ -327,5 +330,5 @@ def slot_frame(df: pd.DataFrame, tz: str) -> pd.DataFrame:
             int(fill_gaps.sum()),
         )
     out = out.reset_index()
-    ordered = ["timestamp", DELIVERY_DATE_COL, SLOT_COL, *num_cols, *bool_cols]
+    ordered = [TIMESTAMP_COL, DELIVERY_DATE_COL, SLOT_COL, *num_cols, *bool_cols]
     return out[[*ordered, DST_FILLED_COL]]

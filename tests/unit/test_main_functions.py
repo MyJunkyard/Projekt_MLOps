@@ -152,7 +152,8 @@ class TestTrainMain:
         # Featurise materialises the superset (parquet + schema + manifest)
         # plus the reference dataset.
         frame, schema = build_features(
-            raw, cfg.features, cfg.data.target_col, weather=None, drop_na=False
+            raw, cfg.features, cfg.data.target_col, weather=None, drop_na=False,
+            tz="Europe/Warsaw",
         )
         paths = superset_paths(cfg)
         frame.to_parquet(paths.parquet, index=False)
@@ -501,7 +502,12 @@ class TestEvaluateMain:
         # Featurise materialises the superset. A 96-row frame keeps a
         # non-empty 24-row test split after the warm-up NaN drop.
         frame, schema = build_features(
-            sample_df_96, cfg.features, cfg.data.target_col, weather=None, drop_na=False
+            sample_df_96,
+            cfg.features,
+            cfg.data.target_col,
+            weather=None,
+            drop_na=False,
+            tz="Europe/Warsaw",
         )
         paths = superset_paths(cfg)
         frame.to_parquet(paths.parquet, index=False)

@@ -12,6 +12,7 @@ import logging
 
 import pandas as pd
 
+from src.common.columns import TIMESTAMP_COL
 from src.config.models import LOAD_COLUMN, EntsoeConfig
 from src.ingestion.entsoe import download_load_forecast
 from src.ingestion.entsoe_frames import complete_hour_means
@@ -57,7 +58,9 @@ def download_load_forecast_history(
     hourly = complete_hour_means(raw[LOAD_COLUMN])
     frame = pd.DataFrame(
         {
-            "timestamp": pd.DatetimeIndex(hourly.index).tz_convert("UTC").as_unit("ns"),
+            TIMESTAMP_COL: pd.DatetimeIndex(hourly.index)
+            .tz_convert("UTC")
+            .as_unit("ns"),
             LOAD_COLUMN: hourly.to_numpy(dtype=float),
         }
     )

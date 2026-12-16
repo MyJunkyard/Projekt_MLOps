@@ -38,7 +38,8 @@ def _materialise(cfg, tmp_path, loaded):
     cfg.data.superset_dir = str(directory) + "/"
 
     frame, schema = build_features(
-        loaded, cfg.features, cfg.data.target_col, drop_na=False
+        loaded, cfg.features, cfg.data.target_col, drop_na=False,
+        tz="Europe/Warsaw",
     )
     paths = superset_paths(cfg)
     frame.to_parquet(paths.parquet, index=False)

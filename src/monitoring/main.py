@@ -49,6 +49,7 @@ import numpy as np
 import pandas as pd
 
 from src.common.clock import delivery_dates, market_tz
+from src.common.columns import HORIZON_STEP_COL, TIMESTAMP_COL
 from src.common.logsetup import setup_logging
 from src.common.schema import FeatureSchema
 from src.common.selection import (
@@ -76,8 +77,6 @@ MONITORING_KIND = "monitoring"
 ARTIFACT_DIR = "monitoring"
 #: Report label when no run is monitored (reference-file fallback).
 REFERENCE_LABEL = "reference"
-#: Shared-model input built at score time, never a superset column.
-_HORIZON_STEP = "horizon_step"
 
 
 @dataclass(frozen=True)
@@ -134,7 +133,7 @@ class MonitorResult:
 
 def _model_columns(columns: list[str]) -> list[str]:
     """The run's columns without the score-time ``horizon_step`` input."""
-    return [c for c in columns if c != _HORIZON_STEP]
+    return [c for c in columns if c != HORIZON_STEP_COL]
 
 
 def build_reference(
@@ -184,7 +183,7 @@ def build_current(
             f"No superset row is complete in the {len(cols)} monitored columns; "
             "re-run `make featurise`."
         )
-    days = delivery_dates(complete["timestamp"], market_tz(data.entsoe.bidding_zone))
+    days = delivery_dates(complete[TIMESTAMP_COL], market_tz(data.entsoe.bidding_zone))
     newest = np.sort(days.unique())[-window_days:]
     in_window = np.asarray(days.isin(newest))
     return complete.loc[in_window, cols].reset_index(drop=True)

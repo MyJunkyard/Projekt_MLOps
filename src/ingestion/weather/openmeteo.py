@@ -13,6 +13,7 @@ from collections.abc import Sequence
 import pandas as pd
 import requests
 
+from src.common.columns import TIMESTAMP_COL
 from src.common.errors import ExternalServiceError
 from src.common.retry import retry_call
 from src.ingestion.weather.locations import validate_location
@@ -158,20 +159,20 @@ def parse_hourly_response(
         )
 
     timestamps = pd.to_datetime(hourly["time"], utc=True).as_unit("ns")
-    df = pd.DataFrame({"timestamp": timestamps})
+    df = pd.DataFrame({TIMESTAMP_COL: timestamps})
     for variable in variables:
         # `coerce`: the API may return nulls for e.g. radiation at night.
         df[variable] = pd.to_numeric(
             pd.Series(hourly[variable]), errors="coerce"
         ).astype(float)
 
-    if df["timestamp"].duplicated().any():
+    if df[TIMESTAMP_COL].duplicated().any():
         raise OpenMeteoError(
             f"Open-Meteo response for {location!r} contains duplicate "
             "timestamps — refusing to return ambiguous data.",
             transient=False,
         )
-    df = df.sort_values("timestamp").reset_index(drop=True)
+    df = df.sort_values(TIMESTAMP_COL).reset_index(drop=True)
     logger.info(
         "Downloaded %d weather records for %s (%s)",
         len(df),

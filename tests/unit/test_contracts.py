@@ -40,6 +40,9 @@ from src.features.main import build_features, train_val_test_split
 from src.ingestion.main import main as ingest_main
 from src.training.loader import load_superset_features
 
+#: Market timezone of the PL bidding zone.
+TZ = "Europe/Warsaw"
+
 # ---------------------------------------------------------------------------
 # Contract vocabulary (docs/contracts.md §3)
 # ---------------------------------------------------------------------------
@@ -369,7 +372,8 @@ def _write_features(tmp_path, cfg, raw, weather=None):
     from src.features.main import materialize_superset, save_reference_data
 
     out, schema = build_features(
-        raw, cfg.features, cfg.data.target_col, weather=weather, drop_na=False
+        raw, cfg.features, cfg.data.target_col, weather=weather, drop_na=False,
+        tz=TZ,
     )
     paths = materialize_superset(
         out, schema, cfg, config_path=str(tmp_path / "params.yaml")
@@ -611,7 +615,7 @@ class TestFeaturiseOutputContract:
         """
         raw = _raw_df()
         cfg = _make_config(include_load=False)
-        out, schema = build_features(raw, cfg.features, cfg.data.target_col)
+        out, schema = build_features(raw, cfg.features, cfg.data.target_col, tz=TZ)
         assert set(out.columns) == BASE_COLUMNS
         schema.assert_matches_dataframe(out)
 
@@ -619,14 +623,14 @@ class TestFeaturiseOutputContract:
         """Positive: calendar flag on → exactly the configured names."""
         raw = _raw_df()
         cfg = _make_config(_calendar_flags(), include_load=False)
-        out, _ = build_features(raw, cfg.features, cfg.data.target_col)
+        out, _ = build_features(raw, cfg.features, cfg.data.target_col, tz=TZ)
         assert set(out.columns) == BASE_COLUMNS | set(CALENDAR_COLUMNS)
 
     def test_price_history_columns_match_config(self):
         """Positive: recent, rolling and seasonal price columns, no others."""
         raw = _raw_df()
         cfg = _make_config(_lags_flags(), include_load=False)
-        out, schema = build_features(raw, cfg.features, cfg.data.target_col)
+        out, schema = build_features(raw, cfg.features, cfg.data.target_col, tz=TZ)
         assert set(out.columns) - BASE_COLUMNS == {
             "price_eur_mwh_recent_0h",
             "price_eur_mwh_recent_23h",
@@ -642,7 +646,7 @@ class TestFeaturiseOutputContract:
         """Positive: {target}_diff_{n}_w{window} for each order × window."""
         raw = _raw_df()
         cfg = _make_config(_derivative_flags(), include_load=False)
-        out, _ = build_features(raw, cfg.features, cfg.data.target_col)
+        out, _ = build_features(raw, cfg.features, cfg.data.target_col, tz=TZ)
         assert set(out.columns) - BASE_COLUMNS == {
             "price_eur_mwh_diff_1_w3",
             "price_eur_mwh_diff_2_w3",
@@ -653,7 +657,8 @@ class TestFeaturiseOutputContract:
         raw = _raw_df()
         cfg = _make_config(_weather_flags())
         out, schema = build_features(
-            raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw)
+            raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw),
+            tz=TZ,
         )
         weather_cols = {c for c in out.columns if "__" in c}
         assert weather_cols == _observed("warsaw__temperature_2m") | _observed(
@@ -669,7 +674,8 @@ class TestFeaturiseOutputContract:
         raw = _raw_df()
         cfg = _make_config(_weather_flags(), _weather_derivative_flags())
         out, schema = build_features(
-            raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw)
+            raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw),
+            tz=TZ,
         )
         assert schema.select(family="weather.derivative") == [
             "warsaw__wind_speed_100m_diff_1_w3"
@@ -683,7 +689,7 @@ class TestFeaturiseOutputContract:
         """Negative: weather flag off → no {location}__{variable} columns."""
         raw = _raw_df()
         cfg = _make_config(_calendar_flags())
-        out, _ = build_features(raw, cfg.features, cfg.data.target_col)
+        out, _ = build_features(raw, cfg.features, cfg.data.target_col, tz=TZ)
         assert not any("__" in c for c in out.columns)
 
     def test_timestamp_stays_tz_aware_after_weather_merge(self):
@@ -696,7 +702,8 @@ class TestFeaturiseOutputContract:
         raw = _raw_df()
         cfg = _make_config(_weather_flags())
         out, schema = build_features(
-            raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw)
+            raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw),
+            tz=TZ,
         )
         assert str(out["timestamp"].dt.tz) == "UTC"
         assert schema.columns["timestamp"].dtype == str(out["timestamp"].dtype)
@@ -705,7 +712,7 @@ class TestFeaturiseOutputContract:
         """No-leakage: raw externals never survive; only origin-known values."""
         raw = _raw_df(include_generation=True)
         cfg = _make_config(_generation_flags())
-        out, schema = build_features(raw, cfg.features, cfg.data.target_col)
+        out, schema = build_features(raw, cfg.features, cfg.data.target_col, tz=TZ)
         assert not {"load_mw", "wind_mw", "solar_mw"} & set(out.columns)
         assert set(schema.select(family="external.load")) == _observed("load_mw")
         assert set(schema.select(family="external.generation")) == _observed(
@@ -720,7 +727,7 @@ class TestFeaturiseOutputContract:
         """No-leakage: flows reach the superset lagged, as external.cross_border."""
         raw = _raw_df(include_generation=True, include_flows=True)
         cfg = _make_config(_generation_flags(), _cross_border_flags())
-        out, schema = build_features(raw, cfg.features, cfg.data.target_col)
+        out, schema = build_features(raw, cfg.features, cfg.data.target_col, tz=TZ)
         assert not FLOW_COLUMNS & set(out.columns)
         assert set(schema.select(family="external.cross_border")) == _observed(
             "flow_cz_mw"
@@ -733,7 +740,7 @@ class TestFeaturiseOutputContract:
         """No-leakage: a disabled external leaf's raw column is dropped."""
         raw = _raw_df(include_generation=True)
         cfg = _make_config(include_load=False)
-        out, _ = build_features(raw, cfg.features, cfg.data.target_col)
+        out, _ = build_features(raw, cfg.features, cfg.data.target_col, tz=TZ)
         assert set(out.columns) == BASE_COLUMNS
 
     def test_unknown_raw_column_raises(self):
@@ -742,7 +749,7 @@ class TestFeaturiseOutputContract:
         raw["unexpected"] = 1.0
         cfg = _make_config()
         with pytest.raises(ValueError, match="unexpected"):
-            build_features(raw, cfg.features, cfg.data.target_col)
+            build_features(raw, cfg.features, cfg.data.target_col, tz=TZ)
 
     def test_schema_drift_guard_and_order(self):
         """Positive: schema covers exactly the frame, in frame order."""
@@ -755,7 +762,8 @@ class TestFeaturiseOutputContract:
             _derivative_flags(),
         )
         out, schema = build_features(
-            raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw)
+            raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw),
+            tz=TZ,
         )
         schema.assert_matches_dataframe(out)
         assert schema.names() == list(out.columns)
@@ -764,7 +772,7 @@ class TestFeaturiseOutputContract:
         """Positive: feature_names() is exactly the model matrix X."""
         raw = _raw_df(include_generation=True)
         cfg = _make_config(_calendar_flags(), _generation_flags())
-        out, schema = build_features(raw, cfg.features, cfg.data.target_col)
+        out, schema = build_features(raw, cfg.features, cfg.data.target_col, tz=TZ)
         for name in ("timestamp", "delivery_date", "slot"):
             assert schema.columns[name].role == ColumnRole.IDENTIFIER
         assert schema.columns["price_eur_mwh"].role == ColumnRole.TARGET
@@ -787,7 +795,8 @@ class TestFeaturiseOutputContract:
             _derivative_flags(),
         )
         out, schema = build_features(
-            raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw)
+            raw, cfg.features, cfg.data.target_col, weather=_weather_frames(raw),
+            tz=TZ,
         )
         expected = (
             BASE_COLUMNS

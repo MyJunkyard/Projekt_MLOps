@@ -243,9 +243,6 @@ class DataConfig(_Strict):
     superset_dir: str = "data/processed/superset/"
     reference_path: str = "data/reference/reference.parquet"
     target_col: str
-    # The timestamp column name is a fixed contract (raw CSV, superset,
-    # splits, serving); kept as a field for backward-compatible YAML only.
-    date_col: Literal["timestamp"] = "timestamp"
     split: SplitConfig = SplitConfig()
     # Local delivery dates: a row belongs to the split of its delivery date.
     train_end: date | None = None
@@ -256,6 +253,31 @@ class DataConfig(_Strict):
     add_is_imputed_flag: bool = True
     drop_long_gaps: bool = True
     entsoe: EntsoeConfig = EntsoeConfig()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_date_col(cls, data: Any) -> Any:
+        """Accept the deprecated ``date_col`` key and drop it.
+
+        The timestamp column is always ``timestamp``
+        (``src.common.columns.TIMESTAMP_COL``). Configs logged with older
+        runs still carry ``date_col: timestamp``; that value is accepted so
+        a run's logged config keeps validating.
+
+        TODO: Stage 5 - reject the key once no registered model's logged
+        config carries it.
+
+        Raises:
+            ValueError: If ``date_col`` is not ``timestamp``.
+        """
+        if not isinstance(data, dict) or "date_col" not in data:
+            return data
+        if data["date_col"] != "timestamp":
+            raise ValueError(
+                f"data.date_col ({data['date_col']!r}) is deprecated; the "
+                "timestamp column is always 'timestamp' — remove data.date_col"
+            )
+        return {key: value for key, value in data.items() if key != "date_col"}
 
     @model_validator(mode="after")
     def _split_dates_match_mode(self) -> "DataConfig":

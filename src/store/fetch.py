@@ -51,7 +51,8 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from src.common.clock import day_start_utc, delivery_dates, market_tz
+from src.common.clock import ONE_DAY, ONE_HOUR, day_start_utc, delivery_dates, market_tz
+from src.common.columns import TIMESTAMP_COL
 from src.config.models import LOAD_COLUMN, PipelineConfig, flow_column
 from src.features.lookback import required_history_hours, weather_history_hours
 from src.ingestion.cross_border import download_flow_direction
@@ -83,9 +84,6 @@ from src.store.model import KIND_ACTUAL, KIND_FORECAST, as_utc, to_records
 
 MODULE_LOGGER_NAME = "src.store.fetch"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
-
-_ONE_HOUR = pd.Timedelta(hours=1)
-_ONE_DAY = pd.Timedelta(days=1)
 
 #: A clock returning the current UTC time (injectable for tests).
 Clock = Callable[[], pd.Timestamp]
@@ -153,19 +151,19 @@ def fetch_window(
     forecast = cfg.serving.forecast
     tz = market_tz(cfg.data.entsoe.bidding_zone)
     now = as_utc(now)
-    delivery = delivery_dates(pd.DatetimeIndex([now]), tz)[0] + _ONE_DAY
+    delivery = delivery_dates(pd.DatetimeIndex([now]), tz)[0] + ONE_DAY
     day_start = day_start_utc([delivery], tz)[0]
-    end = day_start_utc([delivery + _ONE_DAY], tz)[0] - _ONE_HOUR
+    end = day_start_utc([delivery + ONE_DAY], tz)[0] - ONE_HOUR
     if days is not None:
         if days < 1:
             raise ValueError(f"days must be >= 1, got {days}")
-        start = (now - days * _ONE_DAY).floor("h")
+        start = (now - days * ONE_DAY).floor("h")
         past_days = days
     else:
         history = required_history_hours(
             cfg.features, cfg.temporal, forecast.max_stale_hours, context_hours
         )
-        start = day_start - history * _ONE_HOUR
+        start = day_start - history * ONE_HOUR
         weather_hours = weather_history_hours(
             cfg.features, cfg.temporal, context_hours
         )
@@ -178,8 +176,8 @@ def fetch_window(
         end=end,
         weather_past_days=min(past_days, 70),
         weather_forecast_days=forecast.weather_forecast_days,
-        forecast_start=day_start_utc([delivery - _ONE_DAY], tz)[0]
-        - (0 if days is not None else context_hours) * _ONE_HOUR,
+        forecast_start=day_start_utc([delivery - ONE_DAY], tz)[0]
+        - (0 if days is not None else context_hours) * ONE_HOUR,
     )
 
 
@@ -205,7 +203,7 @@ class FetchGroup:
 def _wide(hourly: pd.DataFrame) -> pd.DataFrame:
     """An hour-indexed frame as ``timestamp`` + columns."""
     out = hourly.copy()
-    out.index.name = "timestamp"
+    out.index.name = TIMESTAMP_COL
     return out.reset_index()
 
 
@@ -220,7 +218,7 @@ def _prices_group(cfg: PipelineConfig) -> FetchGroup:
             start=window.start,
             end=window.end,
         )
-        indexed = raw.set_index(pd.DatetimeIndex(raw["timestamp"]))
+        indexed = raw.set_index(pd.DatetimeIndex(raw[TIMESTAMP_COL]))
         columns = [PRICE_COLUMN, *([LOAD_COLUMN] if include_load else [])]
         return _wide(complete_hours(indexed[columns]))
 
@@ -235,7 +233,7 @@ def _generation_group(cfg: PipelineConfig) -> FetchGroup:
     def download(window: FetchWindow) -> pd.DataFrame:
         psr = download_generation_psr(cfg.data.entsoe, window.start, window.end)
         if psr.empty:
-            return pd.DataFrame(columns=["timestamp"])
+            return pd.DataFrame(columns=[TIMESTAMP_COL])
         mapped = map_generation_sources(complete_hours(psr), sources)
         return _wide(mapped)
 
@@ -259,7 +257,7 @@ def _flow_group(cfg: PipelineConfig, zone: str) -> FetchGroup:
         imports, exports = directions
         net = imports.sub(exports)  # an hour missing in either direction -> NaN
         frame = pd.DataFrame({flow_column(zone): net})
-        frame.index = pd.DatetimeIndex(frame.index, name="timestamp")
+        frame.index = pd.DatetimeIndex(frame.index, name=TIMESTAMP_COL)
         return _wide(frame)
 
     return FetchGroup(f"cross_border:{zone}", KIND_ACTUAL, SOURCE_ENTSOE, download)
@@ -337,7 +335,9 @@ def _previous_runs_group(cfg: PipelineConfig, location: str) -> FetchGroup:
             window.end,
         )
         last_run, interval = model_last_run(leaf.model)
-        keep = proper_lead_hours(frame["timestamp"], leaf.lead_days, last_run, interval)
+        keep = proper_lead_hours(
+            frame[TIMESTAMP_COL], leaf.lead_days, last_run, interval
+        )
         return frame.loc[keep].rename(
             columns={v: weather_feature_name(v, location) for v in leaf.variables}
         )

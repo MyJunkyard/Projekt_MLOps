@@ -39,21 +39,21 @@ experimenting is a ``features.select`` edit plus ``make train``, and
 """
 
 import logging
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from src.common.atomic import write_parquet_atomic
-from src.common.clock import (
+from src.common.clock import ONE_HOUR, cutoff_utc, day_start_utc, market_tz
+from src.common.columns import (
     DELIVERY_DATE_COL,
     DST_FILLED_COL,
+    IS_IMPUTED_COL,
     SLOT_COL,
-    cutoff_utc,
-    day_start_utc,
-    market_tz,
+    TIMESTAMP_COL,
 )
 from src.common.logsetup import setup_logging
+from src.common.paths import raw_prices_csv
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.common.splits import get_split_masks, resolve_split_for_frame
 from src.common.superset import (
@@ -105,11 +105,6 @@ from src.ingestion.weather import (
 MODULE_LOGGER_NAME = "src.features.main"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
-#: Market timezone used when ``build_features`` is called without one.
-DEFAULT_MARKET_TZ = "Europe/Warsaw"
-
-_ONE_HOUR = pd.Timedelta(hours=1)
-
 #: Temporary wall-clock column the calendar functions read.
 _LOCAL_TIME_COL = "_local_time"
 
@@ -130,7 +125,7 @@ def load_raw_data(path: str) -> pd.DataFrame:
         the remaining columns as written by ingest.
     """
     df = pd.read_csv(path)
-    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True).dt.as_unit("ns")
+    df[TIMESTAMP_COL] = pd.to_datetime(df[TIMESTAMP_COL], utc=True).dt.as_unit("ns")
     return df
 
 
@@ -159,20 +154,20 @@ def train_val_test_split(
     logger.info(
         "Train split: %s rows (%s to %s)",
         f"{len(train):,}",
-        train["timestamp"].min(),
-        train["timestamp"].max(),
+        train[TIMESTAMP_COL].min(),
+        train[TIMESTAMP_COL].max(),
     )
     logger.info(
         "Val split: %s rows (%s to %s)",
         f"{len(val):,}",
-        val["timestamp"].min(),
-        val["timestamp"].max(),
+        val[TIMESTAMP_COL].min(),
+        val[TIMESTAMP_COL].max(),
     )
     logger.info(
         "Test split: %s rows (%s to %s)",
         f"{len(test):,}",
-        test["timestamp"].min(),
-        test["timestamp"].max(),
+        test[TIMESTAMP_COL].min(),
+        test[TIMESTAMP_COL].max(),
     )
 
     return train, val, test
@@ -223,7 +218,7 @@ def materialize_superset(
         df.shape[1],
     )
 
-    raw_csv = Path(cfg.data.raw_path) / "entsoe_prices.csv"
+    raw_csv = raw_prices_csv(cfg.data.raw_path)
     manifest = build_manifest(
         paths, cfg, config_path=config_path, raw_csv_path=raw_csv
     )
@@ -283,13 +278,14 @@ def _base_specs(
             nor a known raw external column — an ingest-contract violation
             that would otherwise reach the superset undeclared.
     """
-    if "timestamp" not in df.columns:
+    if TIMESTAMP_COL not in df.columns:
         raise ValueError("Raw data has no 'timestamp' column — fix the ingest output.")
     raw_externals = _possible_raw_externals(external)
     unknown = sorted(
         c
         for c in df.columns
-        if c not in ("timestamp", target_col, "is_imputed") and c not in raw_externals
+        if c not in (TIMESTAMP_COL, target_col, IS_IMPUTED_COL)
+        and c not in raw_externals
     )
     if unknown:
         raise ValueError(
@@ -298,8 +294,8 @@ def _base_specs(
             f"{sorted(raw_externals)}. Fix the ingest output."
         )
     declared: dict[str, ColumnSpec] = {
-        "timestamp": ColumnSpec(
-            name="timestamp",
+        TIMESTAMP_COL: ColumnSpec(
+            name=TIMESTAMP_COL,
             role=ColumnRole.IDENTIFIER,
             dtype="datetime64[ns, UTC]",
             description="UTC start of the target period",
@@ -320,9 +316,9 @@ def _base_specs(
             name=target_col, role=ColumnRole.TARGET, family="target"
         ),
     }
-    if "is_imputed" in df.columns:
-        declared["is_imputed"] = ColumnSpec(
-            name="is_imputed", role=ColumnRole.META, family="meta", dtype="bool"
+    if IS_IMPUTED_COL in df.columns:
+        declared[IS_IMPUTED_COL] = ColumnSpec(
+            name=IS_IMPUTED_COL, role=ColumnRole.META, family="meta", dtype="bool"
         )
     declared[DST_FILLED_COL] = ColumnSpec(
         name=DST_FILLED_COL,
@@ -516,7 +512,7 @@ def _run_residual(
     cutoffs = cutoff_utc(rows[DELIVERY_DATE_COL], tz, lag)
     logger.info("Adding external.residual (cutoff: %dh publication delay)", lag)
     hourly = residual_frame(raw)
-    hourly.insert(0, "timestamp", raw["timestamp"].to_numpy())
+    hourly.insert(0, TIMESTAMP_COL, raw[TIMESTAMP_COL].to_numpy())
     periods = residual_frame(rows)
     sources = []
     for col in (RESIDUAL_LOAD_COLUMN, RES_SHARE_COLUMN):
@@ -665,7 +661,7 @@ def _run_weather(
                 f"weather cache for {location!r} lacks variables {missing} — "
                 "re-run `make ingest`."
             )
-        renamed = frame[["timestamp", *area.variables]].rename(
+        renamed = frame[[TIMESTAMP_COL, *area.variables]].rename(
             columns={v: weather_feature_name(v, location) for v in area.variables}
         )
         sources = [weather_feature_name(v, location) for v in area.variables]
@@ -737,7 +733,7 @@ def _run_target(
     (``weight_lag_hours``).
     """
     target = features.target
-    anchors = day_start_utc(rows[DELIVERY_DATE_COL], tz) - _ONE_HOUR
+    anchors = day_start_utc(rows[DELIVERY_DATE_COL], tz) - ONE_HOUR
     series = hourly_series(raw, target_col)
     blocks: list[tuple[str, FeatureColumns]] = []
     if target.recent.enabled:
@@ -869,7 +865,8 @@ def build_features(
     temporal: TemporalConfig | None = None,
     weather: dict[str, pd.DataFrame] | None = None,
     drop_na: bool = True,
-    tz: str = DEFAULT_MARKET_TZ,
+    *,
+    tz: str,
     forecasts: ForecastInputs | None = None,
 ) -> tuple[pd.DataFrame, FeatureSchema]:
     """Build the period frame and every enabled feature leaf (pre-split).
@@ -909,7 +906,7 @@ def build_features(
             the cache (never the network).
         drop_na: Drop rows with any NaN (``True``, default) or keep them for
             superset materialisation (``False``).
-        tz: Market timezone of the bidding zone.
+        tz: Market timezone of the bidding zone (``clock.market_tz(zone)``).
         forecasts: The forecast series of the ``forecast.*`` leaves
             (``ingestion.forecasts``); required when one is enabled.
 
@@ -924,9 +921,9 @@ def build_features(
             disagree on columns, or — only when ``drop_na`` is true — if every
             row is dropped as NaN.
     """
-    raw = df.sort_values("timestamp").reset_index(drop=True)
+    raw = df.sort_values(TIMESTAMP_COL).reset_index(drop=True)
     # The output contract is ns; pandas infers us for frames built from strings.
-    raw["timestamp"] = raw["timestamp"].dt.as_unit("ns")
+    raw[TIMESTAMP_COL] = raw[TIMESTAMP_COL].dt.as_unit("ns")
     declared = _base_specs(raw, target_col, features.external)
     resolution = temporal.resolution if temporal is not None else "hourly"
 
@@ -953,11 +950,11 @@ def build_features(
     value_cols = [target_col, *enabled_externals]
     if weighted_target is not None and LOAD_COLUMN not in value_cols:
         value_cols.append(LOAD_COLUMN)
-    if "is_imputed" in raw.columns:
-        value_cols.append("is_imputed")
+    if IS_IMPUTED_COL in raw.columns:
+        value_cols.append(IS_IMPUTED_COL)
     logger.info("Building the %s period frame (market time %s)", resolution, tz)
     rows = period_frame(
-        raw[["timestamp", *value_cols]],
+        raw[[TIMESTAMP_COL, *value_cols]],
         resolution,
         tz,
         weighted_target=weighted_target,
@@ -995,7 +992,7 @@ def build_features(
         rows, raw, features, target_col, declared, resolution, tz, weight_lag_hours
     )
 
-    raw_values = [c for c in value_cols if c not in (target_col, "is_imputed")]
+    raw_values = [c for c in value_cols if c not in (target_col, IS_IMPUTED_COL)]
     rows = rows.drop(columns=raw_values)
     rows = rows[list(declared)]
 
@@ -1021,7 +1018,7 @@ def main() -> None:
     # The whole ``src`` logger tree: every package this stage calls logs
     # with the same handlers and level.
     setup_logging(cfg.logging)
-    raw_path = Path(cfg.data.raw_path) / "entsoe_prices.csv"
+    raw_path = raw_prices_csv(cfg.data.raw_path)
     reference_path = cfg.data.reference_path
 
     logger.info("Stage: featurisation")
@@ -1043,8 +1040,8 @@ def main() -> None:
             location: load_weather_cache(
                 cfg.data.raw_path,
                 location,
-                df["timestamp"].min(),
-                df["timestamp"].max(),
+                df[TIMESTAMP_COL].min(),
+                df[TIMESTAMP_COL].max(),
                 cfg.features.weather.variables,
                 allow_synthetic=cfg.features.weather.allow_synthetic,
             )
@@ -1057,7 +1054,7 @@ def main() -> None:
     if cfg.features.forecast.enabled:
         logger.info("Loading the forecast caches (features.forecast)")
         forecasts = load_forecast_inputs(
-            cfg, cfg.data.raw_path, df["timestamp"].min(), df["timestamp"].max()
+            cfg, cfg.data.raw_path, df[TIMESTAMP_COL].min(), df[TIMESTAMP_COL].max()
         )
 
     logger.info("Engineering features (superset: all enabled leaves, NaNs kept)")

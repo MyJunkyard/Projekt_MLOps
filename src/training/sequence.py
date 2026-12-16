@@ -40,13 +40,8 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 import numpy as np
 import pandas as pd
 
-from src.common.clock import (
-    DAYS_PER_PERIOD,
-    DELIVERY_DATE_COL,
-    SLOT_COL,
-    SLOTS_PER_DAY,
-    fresh_lag,
-)
+from src.common.clock import DAYS_PER_PERIOD, SLOTS_PER_DAY, fresh_lag
+from src.common.columns import DELIVERY_DATE_COL, SLOT_COL
 from src.common.schema import FeatureSchema
 
 if TYPE_CHECKING:

@@ -188,6 +188,7 @@ def test_target_is_not_a_linear_function_of_the_features():
         temporal=TemporalConfig(resolution="hourly"),
         weather=weather,
         drop_na=True,
+        tz=TZ,
     )
     X = out[schema.select(role=ColumnRole.FEATURE)].to_numpy(float)
     X = np.column_stack([X, np.ones(len(X))])

@@ -31,7 +31,8 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 
-from src.common.clock import DELIVERY_DATE_COL, SLOT_COL, SLOTS_PER_DAY
+from src.common.clock import SLOTS_PER_DAY
+from src.common.columns import DELIVERY_DATE_COL, SLOT_COL, TIMESTAMP_COL
 from src.config.models import LOAD_COLUMN, FeaturesConfig
 from src.features.resample import period_frame
 from src.ingestion.forecasts import ForecastInputs
@@ -183,7 +184,7 @@ class _SlotGrid:
 def _aligned(rows: pd.DataFrame, hourly: pd.DataFrame, tz: str) -> pd.DataFrame:
     """An hourly UTC frame normalised to slots, in the rows' order."""
     periods = period_frame(hourly, "hourly", tz)
-    values = [c for c in hourly.columns if c != "timestamp"]
+    values = [c for c in hourly.columns if c != TIMESTAMP_COL]
     keys = rows[[DELIVERY_DATE_COL, SLOT_COL]]
     return keys.merge(
         periods[[DELIVERY_DATE_COL, SLOT_COL, *values]],
@@ -222,8 +223,8 @@ def _weather_block(
                 f"forecast weather for {location!r} lacks {missing} — re-run "
                 "`make ingest`"
             )
-        hourly = frame[["timestamp", *leaf.variables]].copy()
-        timestamps = pd.DatetimeIndex(hourly["timestamp"])
+        hourly = frame[[TIMESTAMP_COL, *leaf.variables]].copy()
+        timestamps = pd.DatetimeIndex(hourly[TIMESTAMP_COL])
         lat, lon = LOCATION_COORDS[location]
         renamed = {v: weather_column(location, v) for v in leaf.variables}
         hourly = hourly.rename(columns=renamed)
@@ -236,7 +237,7 @@ def _weather_block(
                 timestamps, frame["cloud_cover"], lat, lon
             )
         aligned = _aligned(rows, hourly, tz)
-        for column in hourly.columns.drop("timestamp"):
+        for column in hourly.columns.drop(TIMESTAMP_COL):
             columns[column] = aligned[column].to_numpy(dtype=float)
         derived.extend(forecast_series(f"{location}__{v}") for v in leaf.variables)
         if leaf.wind_cube:
@@ -263,7 +264,7 @@ def _load_forecast(rows: pd.DataFrame, inputs: ForecastInputs, tz: str) -> np.nd
             "features.forecast.load: no load forecast frame — check the load "
             "forecast cache (make ingest)"
         )
-    hourly = inputs.load[["timestamp", LOAD_COLUMN]].rename(
+    hourly = inputs.load[[TIMESTAMP_COL, LOAD_COLUMN]].rename(
         columns={LOAD_COLUMN: "forecast_load"}
     )
     return _aligned(rows, hourly, tz)["forecast_load"].to_numpy(dtype=float)

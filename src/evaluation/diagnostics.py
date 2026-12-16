@@ -38,7 +38,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 
-from src.common.clock import DELIVERY_DATE_COL, SLOT_COL  # noqa: E402
+from src.common.columns import DELIVERY_DATE_COL, SLOT_COL, Y_PRED_COL, Y_TRUE_COL  # noqa: E402
 
 MODULE_LOGGER_NAME = "src.evaluation.diagnostics"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -107,7 +107,7 @@ def _point_metrics(p: np.ndarray, y: np.ndarray) -> dict[str, float]:
 def _regime_rows(
     frame: pd.DataFrame, forecasters: list[str], masks: dict[str, np.ndarray]
 ) -> pd.DataFrame:
-    y = frame["y_true"].to_numpy()
+    y = frame[Y_TRUE_COL].to_numpy()
     rows = []
     for regime, mask in masks.items():
         for name in forecasters:
@@ -146,11 +146,11 @@ def _shape_metrics(frame: pd.DataFrame, column: str) -> dict[str, float]:
     correlations = []
     for _, day in by_day:
         p = day[column].to_numpy()
-        y = day["y_true"].to_numpy()
+        y = day[Y_TRUE_COL].to_numpy()
         if len(day) > 2 and p.std() > 0 and y.std() > 0:
             correlations.append(float(np.corrcoef(p, y)[0, 1]))
-    daily = by_day[[column, "y_true"]].mean()
-    out = {"daily_level_mae": float((daily[column] - daily["y_true"]).abs().mean())}
+    daily = by_day[[column, Y_TRUE_COL]].mean()
+    out = {"daily_level_mae": float((daily[column] - daily[Y_TRUE_COL]).abs().mean())}
     if correlations:
         out["shape_corr_median"] = float(np.median(correlations))
     return out
@@ -196,8 +196,8 @@ def compute_diagnostics(
         {
             DELIVERY_DATE_COL: frame[DELIVERY_DATE_COL].to_numpy(),
             SLOT_COL: frame[SLOT_COL].to_numpy(),
-            "y_true": frame["y_true"].to_numpy(dtype=float),
-            _MODEL: frame["y_pred"].to_numpy(dtype=float),
+            Y_TRUE_COL: frame[Y_TRUE_COL].to_numpy(dtype=float),
+            _MODEL: frame[Y_PRED_COL].to_numpy(dtype=float),
             **{b: baselines[b].to_numpy(dtype=float) for b in BASELINES},
         }
     )
@@ -210,7 +210,7 @@ def compute_diagnostics(
             "Diagnostics: %d period(s) without a baseline value dropped", dropped
         )
     data = complete.reset_index(drop=True)
-    y = data["y_true"].to_numpy()
+    y = data[Y_TRUE_COL].to_numpy()
     forecasters = [_MODEL, *BASELINES]
 
     per: dict[str, dict[str, float]] = {}
@@ -221,7 +221,7 @@ def compute_diagnostics(
         masks["negative"] = y < 0
     regimes = _regime_rows(data, forecasters, masks)
     daily_mae = {
-        name: (data[name] - data["y_true"])
+        name: (data[name] - data[Y_TRUE_COL])
         .abs()
         .groupby(data[DELIVERY_DATE_COL])
         .mean()
@@ -263,13 +263,13 @@ def compute_diagnostics(
         by_hour = pd.DataFrame(
             {
                 name: grouped.apply(
-                    lambda g, n=name: float((g[n] - g["y_true"]).abs().mean()),
+                    lambda g, n=name: float((g[n] - g[Y_TRUE_COL]).abs().mean()),
                     include_groups=False,
                 )
                 for name in forecasters
             }
         )
-        by_hour["price_std"] = grouped["y_true"].std()
+        by_hour["price_std"] = grouped[Y_TRUE_COL].std()
         by_hour.index.name = SLOT_COL
 
     return DiagnosticsResult(

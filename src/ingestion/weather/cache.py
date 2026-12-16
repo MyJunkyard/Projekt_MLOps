@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from src.common.columns import TIMESTAMP_COL
 from src.common.errors import ExternalServiceError, SyntheticDataRefusedError
 from src.config.models import WeatherConfig
 from src.ingestion.cache import (
@@ -131,7 +132,7 @@ def ingest_weather(
                 location,
                 plan,
                 partial(download_weather, location, cfg.variables),
-            )[["timestamp", *cfg.variables]]
+            )[[TIMESTAMP_COL, *cfg.variables]]
             source = SOURCE_OPEN_METEO
         except RuntimeError as exc:
             if not cfg.allow_synthetic:
@@ -164,7 +165,7 @@ def ingest_weather(
             location,
             df,
             source,
-            [c for c in df.columns if c != "timestamp"],
+            [c for c in df.columns if c != TIMESTAMP_COL],
             window=cached_window,
         )
         frames[location] = clip_to_window(df, start, end)

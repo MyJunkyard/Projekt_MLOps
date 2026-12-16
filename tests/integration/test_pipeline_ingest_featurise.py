@@ -23,6 +23,9 @@ from src.ingestion.entsoe import download_entsoe_data, generate_synthetic_data
 from src.ingestion.manifest import save_raw_data
 from src.ingestion.validation import validate_schema
 
+#: Market timezone of the PL bidding zone.
+TZ = "Europe/Warsaw"
+
 
 class TestIngestToFeaturise:
     def test_full_ingest_featurise_flow(self, tmp_path, sample_config):
@@ -37,7 +40,8 @@ class TestIngestToFeaturise:
         # --- Featurise stage ---
         loaded = load_raw_data(str(raw_path))
         features, _ = build_features(
-            loaded, sample_config.features, sample_config.data.target_col
+            loaded, sample_config.features, sample_config.data.target_col,
+            tz=TZ,
         )
 
         train, val, test = train_val_test_split(features, sample_config.data)
@@ -66,7 +70,8 @@ class TestIngestToFeaturise:
 
         loaded = load_raw_data(str(raw_path))
         features, _ = build_features(
-            loaded, sample_config.features, sample_config.data.target_col
+            loaded, sample_config.features, sample_config.data.target_col,
+            tz=TZ,
         )
         first_day = features["delivery_date"].min()
         assert first_day > loaded["timestamp"].min().tz_localize(None).normalize()
@@ -106,7 +111,7 @@ class TestEntsoeToFeaturise:
         save_raw_data(df, str(raw_path))
 
         loaded = load_raw_data(str(raw_path))
-        features, _ = build_features(loaded, cfg.features, cfg.data.target_col)
+        features, _ = build_features(loaded, cfg.features, cfg.data.target_col, tz=TZ)
 
         train, val, test = train_val_test_split(features, cfg.data)
 

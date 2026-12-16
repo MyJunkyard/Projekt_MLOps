@@ -46,14 +46,14 @@ from typing import Any, Literal
 import pandas as pd
 
 from src.common.atomic import write_text_atomic
+from src.common.clock import ONE_HOUR
+from src.common.columns import TIMESTAMP_COL
 from src.ingestion.manifest import save_raw_data
 
 MODULE_LOGGER_NAME = "src.ingestion.cache"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 MANIFEST_NAME = "manifest.json"
-
-_ONE_HOUR = pd.Timedelta(hours=1)
 
 #: Default refresh overlap at the tail of an extended cache.
 DEFAULT_REFRESH_OVERLAP_DAYS = 7
@@ -117,7 +117,7 @@ def clip_to_window(
     df: pd.DataFrame,
     start: pd.Timestamp | str,
     end: pd.Timestamp | str,
-    date_col: str = "timestamp",
+    date_col: str = TIMESTAMP_COL,
 ) -> pd.DataFrame:
     """Keep only rows inside the hours ``start .. end`` (both inclusive).
 
@@ -272,12 +272,12 @@ class CsvCache:
             )
         except (KeyError, IndexError, TypeError, ValueError):
             return full
-        disjoint = start > cached_end + _ONE_HOUR or end < cached_start - _ONE_HOUR
+        disjoint = start > cached_end + ONE_HOUR or end < cached_start - ONE_HOUR
         if not usable or disjoint:
             return full
         ranges = []
         if start < cached_start:
-            ranges.append((start, cached_start - _ONE_HOUR))
+            ranges.append((start, cached_start - ONE_HOUR))
         if end > cached_end:
             tail_start = max(cached_end - refresh.overlap, cached_start)
             ranges.append((tail_start.floor("h"), end))
@@ -317,15 +317,14 @@ class CsvCache:
             cached = self.read(key)
             keep = pd.Series(True, index=cached.index)
             for range_start, range_end in plan.ranges:
-                stop = range_end.floor("h") + _ONE_HOUR
-                keep &= ~cached["timestamp"].between(
+                stop = range_end.floor("h") + ONE_HOUR
+                keep &= ~cached[TIMESTAMP_COL].between(
                     range_start, stop, inclusive="left"
                 )
             frame = pd.concat([cached.loc[keep], *parts], ignore_index=True)
-        frame["timestamp"] = pd.to_datetime(frame["timestamp"], utc=True).dt.as_unit(
-            "ns"
-        )
-        return frame.sort_values("timestamp").reset_index(drop=True)
+        stamps = pd.to_datetime(frame[TIMESTAMP_COL], utc=True)
+        frame[TIMESTAMP_COL] = stamps.dt.as_unit("ns")
+        return frame.sort_values(TIMESTAMP_COL).reset_index(drop=True)
 
     def read(
         self,
@@ -344,8 +343,8 @@ class CsvCache:
             The cached frame, clipped to ``[start, end]`` when both are given.
         """
         df = pd.read_csv(self.csv_path(key))
-        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True).dt.as_unit("ns")
-        df = df.sort_values("timestamp").reset_index(drop=True)
+        df[TIMESTAMP_COL] = pd.to_datetime(df[TIMESTAMP_COL], utc=True).dt.as_unit("ns")
+        df = df.sort_values(TIMESTAMP_COL).reset_index(drop=True)
         if start is not None and end is not None:
             df = clip_to_window(df, start, end)
         return df
@@ -387,7 +386,7 @@ class CsvCache:
                 for stamp in (
                     window
                     if window is not None
-                    else (df["timestamp"].min(), df["timestamp"].max())
+                    else (df[TIMESTAMP_COL].min(), df[TIMESTAMP_COL].max())
                 )
             ],
             "row_count": len(df),

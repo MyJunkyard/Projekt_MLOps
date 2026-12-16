@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from src.common.columns import HORIZON_STEP_COL
 from src.common.mlflow_errors import alias_version
 from src.common.schema import FeatureSchema
 from src.common.schema_artifact import (
@@ -425,7 +426,7 @@ def resolve_evaluate_columns(
 
     # ``horizon_step`` is an input of ``shared`` models built by stacking at
     # score time (training.horizon.HORIZON_STEP_COL) — never a superset column.
-    missing = [c for c in feature_cols if c not in available and c != "horizon_step"]
+    missing = [c for c in feature_cols if c not in available and c != HORIZON_STEP_COL]
     if missing:
         raise ValueError(
             f"The champion model expects {len(missing)} column(s) that are not "
@@ -435,7 +436,7 @@ def resolve_evaluate_columns(
             "against a different superset (re-train)."
         )
 
-    subset = schema.subset([c for c in feature_cols if c != "horizon_step"])
+    subset = schema.subset([c for c in feature_cols if c != HORIZON_STEP_COL])
     logger.info(
         "Evaluation selection: %s", selection_summary(cfg.features.select, feature_cols)
     )

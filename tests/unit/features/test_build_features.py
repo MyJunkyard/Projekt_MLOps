@@ -45,7 +45,7 @@ class TestPriceHistory:
     def test_recent_prices_end_at_23_local_of_the_day_before(self):
         raw = _raw()
         features = _features(target={"recent": {"enabled": True, "hours": [0, 5]}})
-        out, _ = build_features(raw, features, TARGET, drop_na=False)
+        out, _ = build_features(raw, features, TARGET, drop_na=False, tz=TZ)
         day = out[out["delivery_date"] == "2024-01-05"]
         last = _hour_index(raw, "2024-01-04 23:00")
         assert (day["price_eur_mwh_recent_0h"] == last).all()
@@ -54,7 +54,7 @@ class TestPriceHistory:
     def test_seasonal_fresh_is_same_slot_of_the_day_before(self):
         raw = _raw()
         features = _features(target={"seasonal": {"enabled": True}})
-        out, schema = build_features(raw, features, TARGET, drop_na=False)
+        out, schema = build_features(raw, features, TARGET, drop_na=False, tz=TZ)
         day = out[out["delivery_date"] == "2024-01-09"].set_index("slot")
         fresh = _hour_index(raw, "2024-01-08 17:00")
         assert day.loc[17, "price_eur_mwh_seasonal_fresh"] == fresh
@@ -64,7 +64,7 @@ class TestPriceHistory:
     def test_rolling_ends_at_the_last_known_price(self):
         raw = _raw()
         features = _features(target={"rolling": {"enabled": True, "windows": [24]}})
-        out, _ = build_features(raw, features, TARGET, drop_na=False)
+        out, _ = build_features(raw, features, TARGET, drop_na=False, tz=TZ)
         row = out[out["delivery_date"] == "2024-01-05"].iloc[0]
         end = _hour_index(raw, "2024-01-04 23:00")
         assert row["price_eur_mwh_rolling_mean_24h"] == pytest.approx(end - 11.5)
@@ -75,7 +75,7 @@ class TestExternalCutoff:
         """Positive: a 1h publication delay puts the cutoff at 10:00 local."""
         raw = _raw()
         features = _features(external={"load": {"enabled": True, "recent_hours": [0]}})
-        out, schema = build_features(raw, features, TARGET, drop_na=False)
+        out, schema = build_features(raw, features, TARGET, drop_na=False, tz=TZ)
         day = out[out["delivery_date"] == "2024-01-05"]
         expected = 10_000.0 + _hour_index(raw, "2024-01-04 10:00")
         assert (day["load_mw_recent_0h"] == expected).all()
@@ -93,7 +93,7 @@ class TestExternalCutoff:
                 }
             }
         )
-        out, _ = build_features(raw, features, TARGET, drop_na=False)
+        out, _ = build_features(raw, features, TARGET, drop_na=False, tz=TZ)
         row = out[out["delivery_date"] == "2024-01-05"].iloc[0]
         expected = 10_000.0 + _hour_index(raw, "2024-01-04 08:00")
         assert row["load_mw_recent_0h"] == expected
@@ -103,7 +103,7 @@ class TestExternalCutoff:
         features = _features(
             external={"load": {"enabled": True, "seasonal": {"weekly": False}}}
         )
-        out, _ = build_features(raw, features, TARGET, drop_na=False)
+        out, _ = build_features(raw, features, TARGET, drop_na=False, tz=TZ)
         day = out[out["delivery_date"] == "2024-01-05"].set_index("slot")
         known = 10_000.0 + _hour_index(raw, "2024-01-04 10:00")
         older = 10_000.0 + _hour_index(raw, "2024-01-03 11:00")
@@ -113,7 +113,7 @@ class TestExternalCutoff:
     def test_raw_columns_never_reach_the_superset(self):
         raw = _raw()
         features = _features(external={"load": {"enabled": True}})
-        out, _ = build_features(raw, features, TARGET, drop_na=False)
+        out, _ = build_features(raw, features, TARGET, drop_na=False, tz=TZ)
         assert not {"load_mw", "wind_mw"} & set(out.columns)
 
     def test_unconfigured_source_of_enabled_leaf_dropped(self):
@@ -122,7 +122,7 @@ class TestExternalCutoff:
             external={"generation": {"enabled": True, "sources": ["solar"]}}
         )
         raw = raw.rename(columns={"load_mw": "solar_mw"})
-        out, _ = build_features(raw, features, TARGET, drop_na=False)
+        out, _ = build_features(raw, features, TARGET, drop_na=False, tz=TZ)
         assert not any(c.startswith("wind_mw") for c in out.columns)
         assert any(c.startswith("solar_mw_") for c in out.columns)
 
@@ -130,31 +130,31 @@ class TestExternalCutoff:
         raw = _raw().drop(columns=["load_mw"])
         features = _features(external={"load": {"enabled": True}})
         with pytest.raises(ValueError, match="make ingest"):
-            build_features(raw, features, TARGET)
+            build_features(raw, features, TARGET, tz=TZ)
 
     def test_unknown_raw_column_raises(self):
         raw = _raw()
         raw["mystery_mw"] = 1.0
         with pytest.raises(ValueError, match="mystery_mw"):
-            build_features(raw, _features(), TARGET)
+            build_features(raw, _features(), TARGET, tz=TZ)
 
 
 class TestPeriodFrame:
     def test_24_slots_per_delivery_day(self):
-        out, _ = build_features(_raw(days=3), _features(), TARGET, drop_na=False)
+        out, _ = build_features(_raw(days=3), _features(), TARGET, drop_na=False, tz=TZ)
         assert out.groupby("delivery_date").size().tolist() == [24, 24, 24]
         assert out["slot"].tolist() == list(range(24)) * 3
 
     def test_unsorted_input_is_sorted(self):
         raw = _raw(days=3).sample(frac=1.0, random_state=0)
-        out, _ = build_features(raw, _features(), TARGET, drop_na=False)
+        out, _ = build_features(raw, _features(), TARGET, drop_na=False, tz=TZ)
         assert out["timestamp"].is_monotonic_increasing
 
     def test_split_boundary_uses_preceding_actual_prices(self):
         """No-leakage: the first val day sees the last train day's prices."""
         raw = _raw()
         features = _features(target={"seasonal": {"enabled": True, "weekly": False}})
-        out, _ = build_features(raw, features, TARGET, drop_na=False)
+        out, _ = build_features(raw, features, TARGET, drop_na=False, tz=TZ)
         first = out[out["delivery_date"] == "2024-01-05"].iloc[0]
         assert first["price_eur_mwh_seasonal_fresh"] == _hour_index(
             raw, "2024-01-04 00:00"
@@ -163,7 +163,7 @@ class TestPeriodFrame:
     def test_empty_result_raises_actionable_error(self):
         features = _features(target={"rolling": {"enabled": True, "windows": [1000]}})
         with pytest.raises(ValueError, match="longest configured window"):
-            build_features(_raw(days=3), features, TARGET)
+            build_features(_raw(days=3), features, TARGET, tz=TZ)
 
 
 class TestWeatherInputs:
@@ -179,12 +179,14 @@ class TestWeatherInputs:
 
     def test_enabled_without_data_raises(self):
         with pytest.raises(ValueError, match="no weather data"):
-            build_features(_raw(), self._weather_features(), TARGET)
+            build_features(_raw(), self._weather_features(), TARGET, tz=TZ)
 
     def test_missing_location_raises(self):
         weather = {"gdansk": pd.DataFrame({"timestamp": [], "temperature_2m": []})}
         with pytest.raises(ValueError, match="warsaw"):
-            build_features(_raw(), self._weather_features(), TARGET, weather=weather)
+            build_features(
+                _raw(), self._weather_features(), TARGET, weather=weather, tz=TZ
+            )
 
     def test_weather_cutoff_matches_external_cutoff(self):
         raw = _raw()
@@ -197,7 +199,8 @@ class TestWeatherInputs:
             )
         }
         out, schema = build_features(
-            raw, self._weather_features(), TARGET, weather=weather, drop_na=False
+            raw, self._weather_features(), TARGET, weather=weather, drop_na=False,
+            tz=TZ,
         )
         row = out[out["delivery_date"] == "2024-01-05"].iloc[0]
         assert row["warsaw__temperature_2m_recent_0h"] == _hour_index(

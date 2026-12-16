@@ -39,7 +39,8 @@ from entsoe.exceptions import NoMatchingDataError
 from requests import ConnectionError as RequestsConnectionError
 from requests import HTTPError, RequestException, Timeout
 
-from src.common.clock import market_tz
+from src.common.clock import ONE_HOUR, market_tz
+from src.common.columns import TIMESTAMP_COL
 from src.common.errors import (
     ConfigError,
     ExternalServiceError,
@@ -69,8 +70,6 @@ from src.ingestion.window import IngestWindow, ingest_window
 # and would bypass the configured src logger).
 MODULE_LOGGER_NAME = "src.ingestion.entsoe"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
-
-_ONE_HOUR = pd.Timedelta(hours=1)
 
 #: Tries per chunk query; the platform answers transient 5xx (e.g. 599).
 CHUNK_ATTEMPTS = 4
@@ -444,7 +443,7 @@ def query_in_year_chunks(
         chunk_end = min(end, boundary + step)
         boundary = boundary + step
         logger.debug("%s %s chunk: %s .. %s", label, area, chunk_start, chunk_end)
-        query_end = chunk_end + _ONE_HOUR
+        query_end = chunk_end + ONE_HOUR
         try:
             result = _query_with_retries(query, chunk_start, query_end, label, area)
         except NoMatchingDataError as exc:
@@ -622,7 +621,7 @@ def generate_synthetic_data(
     negative_mask = rng.random(n_hours) < 0.001
     price[negative_mask] = -np.abs(price[negative_mask])
 
-    df = pd.DataFrame({"timestamp": timestamps, "price_eur_mwh": price})
+    df = pd.DataFrame({TIMESTAMP_COL: timestamps, "price_eur_mwh": price})
 
     if include_load:
         # Synthetic actual load (MW): strong daily/weekly seasonality plus
@@ -709,7 +708,7 @@ def download_entsoe_data(
         months_per_chunk=1,
     )
     df = pd.DataFrame(
-        {"timestamp": prices.index, PRICE_COLUMN: prices.iloc[:, 0].to_numpy()}
+        {TIMESTAMP_COL: prices.index, PRICE_COLUMN: prices.iloc[:, 0].to_numpy()}
     )
 
     if include_load:
@@ -725,18 +724,18 @@ def download_entsoe_data(
         )
         load_df = pd.DataFrame(
             {
-                "timestamp": load.index,
+                TIMESTAMP_COL: load.index,
                 LOAD_COLUMN: _normalize_load_series(load).to_numpy(),
             }
         )
         # Outer join so wider load coverage doesn't silently drop hours;
         # any resulting NaN rows are handled by the gap-filling stage.
-        df = df.merge(load_df, on="timestamp", how="outer")
+        df = df.merge(load_df, on=TIMESTAMP_COL, how="outer")
         logger.info("Downloaded %d load records", len(load_df))
     else:
         logger.debug("Skipping ENTSO-E load download (load disabled)")
 
-    df = df.sort_values("timestamp").reset_index(drop=True)
+    df = df.sort_values(TIMESTAMP_COL).reset_index(drop=True)
     logger.info("Downloaded %d price records", len(prices))
     return df
 
@@ -812,7 +811,7 @@ def ingest_prices(
             entry["date_range"],
         )
         df = cache.read(_PRICES_KEY, window.start, window.end)
-        return df[["timestamp", *columns]], entry["source"]
+        return df[[TIMESTAMP_COL, *columns]], entry["source"]
 
     log_plan("prices", plan, entry)
     cached_window = plan.window
@@ -863,7 +862,7 @@ def ingest_prices(
         window=cached_window,
     )
     df = clip_to_window(df, window.start, window.end)
-    return df[["timestamp", *columns]], source
+    return df[[TIMESTAMP_COL, *columns]], source
 
 
 # ---------------------------------------------------------------------------
@@ -1054,12 +1053,12 @@ def download_generation_mix(
     check_sources(sources)
     psr = download_generation_psr(entsoe, start, end)
     mapped = map_generation_sources(complete_hours(psr), sources)
-    mapped.index.name = "timestamp"
+    mapped.index.name = TIMESTAMP_COL
     mapped = mapped.reset_index()
     logger.info(
         "Downloaded %d hourly generation records (incomplete hours per source: %s)",
         len(mapped),
-        missing_hours_report(mapped.drop(columns="timestamp")),
+        missing_hours_report(mapped.drop(columns=TIMESTAMP_COL)),
     )
     return mapped
 
@@ -1165,7 +1164,7 @@ def ingest_generation_mix(
                 None, start, end, generation.sources, source=SOURCE_ENTSOE
             )
         else:
-            return df[["timestamp", *wanted]], entry["source"]
+            return df[[TIMESTAMP_COL, *wanted]], entry["source"]
 
     log_plan("generation", plan, entry)
     cached_window = plan.window
@@ -1203,7 +1202,7 @@ def ingest_generation_mix(
         df = generate_synthetic_generation(
             pd.date_range(start=start, end=end, freq="h", tz="UTC"),
             generation.sources,
-        ).reset_index(names="timestamp")
+        ).reset_index(names=TIMESTAMP_COL)
         source = SOURCE_SYNTHETIC
         cached_window = (start, end)
 
@@ -1219,9 +1218,9 @@ def ingest_generation_mix(
             "non_null_rows": {
                 col: int(df[col].notna().sum())
                 for col in df.columns
-                if col != "timestamp"
+                if col != TIMESTAMP_COL
             },
         },
         window=cached_window,
     )
-    return clip_to_window(df, start, end)[["timestamp", *wanted]], source
+    return clip_to_window(df, start, end)[[TIMESTAMP_COL, *wanted]], source

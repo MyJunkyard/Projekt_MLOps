@@ -17,6 +17,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from src.common.columns import TIMESTAMP_COL
 from src.common.schema import ColumnRole, FeatureSchema
 from src.common.splits import resolve_split_for_frame
 from src.common.superset import (
@@ -185,7 +186,7 @@ def resolve_superset_split(cfg: PipelineConfig) -> PipelineConfig:
         return cfg
     path = superset_paths(cfg).parquet
     _require_superset_file(path, "parquet")
-    frame = pd.read_parquet(path, columns=["timestamp", cfg.data.target_col])
+    frame = pd.read_parquet(path, columns=[TIMESTAMP_COL, cfg.data.target_col])
     data = resolve_split_for_frame(cfg.data, frame)
     return cfg.model_copy(update={"data": data})
 
