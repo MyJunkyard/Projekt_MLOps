@@ -15,7 +15,7 @@ import src.features.main as featurise_mod
 import src.ingestion.main as ingest_mod
 import src.training.main as train_mod
 from src.config.models import PipelineConfig
-from src.evaluation import reporting
+from src.tracking import runs
 
 
 class TestIngestMain:
@@ -437,7 +437,7 @@ class TestTrainMain:
 
 def _config_columns(cfg, schema, run_id=None):
     """The champion run's logged columns: here the config's selection."""
-    return reporting.resolve_evaluate_columns(cfg, schema, run_id=None)
+    return runs.resolve_run_columns(cfg, schema, run_id=None)
 
 
 def _config_temporal(cfg, run_id):
@@ -447,19 +447,19 @@ def _config_temporal(cfg, run_id):
 
 def _config_split(cfg, run_id, frame):
     """The champion run's split: here the config's."""
-    return reporting.get_run_split(cfg, None, frame)
+    return runs.get_run_split(cfg, None, frame)
 
 
 class TestEvaluateMain:
     # The champion resolves to "run-1"; its logged columns, strategy and split
     # are stood in by the config's (no live MlflowClient call). Inside
-    # resolve_evaluate_columns, src.evaluation.reporting.get_model_run_id is
+    # resolve_run_columns, src.tracking.runs.get_model_run_id is
     # patched to None so the columns come from features.select.
     @mock.patch("src.evaluation.main.get_model_run_id", return_value="run-1")
-    @mock.patch("src.evaluation.main.resolve_evaluate_columns", new=_config_columns)
+    @mock.patch("src.evaluation.main.resolve_run_columns", new=_config_columns)
     @mock.patch("src.evaluation.main.get_run_temporal", new=_config_temporal)
     @mock.patch("src.evaluation.main.get_run_split", new=_config_split)
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value=None)
     @mock.patch("src.evaluation.main.log_evaluation_results")
     @mock.patch("src.evaluation.main.load_model_from_registry")
     @mock.patch("src.evaluation.main.load_config")
@@ -525,11 +525,10 @@ class TestEvaluateMain:
         mock_log_results.assert_called_once()
 
     @mock.patch("src.evaluation.main.get_model_run_id", return_value="run-1")
-    @mock.patch("src.evaluation.main.resolve_evaluate_columns", new=_config_columns)
+    @mock.patch("src.evaluation.main.resolve_run_columns", new=_config_columns)
     @mock.patch("src.evaluation.main.get_run_temporal", new=_config_temporal)
     @mock.patch("src.evaluation.main.get_run_split", new=_config_split)
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
-    @mock.patch("src.evaluation.main.log_predictions")
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value=None)
     @mock.patch("src.evaluation.main.log_evaluation_results")
     @mock.patch("src.evaluation.main.load_model_from_registry")
     @mock.patch("src.evaluation.main.load_config")
@@ -538,7 +537,6 @@ class TestEvaluateMain:
         mock_load_config,
         mock_load_model,
         mock_log_results,
-        mock_log_predictions,
         mock_reporting_run_id,
         mock_main_run_id,
         superset_dir,
@@ -561,14 +559,6 @@ class TestEvaluateMain:
         mock_load_config.return_value = cfg
         mock_model = mock.MagicMock()
         mock_load_model.return_value = mock_model
-        # main() removes the prediction file's parent dir after logging, so
-        # the mocked path must live in a throwaway dir — never a shared one
-        # like /tmp.
-        pred_dir = tmp_path / "predictions_tmp"
-        pred_dir.mkdir()
-        pred_path = str(pred_dir / "predictions_test.parquet")
-        mock_log_predictions.return_value = pred_path
-
         canned = AnalysisResult(
             metrics={"rmse": 1.0, "mae": 0.5},
             artifact_paths=("test_residual_breakdown.csv",),
@@ -585,20 +575,20 @@ class TestEvaluateMain:
         assert args[3] == "test"  # split prefix drives the artifact names
         assert isinstance(args[4], list) and args[4]  # resolved feature cols
         assert kwargs == {"output_dir": Path("reports"), "naive_period": 168}
-        mock_log_results.assert_called_once_with(
-            cfg,
-            canned.metrics,
-            list(canned.artifact_paths) + [pred_path],
-            run_id="run-1",
-        )
-        assert not pred_dir.exists()  # temp prediction dir cleaned up
+        mock_log_results.assert_called_once()
+        log_args, log_kwargs = mock_log_results.call_args
+        assert log_args[:2] == (cfg, canned.metrics)
+        assert log_args[2][:-1] == list(canned.artifact_paths)
+        pred_path = Path(log_args[2][-1])
+        assert pred_path.name == "predictions_test.parquet"
+        assert log_kwargs == {"run_id": "run-1"}
+        assert not pred_path.parent.exists()  # temp prediction dir cleaned up
 
     @mock.patch("src.evaluation.main.get_model_run_id", return_value="run-1")
-    @mock.patch("src.evaluation.main.resolve_evaluate_columns", new=_config_columns)
+    @mock.patch("src.evaluation.main.resolve_run_columns", new=_config_columns)
     @mock.patch("src.evaluation.main.get_run_temporal", new=_config_temporal)
     @mock.patch("src.evaluation.main.get_run_split", new=_config_split)
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
-    @mock.patch("src.evaluation.main.log_predictions")
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value=None)
     @mock.patch(
         "src.evaluation.main.log_evaluation_results",
         side_effect=RuntimeError("mlflow down"),
@@ -610,7 +600,6 @@ class TestEvaluateMain:
         mock_load_config,
         mock_load_model,
         mock_log_results,
-        mock_log_predictions,
         mock_reporting_run_id,
         mock_main_run_id,
         superset_dir,
@@ -618,13 +607,12 @@ class TestEvaluateMain:
         tmp_path,
     ):
         """Negative: nothing logged -> the command fails (and cleans up)."""
+        from pathlib import Path
+
         from src.evaluation.analysis import AnalysisResult
 
         sample_config.evaluation.generate_plots = False
         mock_load_config.return_value = sample_config
-        pred_dir = tmp_path / "predictions_tmp"
-        pred_dir.mkdir()
-        mock_log_predictions.return_value = str(pred_dir / "predictions_test.parquet")
         canned = AnalysisResult(
             metrics={"mae": 0.5}, artifact_paths=(), predictions=pd.DataFrame()
         )
@@ -633,7 +621,9 @@ class TestEvaluateMain:
             pytest.raises(RuntimeError, match="mlflow down"),
         ):
             evaluate_mod.main()
-        assert not pred_dir.exists()
+        pred_path = Path(mock_log_results.call_args.args[2][-1])
+        assert pred_path.name == "predictions_test.parquet"
+        assert not pred_path.parent.exists()
 
 
 class TestCliDispatch:

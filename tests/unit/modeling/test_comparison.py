@@ -1,6 +1,7 @@
 """Unit tests for modeling/comparison.py — Diebold–Mariano pipeline.
 
-All MLflow is mocked — no tracking server in unit tests.
+Run predictions are read through ``tracking.runs.read_predictions`` with
+MLflow mocked — no tracking server in unit tests.
 """
 
 from __future__ import annotations
@@ -16,18 +17,17 @@ from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST
 from src.common.errors import TrackingUnavailableError
 from src.config.models import PipelineConfig
 from src.modeling.comparison import (
-    DMRow,
     NoTrajectoryError,
     compare_frames,
     compare_runs,
     dm_test,
     load_predictions,
-    log_dm_result,
     loss_from_errors,
     newey_west_lags,
     periods_spanned,
     trajectory_losses,
 )
+from src.tracking.runs import read_predictions
 
 # ---------------------------------------------------------------------------
 # loss_from_errors
@@ -130,39 +130,36 @@ def _make_cfg(tmp_path) -> PipelineConfig:
 
 
 class TestLoadPredictionsMissingArtifact:
-    @mock.patch("src.modeling.comparison.mlflow.artifacts.download_artifacts")
+    @mock.patch("src.tracking.runs.mlflow.artifacts.download_artifacts")
     def test_missing_artifact_raises_actionable(self, mock_download, tmp_path):
         """Negative: an absent artifact names the command that logs it."""
         mock_download.side_effect = MlflowException(
             "Failed to download artifacts", error_code=RESOURCE_DOES_NOT_EXIST
         )
-        cfg = _make_cfg(tmp_path)
         with pytest.raises(ValueError, match="Missing predictions artifact"):
-            load_predictions(cfg, "run-123", "val")
+            load_predictions(read_predictions, "run-123", "val")
 
-    @mock.patch("src.modeling.comparison.mlflow.artifacts.download_artifacts")
+    @mock.patch("src.tracking.runs.mlflow.artifacts.download_artifacts")
     def test_unreachable_server_is_not_a_missing_artifact(
         self, mock_download, tmp_path
     ):
         """Negative: an outage never reads as "run evaluate first"."""
         mock_download.side_effect = MlflowException("API request failed")
-        cfg = _make_cfg(tmp_path)
         with pytest.raises(TrackingUnavailableError) as raised:
-            load_predictions(cfg, "run-123", "val")
+            load_predictions(read_predictions, "run-123", "val")
         assert raised.value.transient
 
-    @mock.patch("src.modeling.comparison.mlflow.artifacts.download_artifacts")
+    @mock.patch("src.tracking.runs.mlflow.artifacts.download_artifacts")
     def test_missing_columns_raises(self, mock_download, tmp_path):
         local = tmp_path / "preds.parquet"
         pd.DataFrame({"a": [1]}).to_parquet(local)
         mock_download.return_value = str(local)
-        cfg = _make_cfg(tmp_path)
         with pytest.raises(ValueError, match="missing columns"):
-            load_predictions(cfg, "run-123", "val")
+            load_predictions(read_predictions, "run-123", "val")
 
 
 class TestLoadPredictionsHappyPath:
-    @mock.patch("src.modeling.comparison.mlflow.artifacts.download_artifacts")
+    @mock.patch("src.tracking.runs.mlflow.artifacts.download_artifacts")
     def test_returns_expected_columns(self, mock_download, tmp_path):
         local = tmp_path / "preds.parquet"
         df = pd.DataFrame(
@@ -174,12 +171,11 @@ class TestLoadPredictionsHappyPath:
         )
         df.to_parquet(local, index=False)
         mock_download.return_value = str(local)
-        cfg = _make_cfg(tmp_path)
-        result = load_predictions(cfg, "run-123", "val")
+        result = load_predictions(read_predictions, "run-123", "val")
         assert list(result.columns) == ["timestamp", "y_true", "y_pred"]
         assert len(result) == 3
 
-    @mock.patch("src.modeling.comparison.mlflow.artifacts.download_artifacts")
+    @mock.patch("src.tracking.runs.mlflow.artifacts.download_artifacts")
     def test_long_format_keeps_step_one(self, mock_download, tmp_path):
         """Positive: multi-step predictions are reduced to horizon_step == 1."""
         local = tmp_path / "preds.parquet"
@@ -194,19 +190,19 @@ class TestLoadPredictionsHappyPath:
             }
         ).to_parquet(local, index=False)
         mock_download.return_value = str(local)
-        result = load_predictions(_make_cfg(tmp_path), "run-123", "val")
+        result = load_predictions(read_predictions, "run-123", "val")
         assert len(result) == 2
         assert (result["horizon_step"] == 1).all()
         assert list(result["y_pred"]) == [1.1, 2.1]
 
 
-    @mock.patch("src.modeling.comparison.mlflow.artifacts.download_artifacts")
+    @mock.patch("src.tracking.runs.mlflow.artifacts.download_artifacts")
     def test_day_ahead_artifact_keeps_lead_zero(self, mock_download, tmp_path):
         """Positive: a day-ahead run contributes every hour of its own day."""
         local = tmp_path / "preds.parquet"
         _day_ahead(n_days=2, days_ahead=2).to_parquet(local, index=False)
         mock_download.return_value = str(local)
-        result = load_predictions(_make_cfg(tmp_path), "run-123", "val")
+        result = load_predictions(read_predictions, "run-123", "val")
         assert len(result) == 2 * 24
         assert (result["lead"] == 0).all()
 
@@ -258,7 +254,6 @@ class TestPeriodsSpanned:
 class TestCompareRunsMissingArtifact:
     @mock.patch("src.modeling.comparison.load_predictions")
     def test_candidate_missing_artifact_returns_row(self, mock_load, tmp_path):
-        cfg = _make_cfg(tmp_path)
         ref_df = pd.DataFrame(
             {
                 "timestamp": pd.date_range("2024-01-01", periods=3, freq="h", tz="UTC"),
@@ -269,7 +264,7 @@ class TestCompareRunsMissingArtifact:
         # Reference loads fine; candidate raises.
         mock_load.side_effect = [ref_df, ValueError("missing")]
         rows = compare_runs(
-            cfg,
+            read_predictions,
             candidate_ids=["ref-run", "cand-missing"],
             reference_id="ref-run",
             split="val",
@@ -286,7 +281,6 @@ class TestCompareRunsMissingArtifact:
 class TestCompareRunsTimestampMismatch:
     @mock.patch("src.modeling.comparison.load_predictions")
     def test_timestamp_mismatch_raises(self, mock_load, tmp_path):
-        cfg = _make_cfg(tmp_path)
         ref_df = pd.DataFrame(
             {
                 "timestamp": pd.date_range("2024-01-01", periods=3, freq="h", tz="UTC"),
@@ -304,7 +298,7 @@ class TestCompareRunsTimestampMismatch:
         mock_load.side_effect = [ref_df, cand_df]
         with pytest.raises(ValueError, match="Timestamp mismatch"):
             compare_runs(
-                cfg,
+                read_predictions,
                 candidate_ids=["cand"],
                 reference_id="ref",
                 split="val",
@@ -315,7 +309,6 @@ class TestCompareRunsTimestampMismatch:
 class TestCompareRunsCandidateEqualsReference:
     @mock.patch("src.modeling.comparison.load_predictions")
     def test_candidate_is_reference_returns_special_row(self, mock_load, tmp_path):
-        cfg = _make_cfg(tmp_path)
         ref_df = pd.DataFrame(
             {
                 "timestamp": pd.date_range("2024-01-01", periods=3, freq="h", tz="UTC"),
@@ -325,7 +318,7 @@ class TestCompareRunsCandidateEqualsReference:
         )
         mock_load.return_value = ref_df
         rows = compare_runs(
-            cfg,
+            read_predictions,
             candidate_ids=["ref-run"],
             reference_id="ref-run",
             split="val",
@@ -365,7 +358,7 @@ class TestCompareRunsHappyPath:
         )
         mock_load.side_effect = [ref_df, cand_df]
         rows = compare_runs(
-            cfg,
+            read_predictions,
             candidate_ids=["cand"],
             reference_id="ref",
             split="val",
@@ -378,83 +371,6 @@ class TestCompareRunsHappyPath:
         assert row.verdict is not None
         # candidate predictions are worse (positive error diff) -> "worse" or NSD.
         assert "worse" in row.verdict or "no significant" in row.verdict
-
-
-# ---------------------------------------------------------------------------
-# log_dm_result
-# ---------------------------------------------------------------------------
-
-
-class TestLogDmResult:
-    @mock.patch("src.modeling.comparison.mlflow")
-    def test_logs_pvalue_and_params(self, mock_mlflow, tmp_path):
-        cfg = _make_cfg(tmp_path)
-        row = DMRow(
-            candidate_id="cand-run",
-            reference_id="ref-run",
-            split="val",
-            loss="abs",
-            statistic=2.5,
-            p_value=0.03,
-            verdict="significant: candidate is better than reference (p=0.03)",
-        )
-        mock_run = mock.MagicMock()
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-
-        log_dm_result(cfg, "cand-run", "ref-run", row)
-
-        mock_mlflow.set_tracking_uri.assert_called_once_with("http://localhost:5000")
-        mock_mlflow.log_metric.assert_called_once_with("dm_pvalue_one_step", 0.03)
-        calls = {
-            call.args[0]: call.args[1] for call in mock_mlflow.set_tag.call_args_list
-        }
-        assert calls["dm_verdict_one_step"] == row.verdict
-        assert calls["dm_reference_run_id_one_step"] == "ref-run"
-
-    @mock.patch("src.modeling.comparison.mlflow")
-    def test_skips_pvalue_when_none(self, mock_mlflow, tmp_path):
-        cfg = _make_cfg(tmp_path)
-        row = DMRow(
-            candidate_id="cand-run",
-            reference_id="ref-run",
-            split="val",
-            loss="abs",
-            statistic=None,
-            p_value=None,
-            verdict="artifact missing",
-        )
-        mock_run = mock.MagicMock()
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-
-        log_dm_result(cfg, "cand-run", "ref-run", row)
-
-        mock_mlflow.log_metric.assert_not_called()
-        calls = {
-            call.args[0]: call.args[1] for call in mock_mlflow.set_tag.call_args_list
-        }
-        assert calls["dm_verdict_one_step"] == "artifact missing"
-
-
-    @mock.patch("src.modeling.comparison.mlflow")
-    def test_keys_carry_the_mode(self, mock_mlflow, tmp_path):
-        """Positive: a trajectory result never overwrites the one_step one."""
-        row = DMRow(
-            candidate_id="cand-run",
-            reference_id="ref-run",
-            split="test",
-            loss="abs",
-            statistic=1.0,
-            p_value=0.2,
-            verdict="no significant difference",
-            mode="trajectory",
-            lags=23,
-            n_pairs=500,
-        )
-        log_dm_result(_make_cfg(tmp_path), "cand-run", "ref-run", row)
-        metrics = {c.args[0]: c.args[1] for c in mock_mlflow.log_metric.call_args_list}
-        assert metrics == {"dm_pvalue_trajectory": 0.2, "dm_lags_trajectory": 23}
-        tags = {c.args[0] for c in mock_mlflow.set_tag.call_args_list}
-        assert tags == {"dm_verdict_trajectory", "dm_reference_run_id_trajectory"}
 
 
 # ---------------------------------------------------------------------------
@@ -569,7 +485,7 @@ class TestCompareRunsTrajectory:
             side_effect=_trajectory_loader(frames),
         ):
             return compare_runs(
-                _make_cfg(tmp_path),
+                read_predictions,
                 candidate_ids=candidates,
                 reference_id="ref",
                 split="test",
@@ -643,7 +559,7 @@ class TestCompareRunsOneStepRule:
             "src.modeling.comparison.dm_test", wraps=dm_test
         ) as spy:
             (row,) = compare_runs(
-                cfg, candidate_ids=["cand"], reference_id="ref",
+                read_predictions, candidate_ids=["cand"], reference_id="ref",
                 split="test", loss="abs",
             )
         assert spy.call_args.args[2] == 1
@@ -670,7 +586,7 @@ class TestPairingOnSharedKeys:
         cand = self._frame(ts[:-23], 2).assign(y_true=ref["y_true"][:-23])
         mock_load.side_effect = [ref, cand]
         (row,) = compare_runs(
-            _make_cfg(tmp_path), candidate_ids=["cand"], reference_id="ref",
+            read_predictions, candidate_ids=["cand"], reference_id="ref",
             split="test", loss="abs",
         )
         assert row.n_pairs == 377
@@ -684,7 +600,7 @@ class TestPairingOnSharedKeys:
         mock_load.side_effect = [self._frame(hourly, 1), self._frame(daily, 2)]
         with pytest.raises(ValueError, match="Timestamp mismatch.*20 shared"):
             compare_runs(
-                _make_cfg(tmp_path), candidate_ids=["cand"], reference_id="ref",
+                read_predictions, candidate_ids=["cand"], reference_id="ref",
                 split="test", loss="abs",
             )
 

@@ -44,9 +44,6 @@ ALLOWED_PACKAGE_EDGES: frozenset[tuple[str, str]] = frozenset(
 #: Imports that break the layering today: ``(importing module, imported module)``.
 KNOWN_LAYER_VIOLATIONS: frozenset[tuple[str, str]] = frozenset(
     {
-        # TODO: Stage 5 - MLflow run access moves to src.tracking.
-        ("src.training.main", "src.evaluation.reporting"),
-        ("src.training.promote", "src.evaluation.reporting"),
         # TODO: Stage 5 - the promotion gate and the post-train hooks move
         # above training (src.promotion, src.workflows).
         ("src.training.main", "src.evaluation.analysis"),

@@ -60,12 +60,7 @@ from src.serving.forecast import (
     tomorrow,
 )
 from src.serving.inputs import InputSnapshot, MissingInputsError, load_snapshot
-from src.serving.registry import (
-    ModelDependencyError,
-    RunConfigError,
-    ServedModel,
-    load_served_model,
-)
+from src.serving.registry import ModelDependencyError, ServedModel, load_served_model
 from src.serving.schemas import (
     ForecastInputs,
     ForecastPoint,
@@ -75,6 +70,7 @@ from src.serving.schemas import (
     PredictResponse,
 )
 from src.serving.validation import PredictionInputError, validate_feature_rows
+from src.tracking.runs import RunConfigError
 
 # Stable module name (not `__name__` — the FastAPI/uvicorn runner sets it to
 # `"__main__"` or another name, which would bypass the configured src logger).

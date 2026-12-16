@@ -1218,7 +1218,7 @@ class EvaluationConfig(_Strict):
 #: Tags the pipeline assigns itself. A user-supplied ``mlflow.run_tags`` entry
 #: with one of these keys never reaches MLflow — see the validator below. Owned
 #: here (``config`` is a strict leaf that imports nothing from ``src``) and
-#: *imported* by ``training.registry``, not duplicated.
+#: *imported* by ``tracking.training_runs``, not duplicated.
 RESERVED_RUN_TAGS = frozenset(
     {
         "stage",

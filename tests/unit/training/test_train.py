@@ -20,8 +20,8 @@ from src.common.selection import (
 )
 from src.config.models import ModelConfig, SplitConfig
 from src.modeling.bundle import resolve_naive_period
+from src.tracking.training_runs import log_feature_importances, log_to_mlflow
 from src.training.loader import get_git_commit_hash, load_model, load_superset_features
-from src.training.registry import log_feature_importances, log_to_mlflow
 
 
 class TestLoadModel:
@@ -275,7 +275,7 @@ class TestComputeParamsHash:
 
 
 class TestLogFeatureImportances:
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_logs_json_artifact(self, mock_mlflow):
         """Positive: logs feature importances as JSON artifact."""
         model = mock.MagicMock()
@@ -287,7 +287,7 @@ class TestLogFeatureImportances:
         assert name == "feature_importances/feature_importances.json"
         assert list(payload) == ["f1", "f2", "f3"]  # sorted by importance
 
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_handles_no_importances(self, mock_mlflow):
         """Negative: model without feature importances is handled gracefully."""
 
@@ -299,7 +299,7 @@ class TestLogFeatureImportances:
         log_feature_importances(model, ["f1", "f2"])
         mock_mlflow.log_dict.assert_not_called()
 
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_empty_importances_skipped(self, mock_mlflow):
         """Negative: empty importances array is not logged."""
         model = mock.MagicMock()
@@ -309,8 +309,8 @@ class TestLogFeatureImportances:
 
 
 class TestLogToMlflow:
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_returns_run_id(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: returns run_id from started run."""
         mock_run = mock.MagicMock()
@@ -328,8 +328,8 @@ class TestLogToMlflow:
         )
         assert run_id == "test-run-id"
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_logs_params_and_metrics(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: logs model params, metrics, and tags."""
         mock_run = mock.MagicMock()
@@ -351,9 +351,9 @@ class TestLogToMlflow:
         mock_mlflow.log_metric.assert_any_call("mae", 0.5)
         mock_mlflow.set_tag.assert_any_call("stage", "5")
 
-    @mock.patch("src.training.registry.compute_params_hash", return_value="abc123")
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.compute_params_hash", return_value="abc123")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_logs_params_hash(
         self, mock_mlflow, mock_log_model, mock_params_hash, sample_config
     ):
@@ -372,9 +372,9 @@ class TestLogToMlflow:
         )
         mock_mlflow.set_tag.assert_any_call("params_hash", "abc123")
 
-    @mock.patch("src.training.registry.get_active_config_path")
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.get_active_config_path")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_logs_params_yaml_artifact(
         self, mock_mlflow, mock_log_model, mock_config_path, sample_config, tmp_path
     ):
@@ -404,8 +404,8 @@ class TestLogToMlflow:
 class TestLogToMlflowPromotion:
     """Aliases: only the primary model becomes challenger (and champion)."""
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_promotes_when_flag_set(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: primary version gets the challenger and champion aliases."""
         sample_config.mlflow.promote_to_production = True
@@ -429,8 +429,8 @@ class TestLogToMlflowPromotion:
         ]
         client.set_model_version_tag.assert_any_call("xgboost", "3", "promoted", "true")
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_baseline_not_promoted(self, mock_mlflow, mock_log_model, sample_config):
         """Negative: default (no flag) never sets the alias, even when registered."""
         mock_run = mock.MagicMock()
@@ -447,8 +447,8 @@ class TestLogToMlflowPromotion:
 
         mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_not_called()
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_config_gate_disables_promotion(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -476,8 +476,8 @@ class TestLogToMlflowPromotion:
             "xgboost", "5", "promoted", "false"
         )
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_unregistered_model_skips_transition(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -497,8 +497,8 @@ class TestLogToMlflowPromotion:
 
         mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_not_called()
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_custom_alias_from_config(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: alias name is taken from mlflow.champion_alias."""
         cfg = sample_config
@@ -523,8 +523,8 @@ class TestLogToMlflowPromotion:
             version="7",
         )
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_promotion_logged(self, mock_mlflow, mock_log_model, sample_config, caplog):
         """Positive: promotion emits an INFO log record."""
         sample_config.mlflow.promote_to_production = True
@@ -533,7 +533,7 @@ class TestLogToMlflowPromotion:
         mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
         mock_log_model.return_value = mock.MagicMock(registered_model_version="8")
 
-        with caplog.at_level("INFO", logger="src.training.registry"):
+        with caplog.at_level("INFO", logger="src.tracking.training_runs"):
             log_to_mlflow(
                 mock.MagicMock(),
                 {"rmse": 1.0},
@@ -568,8 +568,8 @@ class TestLogToMlflowProvenance:
         mock_mlflow.MlflowClient.return_value = mock.MagicMock()
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_logs_manifest_artifact(
         self, mock_mlflow, mock_log_model, sample_config, tmp_path
     ):
@@ -587,8 +587,8 @@ class TestLogToMlflowProvenance:
 
         mock_mlflow.log_artifact.assert_any_call(str(manifest), artifact_path="config")
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_manifest_sha256_tag(
         self, mock_mlflow, mock_log_model, sample_config, tmp_path
     ):
@@ -606,8 +606,8 @@ class TestLogToMlflowProvenance:
 
         mock_mlflow.set_tag.assert_any_call("manifest_sha256", self.FAKE_SHA)
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_omits_manifest_tag_when_absent(
         self, mock_mlflow, mock_log_model, sample_config, tmp_path
     ):
@@ -630,8 +630,8 @@ class TestLogToMlflowProvenance:
         ]
         assert not config_artifacts
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_malformed_manifest_skipped(
         self, mock_mlflow, mock_log_model, sample_config, tmp_path, caplog
     ):
@@ -639,7 +639,7 @@ class TestLogToMlflowProvenance:
         self._wire_up(mock_mlflow, mock_log_model, sample_config, tmp_path)
         (tmp_path / "manifest.json").write_text("{not valid json")
 
-        with caplog.at_level("WARNING", logger="src.training.registry"):
+        with caplog.at_level("WARNING", logger="src.tracking.training_runs"):
             log_to_mlflow(
             mock.MagicMock(),
             {"rmse": 1.0},

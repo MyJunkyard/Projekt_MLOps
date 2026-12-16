@@ -6,7 +6,7 @@ The plain table is a pure reader (no MLflow writes, no files; it only prints
 to stdout). ``--dm`` is the one exception: it records each
 candidate's result on that candidate run, per DM mode (``dm_pvalue_<mode>`` /
 ``dm_lags_<mode>`` metrics, ``dm_verdict_<mode>`` / ``dm_reference_run_id_<mode>``
-tags — see ``modeling.comparison.log_dm_result``).
+tags — see ``log_dm_result``).
 
 Selection is **explicit-args-first**: a ``run_id`` (one run) wins over the tag
 filters; ``series`` / ``exp_id`` become an MLflow filter string on the
@@ -33,12 +33,13 @@ import mlflow
 from src.config import load_config
 from src.config.models import DMMode, PipelineConfig
 from src.modeling import comparison
+from src.tracking.runs import log_to_run, read_predictions
 
 MODULE_LOGGER_NAME = "src.evaluation.report"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 #: Experiment params shown as columns, in order: config echoes (dotted config
-#: paths, see ``training.registry.config_echo``) followed by derived run facts
+#: paths, see ``tracking.training_runs.config_echo``) followed by derived run facts
 #: — the settings that define an experiment, readable back in one table.
 REPORT_PARAM_COLUMNS: tuple[str, ...] = (
     "model.type",
@@ -394,9 +395,9 @@ def build_dm_report(
     # --- reference predictions (hard guard: missing → whole command fails) --
     try:
         if mode == "trajectory":
-            comparison.load_trajectories(cfg, ref_id, split)
+            comparison.load_trajectories(read_predictions, ref_id, split)
         else:
-            comparison.load_predictions(cfg, ref_id, split)
+            comparison.load_predictions(read_predictions, ref_id, split)
     except comparison.NoTrajectoryError as exc:
         raise ValueError(
             f"Reference run {ref_id} is a single_step run — DM trajectory mode "
@@ -425,7 +426,7 @@ def build_dm_report(
 
     # --- run DM tests and log each row -----------------------------------
     rows = comparison.compare_runs(
-        cfg,
+        read_predictions,
         candidate_ids,
         ref_id,
         split=split,
@@ -433,7 +434,7 @@ def build_dm_report(
         mode=mode,
     )
     for row in rows:
-        comparison.log_dm_result(cfg, row.candidate_id, ref_id, row)
+        log_dm_result(cfg, row.candidate_id, ref_id, row)
 
     # --- render -----------------------------------------------------------
     dm_columns = [
@@ -561,3 +562,37 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def log_dm_result(
+    cfg: PipelineConfig,
+    candidate_run_id: str,
+    reference_run_id: str,
+    row: comparison.DMRow,
+) -> None:
+    """Log a DM comparison result to the candidate's MLflow run.
+
+    Keys carry the mode (``dm_pvalue_one_step``, ``dm_verdict_trajectory``,
+    ...), so a run compared in both modes keeps both results. The verdict and
+    reference are **tags**, not params: MLflow params are immutable, so a
+    param could not record a re-run against a different reference. Tags (and
+    the ``dm_pvalue_<mode>`` / ``dm_lags_<mode>`` metrics) record the latest
+    comparison per mode.
+
+    Args:
+        cfg: Pipeline config (MLflow tracking URI).
+        candidate_run_id: MLflow run ID of the candidate (results go here).
+        reference_run_id: MLflow run ID of the reference (logged as a tag).
+        row: The comparison row from ``comparison.compare_runs``.
+    """
+    suffix = row.mode
+    metrics: dict[str, float] = {}
+    if row.p_value is not None:
+        metrics[f"dm_pvalue_{suffix}"] = row.p_value
+    if row.lags is not None:
+        metrics[f"dm_lags_{suffix}"] = row.lags
+    tags = {
+        f"dm_verdict_{suffix}": row.verdict,
+        f"dm_reference_run_id_{suffix}": reference_run_id,
+    }
+    log_to_run(cfg, candidate_run_id, metrics=metrics, tags=tags)

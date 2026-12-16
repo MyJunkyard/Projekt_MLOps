@@ -172,12 +172,13 @@ def load_errors(
     from src.modeling.baselines import target_lookup
     from src.modeling.bundle import resolve_naive_period, target_publication_lag
     from src.modeling.comparison import load_predictions
+    from src.tracking.runs import read_predictions
 
     predictions: dict[str, pd.DataFrame] = {}
     for label, run_id in runs.items():
         parts = []
         for split in ("val", "test"):
-            part = load_predictions(cfg, run_id, split)
+            part = load_predictions(read_predictions, run_id, split)
             part[drift.SPLIT_COL] = split
             parts.append(part)
         predictions[label] = pd.concat(parts, ignore_index=True)

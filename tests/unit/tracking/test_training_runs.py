@@ -1,4 +1,4 @@
-"""Unit tests for training/registry.py — the experiment-hygiene logging.
+"""Unit tests for tracking/training_runs.py — the experiment-hygiene logging.
 
 These pin the flat experiment params, the run_tags application, the stage tag,
 the superset-manifest provenance, per-split row counts, the param-collision
@@ -13,7 +13,7 @@ import pytest
 
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.config.models import FeatureSelection, SplitConfig
-from src.training.registry import _join, config_echo, log_to_mlflow
+from src.tracking.training_runs import _join, config_echo, log_to_mlflow
 
 
 def _run_ctx(mock_mlflow, run_id="run-1", registered=None):
@@ -55,8 +55,8 @@ def _subset_schema() -> FeatureSchema:
 class TestConfigEchoParams:
     """Config echoes are keyed by dotted config path; the selection follows."""
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_config_leaves_logged_by_path(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -106,8 +106,8 @@ class TestConfigEchoParams:
         for path in paths:
             assert path in echo
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_select_none_reads_all(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: families 'all' and columns '-' when no selection."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
@@ -125,8 +125,8 @@ class TestConfigEchoParams:
         assert params["features.select.families"] == "all"
         assert params["features.select.columns"] == "-"
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_select_families_and_columns(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -148,8 +148,8 @@ class TestConfigEchoParams:
         assert params["features.select.families"] == "calendar.basic,target.recent"
         assert params["features.select.columns"] == "lag_24h"
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_select_columns_only_reads_dash(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -186,8 +186,8 @@ class TestJoin:
 class TestRunTags:
     """``mlflow.run_tags`` are applied as tags."""
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_run_tags_applied(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: configured run_tags reach set_tag as strings."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
@@ -204,8 +204,8 @@ class TestRunTags:
         mock_mlflow.set_tag.assert_any_call("exp_id", "EXP-010")
         mock_mlflow.set_tag.assert_any_call("series", "B")
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_empty_run_tags_logs_nothing(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -228,8 +228,8 @@ class TestRunTags:
 class TestStageTag:
     """``stage`` is written by code as the module constant."""
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_stage_is_five(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: every run carries the ``STAGE`` constant."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
@@ -248,9 +248,9 @@ class TestStageTag:
 class TestSupersetManifest:
     """Superset provenance: artifact + tags, with graceful absence."""
 
-    @mock.patch("src.training.registry.read_manifest")
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.read_manifest")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_manifest_logged_under_config_superset(
         self, mock_mlflow, mock_log_model, mock_read_manifest, sample_config
     ):
@@ -280,9 +280,9 @@ class TestSupersetManifest:
             c.args[0] == "superset_path" for c in mock_mlflow.set_tag.call_args_list
         )
 
-    @mock.patch("src.training.registry.read_manifest", return_value=None)
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.read_manifest", return_value=None)
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_missing_manifest_warns_not_raises(
         self, mock_mlflow, mock_log_model, mock_read_manifest, sample_config
     ):
@@ -312,8 +312,8 @@ class TestSupersetManifest:
 class TestRowCounts:
     """Per-split row counts are params, only when supplied."""
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_row_counts_logged(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: row_counts become n_rows_train/_val/_test params."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
@@ -332,8 +332,8 @@ class TestRowCounts:
         assert params["n_rows_val"] == 20
         assert params["n_rows_test"] == 30
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_absent_row_counts_absent_params(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -357,8 +357,8 @@ class TestRowCounts:
 class TestSplitParams:
     """The resolved split is logged so evaluate can reuse it."""
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_fixed_split_logged(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: the fixed boundaries become *_resolved params."""
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
@@ -374,8 +374,8 @@ class TestSplitParams:
         assert params["val_end_resolved"] == "2024-01-01"
         assert params["test_end_resolved"] == "null"
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_unresolved_rolling_refused(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -400,8 +400,8 @@ class TestSplitParams:
 class TestParamGuard:
     """The _log_param_once collision guard."""
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_collision_raises_loudly(self, mock_mlflow, mock_log_model, sample_config):
         """Negative: a param key logged twice raises before MLflow does.
 
@@ -414,7 +414,7 @@ class TestParamGuard:
 
         with (
             mock.patch(
-                "src.training.registry.config_echo",
+                "src.tracking.training_runs.config_echo",
                 return_value={"features.select.families": "forged"},
             ),
             pytest.raises(ValueError, match="features.select.families"),
@@ -430,8 +430,8 @@ class TestParamGuard:
 class TestFamilyParams:
     """superset_families (from the manifest) and the run's own families."""
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_superset_families_from_manifest(
         self, mock_mlflow, mock_log_model, sample_config, superset_dir
     ):
@@ -449,8 +449,8 @@ class TestFamilyParams:
         params = _logged_params(mock_mlflow)
         assert params["superset_families"] == "calendar.basic,target.recent"
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_no_manifest_no_superset_families(
         self, mock_mlflow, mock_log_model, sample_config, tmp_path
     ):
@@ -468,8 +468,8 @@ class TestFamilyParams:
 
         assert "superset_families" not in _logged_params(mock_mlflow)
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_feature_families_only_with_schema(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -491,8 +491,8 @@ class TestFamilyParams:
         assert params["n_features_known"] == 1  # hour
         assert params["n_features_observed"] == 1  # lag_1h
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_baselines_carry_no_family_param(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -559,8 +559,8 @@ class TestTrainingHalfLogging:
             }
         )
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_training_half_params_logged(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -583,8 +583,8 @@ class TestTrainingHalfLogging:
         assert params["best_score"] == 0.5
         assert params["naive_period_resolved"] == 168
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_training_half_defaults_none_baseline_unchanged(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -606,8 +606,8 @@ class TestTrainingHalfLogging:
         assert "predictions_val.parquet" not in captured
         assert "learning_curve.json" not in _logged_dicts(mock_mlflow)
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_predictions_logged_as_val_parquet(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -636,8 +636,8 @@ class TestTrainingHalfLogging:
         ]
         assert root_calls[0].kwargs.get("artifact_path") is None  # run root
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_learning_curve_logged_as_json(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -660,8 +660,8 @@ class TestTrainingHalfLogging:
 class TestTrainingHistoryArtifact:
     """Wrapper ``training_history`` logged by ``log_to_mlflow``."""
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_history_becomes_learning_curve(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -680,8 +680,8 @@ class TestTrainingHistoryArtifact:
 
         assert _logged_dicts(mock_mlflow)["learning_curve.json"] == {"val_0": history}
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_history_does_not_overwrite_learning_curve(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -708,8 +708,8 @@ class TestTrainingHistoryArtifact:
 class TestModelVersionTags:
     """``model_tags`` land on the run and on the registered version."""
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_tags_written_to_version_and_run(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -732,8 +732,8 @@ class TestModelVersionTags:
         client.set_model_version_tag.assert_any_call("tft", "3", "output_horizon", "24")
         mock_mlflow.set_tag.assert_any_call("requires_context", "true")
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_no_version_no_version_tags(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -751,8 +751,8 @@ class TestModelVersionTags:
 
         mock_mlflow.MlflowClient.return_value.set_model_version_tag.assert_not_called()
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_baseline_tagged_with_own_model_type(
         self, mock_mlflow, mock_log_model, sample_config
     ):
@@ -777,8 +777,8 @@ class TestModelVersionTags:
 class TestFeatureSchemaArtifact:
     """The resolved subset schema is written to config/features_schema.json."""
 
-    @mock.patch("src.training.registry.mlflow")
-    @mock.patch("src.training.registry.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
     def test_feature_schema_writes_exact_artifact_path(
         self, mock_log_model, mock_mlflow, sample_config
     ):

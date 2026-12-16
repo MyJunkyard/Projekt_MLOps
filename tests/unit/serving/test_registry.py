@@ -19,12 +19,8 @@ from src.common.errors import TrackingUnavailableError
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.modeling.horizon import HORIZON_STEP_COL
 from src.serving import registry
-from src.serving.registry import (
-    ModelDependencyError,
-    RunConfigError,
-    load_run_config,
-    load_served_model,
-)
+from src.serving.registry import ModelDependencyError, load_served_model
+from src.tracking.runs import RunConfigError, load_run_config
 
 
 def _raw_config() -> dict:

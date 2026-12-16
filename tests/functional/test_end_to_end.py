@@ -49,7 +49,7 @@ def _materialise(cfg, tmp_path, loaded):
 
 
 class TestEndToEndPipeline:
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_full_pipeline_smoke(self, mock_mlflow, tmp_path, sample_config):
         """Positive: full pipeline runs end-to-end and produces valid outputs."""
         # generate_synthetic_data starts at 2020-01-01; align split dates to it
@@ -101,7 +101,7 @@ class TestEndToEndPipeline:
         # Model is a fitted DummyRegressor predicting the mean
         assert np.allclose(y_pred, y_train.mean(), atol=1e-6)
 
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_full_pipeline_with_xgboost(
         self, mock_mlflow, tmp_path, sample_config_stage2
     ):

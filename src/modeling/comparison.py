@@ -1,7 +1,8 @@
 """modeling/comparison.py — Diebold–Mariano pipeline.
 
-Leaf module: imports only numpy, pandas, scipy.stats.t, and mlflow.
-No imports from training/evaluation orchestration (like common.metrics).
+Leaf module: imports only numpy, pandas and scipy.stats.t. Run predictions
+come through a reader (:data:`PredictionsReader`, e.g.
+``tracking.runs.read_predictions``); this module never talks to MLflow.
 
 Two comparison modes (``evaluation.dm_mode`` / ``report --dm-mode``):
 
@@ -27,9 +28,9 @@ from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 
-import mlflow
 import numpy as np
 import pandas as pd
 from scipy.stats import t as student_t
@@ -41,8 +42,7 @@ from src.common.columns import (
     Y_PRED_COL,
     Y_TRUE_COL,
 )
-from src.common.mlflow_errors import is_not_found, unavailable
-from src.config.models import DMMode, PipelineConfig
+from src.config.models import DMMode
 
 MODULE_LOGGER_NAME = "src.modeling.comparison"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -52,18 +52,21 @@ __all__ = [
     "DMRow",
     "NoTrajectoryError",
     "PairedComparison",
+    "PredictionsReader",
     "compare_frames",
     "compare_runs",
     "dm_test",
     "load_predictions",
     "load_trajectories",
-    "log_dm_result",
     "loss_from_errors",
     "newey_west_lags",
     "one_step_view",
     "periods_spanned",
     "trajectory_losses",
 ]
+
+#: Reads one run's predictions artifact: ``(run_id, split) -> frame``.
+PredictionsReader = Callable[[str, str], pd.DataFrame]
 
 #: Significance level for the DM verdict (two-sided).
 _ALPHA = 0.05
@@ -270,44 +273,11 @@ def _loss_for_primary_metric(primary_metric: str) -> str:
     )
 
 
-def _read_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFrame:
-    """Download ``predictions_{split}.parquet`` from an MLflow run (all rows).
-
-    Raises:
-        ValueError: If the artifact is missing (actionable error naming
-            ``make evaluate RUN_ID=``) or lacks a required column.
-        TrackingUnavailableError: If MLflow could not be asked.
-    """
-    artifact_name = f"predictions_{split}.parquet"
-    try:
-        local_path = mlflow.artifacts.download_artifacts(
-            f"runs:/{run_id}/{artifact_name}"
-        )
-    except Exception as exc:
-        if not is_not_found(exc):
-            raise unavailable(exc, f"for {artifact_name} of run {run_id}") from exc
-        raise ValueError(
-            f"Missing predictions artifact {artifact_name!r} for run {run_id} — "
-            f"run `make evaluate RUN_ID={run_id}` first to log "
-            f"predictions_{split}.parquet."
-        ) from exc
-
-    df = pd.read_parquet(local_path)
-    required = {TIMESTAMP_COL, Y_TRUE_COL, Y_PRED_COL}
-    missing = required - set(df.columns)
-    if missing:
-        raise ValueError(
-            f"Predictions artifact {artifact_name!r} for run {run_id} is missing "
-            f"columns {sorted(missing)}; expected {sorted(required)}."
-        )
-    return df
-
-
-def load_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFrame:
+def load_predictions(read: PredictionsReader, run_id: str, split: str) -> pd.DataFrame:
     """One-step-ahead predictions of a run (the ``one_step`` mode input).
 
     Args:
-        cfg: Pipeline config (MLflow tracking URI/experiment).
+        read: Reads a run's predictions artifact.
         run_id: MLflow run ID that logged the predictions artifact.
         split: ``"val"`` or ``"test"`` — selects the artifact name.
 
@@ -320,7 +290,7 @@ def load_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFra
         ValueError: If the artifact is missing (actionable error naming
             ``make evaluate RUN_ID=``).
     """
-    return one_step_view(_read_predictions(cfg, run_id, split))
+    return one_step_view(read(run_id, split))
 
 
 def one_step_view(df: pd.DataFrame) -> pd.DataFrame:
@@ -340,11 +310,11 @@ def one_step_view(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def load_trajectories(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFrame:
+def load_trajectories(read: PredictionsReader, run_id: str, split: str) -> pd.DataFrame:
     """Every ``(origin, step)`` prediction of a multi-step run.
 
     Args:
-        cfg: Pipeline config (MLflow tracking URI/experiment).
+        read: Reads a run's predictions artifact.
         run_id: MLflow run ID that logged the predictions artifact.
         split: ``"val"`` or ``"test"``.
 
@@ -357,7 +327,7 @@ def load_trajectories(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFr
             ``origin_timestamp`` columns (a ``single_step`` run).
         ValueError: If the artifact is missing.
     """
-    df = _read_predictions(cfg, run_id, split)
+    df = read(run_id, split)
     if not {HORIZON_STEP_COL, _ORIGIN_COL} <= set(df.columns):
         raise NoTrajectoryError(
             f"Run {run_id} has no multi-step trajectory (single_step run)"
@@ -579,7 +549,7 @@ def compare_frames(
 
 
 def compare_runs(
-    cfg: PipelineConfig,
+    read: PredictionsReader,
     candidate_ids: list[str],
     reference_id: str,
     *,
@@ -590,7 +560,7 @@ def compare_runs(
     """Compare candidate runs against a reference run via the DM test.
 
     Args:
-        cfg: Pipeline config (MLflow URI).
+        read: Reads a run's predictions artifact.
         candidate_ids: MLflow run IDs to test against the reference.
         reference_id: MLflow run ID of the reference (baseline) run.
         split: ``"val"`` or ``"test"`` — which predictions artifact to compare.
@@ -615,7 +585,7 @@ def compare_runs(
     """
     if mode == "trajectory":
         try:
-            reference_df = load_trajectories(cfg, reference_id, split)
+            reference_df = load_trajectories(read, reference_id, split)
         except NoTrajectoryError as exc:
             raise ValueError(
                 f"DM trajectory mode needs a multi-step reference run; {exc}. "
@@ -627,7 +597,7 @@ def compare_runs(
         h = periods_spanned(reference_df)
     else:
         reference_losses = _one_step_losses(
-            load_predictions(cfg, reference_id, split), loss
+            load_predictions(read, reference_id, split), loss
         )
         h = 1
 
@@ -641,9 +611,9 @@ def compare_runs(
 
         try:
             if mode == "trajectory":
-                cand_df = load_trajectories(cfg, cand_id, split)
+                cand_df = load_trajectories(read, cand_id, split)
             else:
-                cand_df = load_predictions(cfg, cand_id, split)
+                cand_df = load_predictions(read, cand_id, split)
         except NoTrajectoryError:
             rows.append(
                 _row(
@@ -708,33 +678,3 @@ def compare_runs(
     return rows
 
 
-def log_dm_result(
-    cfg: PipelineConfig,
-    candidate_run_id: str,
-    reference_run_id: str,
-    row: DMRow,
-) -> None:
-    """Log a DM comparison result to the candidate's MLflow run.
-
-    Keys carry the mode (``dm_pvalue_one_step``, ``dm_verdict_trajectory``,
-    ...), so a run compared in both modes keeps both results. The verdict and
-    reference are **tags**, not params: MLflow params are immutable, so a
-    param could not record a re-run against a different reference. Tags (and
-    the ``dm_pvalue_<mode>`` / ``dm_lags_<mode>`` metrics) record the latest
-    comparison per mode.
-
-    Args:
-        cfg: Pipeline config (MLflow tracking URI).
-        candidate_run_id: MLflow run ID of the candidate (results go here).
-        reference_run_id: MLflow run ID of the reference (logged as a tag).
-        row: The comparison row from :func:`compare_runs`.
-    """
-    suffix = row.mode
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
-    with mlflow.start_run(run_id=candidate_run_id):
-        if row.p_value is not None:
-            mlflow.log_metric(f"dm_pvalue_{suffix}", row.p_value)
-        if row.lags is not None:
-            mlflow.log_metric(f"dm_lags_{suffix}", row.lags)
-        mlflow.set_tag(f"dm_verdict_{suffix}", row.verdict)
-        mlflow.set_tag(f"dm_reference_run_id_{suffix}", reference_run_id)

@@ -1,10 +1,10 @@
-"""training/registry.py — MLflow logging, registration, and promotion.
+"""tracking/training_runs.py — logging and registering a training run.
 
-The MLflow mechanics are a separate role from the training orchestration.
+Params, tags, metrics, artifacts and the registered model version of one
+train run (docs/contracts.md §6-7).
 """
 
 import logging
-import tempfile
 from pathlib import Path
 
 import mlflow
@@ -15,41 +15,27 @@ from src.common.families import is_known_future
 from src.common.hashing import compute_params_hash, get_git_commit_hash
 from src.common.paths import raw_manifest
 from src.common.schema import FeatureSchema
-from src.common.schema_artifact import SCHEMA_ARTIFACT_NAME
 from src.common.splits import split_params
 from src.common.superset import read_manifest, superset_paths
 from src.config.loader import get_active_config_path
 from src.config.models import PipelineConfig
+from src.tracking.artifacts import (
+    FEATURE_IMPORTANCES_ARTIFACT,
+    LEARNING_CURVE_ARTIFACT,
+    LOGGED_CONFIG,
+    PREDICTIONS_VAL_ARTIFACT,
+    TRAINING_HISTORY_ARTIFACT,
+    predictions_file,
+)
+from src.tracking.schema_artifact import SCHEMA_ARTIFACT_NAME
+from src.tracking.tags import PROMOTED_TAG, STAGE
 
-MODULE_LOGGER_NAME = "src.training.registry"
+MODULE_LOGGER_NAME = "src.tracking.training_runs"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
-
-#: Project stage, logged as the ``stage`` run tag so runs from different
-#: stages stay distinguishable. Written by code — never authorable in config.
-STAGE = "5"
-
-#: Model-version (and run) tag: whether the version became champion.
-PROMOTED_TAG = "promoted"
-
-#: Run tag naming a non-training run's purpose (``kind=promotion`` /
-#: ``kind=monitoring``); ``report`` leaves such runs out.
-KIND_TAG = "kind"
-
-#: Run-root artifact names (docs/contracts.md §6). Exact names matter:
-#: ``modeling.comparison.load_predictions`` reads ``predictions_{split}``.
-PREDICTIONS_VAL_ARTIFACT = "predictions_val.parquet"
-LEARNING_CURVE_ARTIFACT = "learning_curve.json"
-TRAINING_HISTORY_ARTIFACT = "training_history.json"
-FEATURE_IMPORTANCES_ARTIFACT = "feature_importances/feature_importances.json"
 
 
 def log_predictions_artifact(predictions: pd.DataFrame, artifact_name: str) -> None:
     """Log a predictions frame as ``<artifact_name>`` at the run root.
-
-    ``log_artifact`` keeps the local file's basename, so the parquet is
-    written under its exact final name inside a temporary directory (a
-    ``mkstemp`` file would carry a random name, and
-    ``predictions_val.parquet`` would never exist).
 
     Args:
         predictions: Frame with ``timestamp``, ``y_true``, ``y_pred`` (plus
@@ -57,9 +43,7 @@ def log_predictions_artifact(predictions: pd.DataFrame, artifact_name: str) -> N
         artifact_name: Final artifact file name, e.g.
             ``predictions_val.parquet``.
     """
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        path = Path(tmp_dir) / artifact_name
-        predictions.to_parquet(path, index=False)
+    with predictions_file(predictions, artifact_name) as path:
         mlflow.log_artifact(str(path))
 
 
@@ -328,7 +312,7 @@ def log_to_mlflow(
         params_path = Path(get_active_config_path())
         if params_path.exists():
             mlflow.log_text(
-                params_path.read_text(encoding="utf-8"), "config/params.yaml"
+                params_path.read_text(encoding="utf-8"), LOGGED_CONFIG
             )
 
         # Log provenance: raw-data manifest + sha256 tag

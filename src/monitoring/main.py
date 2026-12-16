@@ -61,12 +61,8 @@ from src.common.splits import get_split_masks
 from src.config import load_config
 from src.config.models import DataConfig, PipelineConfig
 from src.evaluation.drift import column_drift
-from src.evaluation.reporting import (
-    get_model_run_id,
-    get_run_split,
-    resolve_evaluate_columns,
-)
-from src.training.registry import KIND_TAG, STAGE
+from src.tracking.runs import get_model_run_id, get_run_split, resolve_run_columns
+from src.tracking.tags import KIND_TAG, STAGE
 
 MODULE_LOGGER_NAME = "src.monitoring.main"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -314,7 +310,7 @@ def _frames(
     """Reference, current and the columns' schema for ``run_id`` (or fallback)."""
     frame, schema = open_superset(cfg)
     if run_id is not None:
-        columns, subset = resolve_evaluate_columns(cfg, schema, run_id=run_id)
+        columns, subset = resolve_run_columns(cfg, schema, run_id=run_id)
         data = get_run_split(cfg, run_id, frame)
         reference = build_reference(frame, columns, data)
     else:

@@ -12,16 +12,14 @@ import pytest
 from src.common.selection import drop_selected_nan_rows, open_superset
 from src.common.splits import get_split_masks
 from src.config.models import FeatureSelection
-from src.evaluation.reporting import (
-    load_test_features,
-    resolve_evaluate_columns,
-)
+from src.evaluation.reporting import load_test_features
 from src.modeling.baselines import (
     PersistenceModel,
     SeasonalNaiveModel,
     score_baseline,
     target_lookup,
 )
+from src.tracking.runs import resolve_run_columns
 from src.training.loader import (
     load_model,
     load_superset_features,
@@ -84,7 +82,7 @@ def _score_baselines(cfg):
 
 
 class TestTrainEvaluateFlow:
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value=None)
     def test_train_then_evaluate(self, mock_run_id, superset_dir, sample_config):
         """Positive: load superset, train model, evaluate on test split."""
         sample_config.features.select = FeatureSelection(columns=CALENDAR_COLUMNS)
@@ -98,7 +96,7 @@ class TestTrainEvaluateFlow:
 
         # --- Evaluate stage ---
         frame, schema = open_superset(sample_config)
-        feature_cols, _ = resolve_evaluate_columns(sample_config, schema)
+        feature_cols, _ = resolve_run_columns(sample_config, schema)
         df_clean = drop_selected_nan_rows(
             frame, feature_cols, sample_config.data.target_col
         )
@@ -113,7 +111,7 @@ class TestTrainEvaluateFlow:
         assert y_pred_test.shape == y_test_eval.shape
         assert np.isfinite(y_pred_test).all()
 
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value=None)
     def test_train_evaluate_consistent_splits(
         self, mock_run_id, superset_dir, sample_config
     ):
@@ -122,7 +120,7 @@ class TestTrainEvaluateFlow:
         *_, X_test_train, y_test_train = _splits(sample_config)
 
         frame, schema = open_superset(sample_config)
-        feature_cols, _ = resolve_evaluate_columns(sample_config, schema)
+        feature_cols, _ = resolve_run_columns(sample_config, schema)
         df_clean = drop_selected_nan_rows(
             frame, feature_cols, sample_config.data.target_col
         )
@@ -134,8 +132,8 @@ class TestTrainEvaluateFlow:
         np.testing.assert_array_equal(X_test_train, X_test_eval)
         np.testing.assert_array_equal(y_test_train, y_test_eval)
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_log_to_mlflow_integration(
         self, mock_mlflow, mock_log_model, superset_dir, sample_config
     ):
@@ -146,7 +144,7 @@ class TestTrainEvaluateFlow:
         mock_mlflow.MlflowClient.return_value = mock.MagicMock()
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
 
-        from src.training.registry import log_to_mlflow
+        from src.tracking.training_runs import log_to_mlflow
 
         sample_config.features.select = FeatureSelection(columns=CALENDAR_COLUMNS)
         X_train, y_train, X_val, y_val, _, _ = _splits(sample_config)
@@ -206,8 +204,8 @@ class TestXGBoostVsBaselines:
         assert persistence_metrics["mae"] == pytest.approx(expected)
         assert np.isfinite(seasonal_metrics["rmse"])
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_feature_importances_logged(
         self, mock_mlflow, mock_log_model, superset_dir, sample_config_stage2
     ):
@@ -218,7 +216,7 @@ class TestXGBoostVsBaselines:
         mock_mlflow.MlflowClient.return_value = mock.MagicMock()
         mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
 
-        from src.training.registry import log_to_mlflow
+        from src.tracking.training_runs import log_to_mlflow
 
         sample_config_stage2.data.superset_dir = superset_dir
         sample_config_stage2.features.select = FeatureSelection(
@@ -253,8 +251,8 @@ class TestOnlyPrimaryModelPromoted:
         [("single_step", 24), ("direct", 24), ("shared", 24)],
     )
     @mock.patch("src.training.main.load_config")
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.log_model")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_only_primary_model_promoted(
         self,
         mock_mlflow,

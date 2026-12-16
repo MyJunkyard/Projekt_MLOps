@@ -34,23 +34,19 @@ import numpy as np
 import pandas as pd
 
 from src.common.logsetup import setup_logging
-from src.common.mlflow_errors import alias_version
 from src.common.selection import open_superset
 from src.config import load_config
 from src.config.models import DMMode, PipelineConfig, PromotionConfig
 from src.evaluation.main import score_run_predictions
-from src.evaluation.reporting import get_run_split
 from src.modeling.comparison import (
     NoTrajectoryError,
     PairedComparison,
     compare_frames,
 )
-from src.training.registry import (
-    KIND_TAG,
-    PROMOTED_TAG,
-    STAGE,
-    log_predictions_artifact,
-)
+from src.tracking.errors import alias_version
+from src.tracking.runs import get_run_split
+from src.tracking.tags import KIND_TAG, PROMOTED_TAG, STAGE
+from src.tracking.training_runs import log_predictions_artifact
 
 MODULE_LOGGER_NAME = "src.training.promote"
 logger = logging.getLogger(MODULE_LOGGER_NAME)

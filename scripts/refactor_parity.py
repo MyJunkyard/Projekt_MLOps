@@ -219,8 +219,8 @@ def load_models(cfg: PipelineConfig, model_types: Iterable[str]) -> dict[str, An
     """
     import mlflow
 
-    from src.evaluation.reporting import load_model_from_registry
     from src.serving.registry import load_served_model
+    from src.tracking.runs import load_model_from_registry
 
     champions = {}
     versions: dict[str, str] = {}

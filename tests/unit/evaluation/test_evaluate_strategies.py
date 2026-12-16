@@ -15,7 +15,7 @@ from sklearn.linear_model import LinearRegression
 
 from src.config.models import PipelineConfig
 from src.evaluation.main import _score_multi_step, score_run_predictions
-from src.evaluation.reporting import get_run_split, get_run_temporal
+from src.tracking.runs import get_run_split, get_run_temporal
 from src.training.ensemble import DirectEnsemble
 
 FEATURES = [
@@ -43,7 +43,7 @@ def _cfg():
 class TestStrategyFromRunParams:
     """``get_run_temporal`` scores a run the way it was trained."""
 
-    @mock.patch("src.evaluation.reporting.mlflow.MlflowClient")
+    @mock.patch("src.tracking.runs.mlflow.MlflowClient")
     def test_run_params_win(self, client):
         """Positive: the run's strategy/horizon override the config."""
         client.return_value.get_run.return_value.data.params = {
@@ -52,7 +52,7 @@ class TestStrategyFromRunParams:
         }
         assert get_run_temporal(_cfg(), "run-1") == ("direct", 48)
 
-    @mock.patch("src.evaluation.reporting.mlflow.MlflowClient")
+    @mock.patch("src.tracking.runs.mlflow.MlflowClient")
     def test_unreachable_falls_back_to_config(self, client):
         """Negative: lookup failure -> config values, no exception."""
         client.return_value.get_run.side_effect = ConnectionError("down")
@@ -134,9 +134,9 @@ class TestEvaluateMultiStep:
 
 
 class TestSharedRunColumns:
-    """``resolve_evaluate_columns`` for a shared run (schema has horizon_step)."""
+    """``resolve_run_columns`` for a shared run (schema has horizon_step)."""
 
-    @mock.patch("src.evaluation.reporting.read_feature_schema")
+    @mock.patch("src.tracking.runs.read_feature_schema")
     def test_horizon_step_kept_and_not_required_in_superset(
         self, mock_read, sample_superset_frame
     ):
@@ -144,20 +144,20 @@ class TestSharedRunColumns:
 
         The returned schema covers the superset columns only.
         """
-        from src.evaluation.reporting import resolve_evaluate_columns
         from src.modeling.horizon import with_horizon_step
+        from src.tracking.runs import resolve_run_columns
 
         _, schema = sample_superset_frame
         mock_read.return_value = with_horizon_step(schema.subset(FEATURES))
-        cols, subset = resolve_evaluate_columns(_cfg(), schema, run_id="run-1")
+        cols, subset = resolve_run_columns(_cfg(), schema, run_id="run-1")
         assert cols == [*FEATURES, "horizon_step"]
         assert subset.feature_names() == FEATURES
 
-    @mock.patch("src.evaluation.reporting.read_feature_schema")
+    @mock.patch("src.tracking.runs.read_feature_schema")
     def test_other_missing_column_still_fails(self, mock_read, sample_superset_frame):
         """Negative: only horizon_step is exempt from the superset check."""
         from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
-        from src.evaluation.reporting import resolve_evaluate_columns
+        from src.tracking.runs import resolve_run_columns
 
         _, schema = sample_superset_frame
         mock_read.return_value = FeatureSchema(
@@ -168,13 +168,13 @@ class TestSharedRunColumns:
             }
         )
         with pytest.raises(ValueError, match="gone"):
-            resolve_evaluate_columns(_cfg(), schema, run_id="run-1")
+            resolve_run_columns(_cfg(), schema, run_id="run-1")
 
 
 class TestSplitFromRunParams:
     """``get_run_split`` scores a run on the split it was trained with."""
 
-    @mock.patch("src.evaluation.reporting.mlflow.MlflowClient")
+    @mock.patch("src.tracking.runs.mlflow.MlflowClient")
     def test_run_params_win(self, client, sample_df):
         """Positive: the run's resolved rolling split overrides the config."""
         client.return_value.get_run.return_value.data.params = {
@@ -191,8 +191,8 @@ class TestSplitFromRunParams:
             date(2024, 1, 1),
         )
 
-    @mock.patch("src.evaluation.reporting.mlflow.artifacts.load_text")
-    @mock.patch("src.evaluation.reporting.mlflow.MlflowClient")
+    @mock.patch("src.tracking.runs.mlflow.artifacts.load_text")
+    @mock.patch("src.tracking.runs.mlflow.MlflowClient")
     def test_run_without_params_uses_logged_config(self, client, load, sample_df):
         """Positive: a run logged before the split params -> the fixed split
         of its logged config, not the current config's."""
@@ -219,8 +219,8 @@ class TestSplitFromRunParams:
             "data:\n  train_end: not-a-date\n  val_end: 2024-01-05\n",
         ],
     )
-    @mock.patch("src.evaluation.reporting.mlflow.artifacts.load_text")
-    @mock.patch("src.evaluation.reporting.mlflow.MlflowClient")
+    @mock.patch("src.tracking.runs.mlflow.artifacts.load_text")
+    @mock.patch("src.tracking.runs.mlflow.MlflowClient")
     def test_no_usable_logged_config_uses_config(
         self, client, load, logged, sample_df
     ):
@@ -255,7 +255,7 @@ class TestScoreRunPredictions:
         import src.evaluation.main as evaluation_main
 
         monkeypatch.setattr(
-            evaluation_main, "resolve_evaluate_columns", lambda *a, **k: (cols, None)
+            evaluation_main, "resolve_run_columns", lambda *a, **k: (cols, None)
         )
         monkeypatch.setattr(
             evaluation_main, "get_run_temporal", lambda *a: (strategy, 24)

@@ -16,7 +16,6 @@ from src.common.errors import (
     PipelineError,
     SyntheticDataRefusedError,
 )
-from src.common.mlflow_errors import is_not_found, unavailable
 from src.ingestion.entsoe import (
     ApiKeyConfigError,
     EntsoeRequestError,
@@ -27,6 +26,7 @@ from src.ingestion.entsoe import (
 from src.ingestion.weather.openmeteo import OpenMeteoError, is_transient_request_error
 from src.serving.inputs import MissingInputsError
 from src.serving.registry import ModelDependencyError
+from src.tracking.errors import is_not_found, unavailable
 
 
 def _http_error(status: int) -> requests.HTTPError:
@@ -112,7 +112,7 @@ class TestOpenMeteoTransient:
 
 
 class TestMlflowErrors:
-    """``common.mlflow_errors``: absent vs unavailable."""
+    """``tracking.errors``: absent vs unavailable."""
 
     @pytest.mark.parametrize(
         "exc",

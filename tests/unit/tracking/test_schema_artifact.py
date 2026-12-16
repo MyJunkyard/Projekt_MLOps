@@ -1,4 +1,4 @@
-"""Unit tests for ``common/schema_artifact.py`` (typed reads + retry).
+"""Unit tests for ``tracking/schema_artifact.py`` (typed reads + retry).
 
 Pins that transient MLflow errors (``MlflowException`` with a non-404 code,
 ``requests`` connection errors) are retried, while a missing artifact is not.
@@ -11,9 +11,9 @@ import requests
 from mlflow.exceptions import MlflowException
 from mlflow.protos.databricks_pb2 import INTERNAL_ERROR, RESOURCE_DOES_NOT_EXIST
 
-import src.common.schema_artifact as schema_artifact
+import src.tracking.schema_artifact as schema_artifact
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
-from src.common.schema_artifact import (
+from src.tracking.schema_artifact import (
     SchemaConnectionError,
     SchemaCorruptionError,
     read_feature_schema,
@@ -40,7 +40,7 @@ def _no_sleep(monkeypatch):
 
 @pytest.fixture
 def client():
-    with mock.patch("src.common.schema_artifact.mlflow.MlflowClient") as patched:
+    with mock.patch("src.tracking.schema_artifact.mlflow.MlflowClient") as patched:
         yield patched.return_value
 
 

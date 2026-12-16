@@ -15,7 +15,6 @@ periods (the lead-0 view: the 24 delivery hours at hourly resolution).
 """
 
 import logging
-import shutil
 from pathlib import Path
 from typing import Any
 
@@ -41,16 +40,7 @@ from src.config import load_config  # noqa: E402
 from src.config.models import PipelineConfig  # noqa: E402
 from src.evaluation.analysis import run_analysis  # noqa: E402
 from src.evaluation.diagnose import diagnose_split  # noqa: E402
-from src.evaluation.reporting import (  # noqa: E402
-    get_model_run_id,
-    get_run_split,
-    get_run_temporal,
-    load_model_from_registry,
-    log_evaluation_results,
-    log_predictions,
-    log_results_table,
-    resolve_evaluate_columns,
-)
+from src.evaluation.reporting import log_results_table  # noqa: E402
 from src.modeling.baselines import target_lookup  # noqa: E402
 from src.modeling.bundle import (  # noqa: E402
     build_horizon_bundle,
@@ -60,6 +50,15 @@ from src.modeling.bundle import (  # noqa: E402
 )
 from src.modeling.horizon import long_predictions, predict_origins, score_steps
 from src.modeling.sequence import build_sequence_samples  # noqa: E402
+from src.tracking.artifacts import predictions_artifact, predictions_file  # noqa: E402
+from src.tracking.runs import (  # noqa: E402
+    get_model_run_id,
+    get_run_split,
+    get_run_temporal,
+    load_model_from_registry,
+    log_evaluation_results,
+    resolve_run_columns,
+)
 
 # Stable module name (not `__name__` — under `python -m` it is
 # `"__main__"` and would bypass the configured src logger).
@@ -146,7 +145,7 @@ def score_run_predictions(
         ``timestamp``, ``y_true``, ``y_pred``, ``delivery_date``, ``slot``
         for single-step runs.
     """
-    feature_cols, _ = resolve_evaluate_columns(cfg, schema, run_id=run_id)
+    feature_cols, _ = resolve_run_columns(cfg, schema, run_id=run_id)
     strategy, horizon = get_run_temporal(cfg, run_id)
     model = load_model_from_registry(cfg, run_id=run_id)
     if strategy != "single_step":
@@ -239,7 +238,7 @@ def main(run_id: str | None = None, challenger: bool = False) -> None:
             "(and promote) a model first, or pass --run-id."
         )
     logger.info("Resolving feature columns for run %s", target_run)
-    feature_cols, _ = resolve_evaluate_columns(cfg, schema, run_id=target_run)
+    feature_cols, _ = resolve_run_columns(cfg, schema, run_id=target_run)
     strategy, horizon = get_run_temporal(cfg, target_run)
     # The run's own split (logged at train time), not a re-resolved one: a
     # rolling run keeps its test window when newer data arrives.
@@ -321,13 +320,10 @@ def main(run_id: str | None = None, challenger: bool = False) -> None:
         artifact_paths.extend(diagnostics.artifact_paths)
         logged_metrics.update(diagnostics.metrics)
     # Attach the test-split predictions as a parquet artifact.
-    pred_path = log_predictions(predictions, artifact_name="predictions_test.parquet")
-    try:
+    with predictions_file(predictions, predictions_artifact("test")) as pred_path:
         log_evaluation_results(
-            cfg, logged_metrics, [*artifact_paths, pred_path], run_id=target_run
+            cfg, logged_metrics, [*artifact_paths, str(pred_path)], run_id=target_run
         )
-    finally:
-        shutil.rmtree(Path(pred_path).parent, ignore_errors=True)
 
     logger.info("Evaluation complete")
 

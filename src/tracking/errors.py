@@ -1,4 +1,4 @@
-"""common/mlflow_errors.py — Tell "does not exist" from "could not ask" in MLflow.
+"""tracking/errors.py — Tell "does not exist" from "could not ask" in MLflow.
 
 MLflow raises :class:`~mlflow.exceptions.MlflowException` both when a
 registered model, alias, run or artifact does not exist and when the request

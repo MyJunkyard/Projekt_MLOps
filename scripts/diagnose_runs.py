@@ -108,7 +108,7 @@ def diagnose_run(cfg, run, history, splits: Sequence[str], dry_run: bool) -> int
     import pandas as pd
 
     from src.evaluation.diagnose import diagnose_split
-    from src.evaluation.reporting import log_evaluation_results
+    from src.tracking.runs import log_evaluation_results
 
     run_id = run.info.run_id
     label = _label(run.data.tags, run_id)

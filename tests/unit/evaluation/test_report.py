@@ -17,6 +17,7 @@ from src.evaluation.report import (
     _format_row,
     build_parser,
     build_report,
+    log_dm_result,
 )
 from src.modeling import comparison
 
@@ -253,7 +254,7 @@ class TestBuildReport:
                             verdict="candidate better",
                         )
                     ]
-                    with mock.patch.object(comparison, "log_dm_result"):
+                    with mock.patch("src.evaluation.report.log_dm_result"):
                         table = build_report(
                             sample_config,
                             dm=True,
@@ -289,7 +290,7 @@ class TestBuildReport:
             with mock.patch.object(comparison, "load_predictions"):
                 with mock.patch.object(comparison, "compare_runs") as mock_cmp:
                     mock_cmp.return_value = []
-                    with mock.patch.object(comparison, "log_dm_result"):
+                    with mock.patch("src.evaluation.report.log_dm_result"):
                         build_report(
                             sample_config,
                             dm=True,
@@ -346,7 +347,7 @@ class TestBuildReport:
                             verdict="artifact missing",
                         )
                     ]
-                    with mock.patch.object(comparison, "log_dm_result"):
+                    with mock.patch("src.evaluation.report.log_dm_result"):
                         table = build_report(sample_config, dm=True)
 
         mock_cmp.assert_called_once()
@@ -394,7 +395,7 @@ class TestDmMode:
                 mock.patch.object(comparison, "load_predictions") as one_step,
                 mock.patch.object(comparison, "load_trajectories") as trajectory,
                 mock.patch.object(comparison, "compare_runs") as cmp,
-                mock.patch.object(comparison, "log_dm_result"),
+                mock.patch("src.evaluation.report.log_dm_result"),
             ):
                 cmp.return_value = [
                     comparison.DMRow(
@@ -447,3 +448,94 @@ class TestDmMode:
     def test_parser_accepts_dm_mode(self):
         args = build_parser().parse_args(["--dm", "--dm-mode", "trajectory"])
         assert args.dm_mode == "trajectory"
+
+
+# ---------------------------------------------------------------------------
+# log_dm_result
+# ---------------------------------------------------------------------------
+
+
+def _dm_cfg() -> PipelineConfig:
+    return PipelineConfig.model_validate(
+        {
+            "data": {
+                "target_col": "price_eur_mwh",
+                "train_end": "2023-12-31",
+                "val_end": "2024-01-01",
+            },
+            "model": {"type": "sklearn.dummy.DummyRegressor"},
+            "mlflow": {"tracking_uri": "http://localhost:5000"},
+        }
+    )
+
+
+class TestLogDmResult:
+    @mock.patch("src.tracking.runs.mlflow")
+    def test_logs_pvalue_and_params(self, mock_mlflow, tmp_path):
+        cfg = _dm_cfg()
+        row = comparison.DMRow(
+            candidate_id="cand-run",
+            reference_id="ref-run",
+            split="val",
+            loss="abs",
+            statistic=2.5,
+            p_value=0.03,
+            verdict="significant: candidate is better than reference (p=0.03)",
+        )
+        mock_run = mock.MagicMock()
+        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
+
+        log_dm_result(cfg, "cand-run", "ref-run", row)
+
+        mock_mlflow.set_tracking_uri.assert_called_once_with("http://localhost:5000")
+        mock_mlflow.log_metric.assert_called_once_with("dm_pvalue_one_step", 0.03)
+        calls = {
+            call.args[0]: call.args[1] for call in mock_mlflow.set_tag.call_args_list
+        }
+        assert calls["dm_verdict_one_step"] == row.verdict
+        assert calls["dm_reference_run_id_one_step"] == "ref-run"
+
+    @mock.patch("src.tracking.runs.mlflow")
+    def test_skips_pvalue_when_none(self, mock_mlflow, tmp_path):
+        cfg = _dm_cfg()
+        row = comparison.DMRow(
+            candidate_id="cand-run",
+            reference_id="ref-run",
+            split="val",
+            loss="abs",
+            statistic=None,
+            p_value=None,
+            verdict="artifact missing",
+        )
+        mock_run = mock.MagicMock()
+        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
+
+        log_dm_result(cfg, "cand-run", "ref-run", row)
+
+        mock_mlflow.log_metric.assert_not_called()
+        calls = {
+            call.args[0]: call.args[1] for call in mock_mlflow.set_tag.call_args_list
+        }
+        assert calls["dm_verdict_one_step"] == "artifact missing"
+
+
+    @mock.patch("src.tracking.runs.mlflow")
+    def test_keys_carry_the_mode(self, mock_mlflow, tmp_path):
+        """Positive: a trajectory result never overwrites the one_step one."""
+        row = comparison.DMRow(
+            candidate_id="cand-run",
+            reference_id="ref-run",
+            split="test",
+            loss="abs",
+            statistic=1.0,
+            p_value=0.2,
+            verdict="no significant difference",
+            mode="trajectory",
+            lags=23,
+            n_pairs=500,
+        )
+        log_dm_result(_dm_cfg(), "cand-run", "ref-run", row)
+        metrics = {c.args[0]: c.args[1] for c in mock_mlflow.log_metric.call_args_list}
+        assert metrics == {"dm_pvalue_trajectory": 0.2, "dm_lags_trajectory": 23}
+        tags = {c.args[0] for c in mock_mlflow.set_tag.call_args_list}
+        assert tags == {"dm_verdict_trajectory", "dm_reference_run_id_trajectory"}

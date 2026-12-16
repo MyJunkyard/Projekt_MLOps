@@ -7,8 +7,8 @@ import numpy as np
 import pytest
 
 from src.config.models import MlflowConfig
+from src.tracking.training_runs import log_feature_importances
 from src.training import main as train_main
-from src.training.registry import log_feature_importances
 
 
 class TestRequireFinite:
@@ -28,7 +28,7 @@ class TestRequireFinite:
 class TestFeatureImportances:
     """Importances are logged only when they match the names."""
 
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_matching_lengths_are_logged(self, mock_mlflow):
         """Positive: one value per name, sorted descending."""
         model = mock.MagicMock(feature_importances_=np.array([0.2, 0.8]))
@@ -36,11 +36,11 @@ class TestFeatureImportances:
         logged = mock_mlflow.log_dict.call_args.args[0]
         assert list(logged) == ["b", "a"]
 
-    @mock.patch("src.training.registry.mlflow")
+    @mock.patch("src.tracking.training_runs.mlflow")
     def test_length_mismatch_is_not_logged(self, mock_mlflow, caplog):
         """Negative: never pair importances with the wrong names."""
         model = mock.MagicMock(feature_importances_=np.array([0.2, 0.8, 0.0]))
-        with caplog.at_level(logging.WARNING, logger="src.training.registry"):
+        with caplog.at_level(logging.WARNING, logger="src.tracking.training_runs"):
             log_feature_importances(model, ["a", "b"])
         mock_mlflow.log_dict.assert_not_called()
         assert "3 values for 2 feature names" in caplog.text

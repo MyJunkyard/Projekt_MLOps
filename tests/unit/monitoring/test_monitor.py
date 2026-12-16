@@ -283,7 +283,7 @@ def patched(cfg):
         mock.patch.object(mon, "open_superset", return_value=(frame, schema)),
         mock.patch.object(
             mon,
-            "resolve_evaluate_columns",
+            "resolve_run_columns",
             return_value=(FEATURES + ["horizon_step"], schema.subset(FEATURES)),
         ),
         mock.patch.object(mon, "get_run_split", return_value=cfg.data),

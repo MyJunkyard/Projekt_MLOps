@@ -1,11 +1,11 @@
-"""common/schema_artifact.py — the per-run feature-schema MLflow artifact.
+"""tracking/schema_artifact.py — the per-run feature-schema MLflow artifact.
 
 ``read_feature_schema`` is the *read half* of the model-instance link: the
-writer is ``training.registry`` (it logs ``config/features_schema.json`` with
+writer is ``tracking.training_runs`` (it logs ``config/features_schema.json`` with
 every run), and the reader is used by evaluation and serving to resolve a
 model's input columns. Keeping the reader in ``common`` lets both
 ``evaluation`` and ``serving`` read a run's schema **without importing
-``training.registry``**, so no ``training ⇄ evaluation`` import cycle forms.
+``tracking.training_runs``**, so no ``training ⇄ evaluation`` import cycle forms.
 ``registry`` imports ``SCHEMA_ARTIFACT_NAME`` from here for its write path.
 """
 
@@ -20,7 +20,7 @@ from mlflow.exceptions import MlflowException
 from src.common.retry import retry_call
 from src.common.schema import FeatureSchema
 
-MODULE_LOGGER_NAME = "src.common.schema_artifact"
+MODULE_LOGGER_NAME = "src.tracking.schema_artifact"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 __all__ = [
@@ -34,7 +34,7 @@ __all__ = [
 
 #: Artifact name (inside MLflow's ``config/`` artifact directory) for the
 #: per-run feature schema: the resolved *subset* schema, i.e. this run's
-#: exact model input contract. Written by ``training.registry``;
+#: exact model input contract. Written by ``tracking.training_runs``;
 #: read back here for evaluation and serving.
 SCHEMA_ARTIFACT_NAME = "features_schema.json"
 
