@@ -8,9 +8,9 @@ import pytest
 
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.config.models import PipelineConfig
+from src.modeling.bundle import build_horizon_bundle
+from src.modeling.sequence import SequenceSamples
 from src.training import main as train_mod
-from src.training.loader import build_horizon_bundle
-from src.training.sequence import SequenceSamples
 from src.training.target_transform import (
     PriceScaler,
     SequenceTargetTransformedModel,
@@ -477,7 +477,7 @@ class TestSequenceTargetTransformedModel:
 
     def test_capabilities_and_delegation(self):
         """Positive: probes, encoder length, history and importances pass through."""
-        from src.training.sequence import is_native_horizon, requires_context
+        from src.modeling.sequence import is_native_horizon, requires_context
 
         model = SequenceTargetTransformedModel(_MemorySequence(), _seq_scaler())
         assert requires_context(model) and is_native_horizon(model)

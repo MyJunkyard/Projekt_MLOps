@@ -19,12 +19,8 @@ from src.common.selection import (
     resolve_superset_split,
 )
 from src.config.models import ModelConfig, SplitConfig
-from src.training.loader import (
-    get_git_commit_hash,
-    load_model,
-    load_superset_features,
-    resolve_naive_period,
-)
+from src.modeling.bundle import resolve_naive_period
+from src.training.loader import get_git_commit_hash, load_model, load_superset_features
 from src.training.registry import log_feature_importances, log_to_mlflow
 
 

@@ -145,7 +145,7 @@ class TestSharedRunColumns:
         The returned schema covers the superset columns only.
         """
         from src.evaluation.reporting import resolve_evaluate_columns
-        from src.training.horizon import with_horizon_step
+        from src.modeling.horizon import with_horizon_step
 
         _, schema = sample_superset_frame
         mock_read.return_value = with_horizon_step(schema.subset(FEATURES))

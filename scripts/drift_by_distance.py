@@ -169,9 +169,9 @@ def load_errors(
         ``(errors, superset, schema)``.
     """
     from src.common.selection import open_superset
-    from src.training.baselines import target_lookup
-    from src.training.comparison import load_predictions
-    from src.training.loader import resolve_naive_period, target_publication_lag
+    from src.modeling.baselines import target_lookup
+    from src.modeling.bundle import resolve_naive_period, target_publication_lag
+    from src.modeling.comparison import load_predictions
 
     predictions: dict[str, pd.DataFrame] = {}
     for label, run_id in runs.items():

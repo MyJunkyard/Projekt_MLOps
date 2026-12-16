@@ -6,7 +6,7 @@ The plain table is a pure reader (no MLflow writes, no files; it only prints
 to stdout). ``--dm`` is the one exception: it records each
 candidate's result on that candidate run, per DM mode (``dm_pvalue_<mode>`` /
 ``dm_lags_<mode>`` metrics, ``dm_verdict_<mode>`` / ``dm_reference_run_id_<mode>``
-tags — see ``training.comparison.log_dm_result``).
+tags — see ``modeling.comparison.log_dm_result``).
 
 Selection is **explicit-args-first**: a ``run_id`` (one run) wins over the tag
 filters; ``series`` / ``exp_id`` become an MLflow filter string on the
@@ -16,11 +16,11 @@ accidental full dump stays readable.
 
 ``--dm`` compares one or more candidate runs to a DM reference run
 using ``predictions_{split}.parquet`` artifacts and the loss binding from
-``src.training.comparison``. A single candidate (``--run-id``) or a whole
+``src.modeling.comparison``. A single candidate (``--run-id``) or a whole
 series (``--series``) may be compared against one reference
 (``--reference`` or ``evaluation.dm_reference_run_id``), in the mode set by
 ``--dm-mode`` or ``evaluation.dm_mode`` (``one_step`` / ``trajectory``, see
-``training.comparison``). See ``docs/contracts.md`` §6.
+``modeling.comparison``). See ``docs/contracts.md`` §6.
 """
 
 import argparse
@@ -32,7 +32,7 @@ import mlflow
 
 from src.config import load_config
 from src.config.models import DMMode, PipelineConfig
-from src.training import comparison
+from src.modeling import comparison
 
 MODULE_LOGGER_NAME = "src.evaluation.report"
 logger = logging.getLogger(MODULE_LOGGER_NAME)

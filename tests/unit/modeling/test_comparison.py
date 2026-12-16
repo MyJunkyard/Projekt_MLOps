@@ -1,4 +1,4 @@
-"""Unit tests for training/comparison.py — Diebold–Mariano pipeline.
+"""Unit tests for modeling/comparison.py — Diebold–Mariano pipeline.
 
 All MLflow is mocked — no tracking server in unit tests.
 """
@@ -15,7 +15,7 @@ from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST
 
 from src.common.errors import TrackingUnavailableError
 from src.config.models import PipelineConfig
-from src.training.comparison import (
+from src.modeling.comparison import (
     DMRow,
     NoTrajectoryError,
     compare_frames,
@@ -130,7 +130,7 @@ def _make_cfg(tmp_path) -> PipelineConfig:
 
 
 class TestLoadPredictionsMissingArtifact:
-    @mock.patch("src.training.comparison.mlflow.artifacts.download_artifacts")
+    @mock.patch("src.modeling.comparison.mlflow.artifacts.download_artifacts")
     def test_missing_artifact_raises_actionable(self, mock_download, tmp_path):
         """Negative: an absent artifact names the command that logs it."""
         mock_download.side_effect = MlflowException(
@@ -140,7 +140,7 @@ class TestLoadPredictionsMissingArtifact:
         with pytest.raises(ValueError, match="Missing predictions artifact"):
             load_predictions(cfg, "run-123", "val")
 
-    @mock.patch("src.training.comparison.mlflow.artifacts.download_artifacts")
+    @mock.patch("src.modeling.comparison.mlflow.artifacts.download_artifacts")
     def test_unreachable_server_is_not_a_missing_artifact(
         self, mock_download, tmp_path
     ):
@@ -151,7 +151,7 @@ class TestLoadPredictionsMissingArtifact:
             load_predictions(cfg, "run-123", "val")
         assert raised.value.transient
 
-    @mock.patch("src.training.comparison.mlflow.artifacts.download_artifacts")
+    @mock.patch("src.modeling.comparison.mlflow.artifacts.download_artifacts")
     def test_missing_columns_raises(self, mock_download, tmp_path):
         local = tmp_path / "preds.parquet"
         pd.DataFrame({"a": [1]}).to_parquet(local)
@@ -162,7 +162,7 @@ class TestLoadPredictionsMissingArtifact:
 
 
 class TestLoadPredictionsHappyPath:
-    @mock.patch("src.training.comparison.mlflow.artifacts.download_artifacts")
+    @mock.patch("src.modeling.comparison.mlflow.artifacts.download_artifacts")
     def test_returns_expected_columns(self, mock_download, tmp_path):
         local = tmp_path / "preds.parquet"
         df = pd.DataFrame(
@@ -179,7 +179,7 @@ class TestLoadPredictionsHappyPath:
         assert list(result.columns) == ["timestamp", "y_true", "y_pred"]
         assert len(result) == 3
 
-    @mock.patch("src.training.comparison.mlflow.artifacts.download_artifacts")
+    @mock.patch("src.modeling.comparison.mlflow.artifacts.download_artifacts")
     def test_long_format_keeps_step_one(self, mock_download, tmp_path):
         """Positive: multi-step predictions are reduced to horizon_step == 1."""
         local = tmp_path / "preds.parquet"
@@ -200,7 +200,7 @@ class TestLoadPredictionsHappyPath:
         assert list(result["y_pred"]) == [1.1, 2.1]
 
 
-    @mock.patch("src.training.comparison.mlflow.artifacts.download_artifacts")
+    @mock.patch("src.modeling.comparison.mlflow.artifacts.download_artifacts")
     def test_day_ahead_artifact_keeps_lead_zero(self, mock_download, tmp_path):
         """Positive: a day-ahead run contributes every hour of its own day."""
         local = tmp_path / "preds.parquet"
@@ -256,7 +256,7 @@ class TestPeriodsSpanned:
 
 
 class TestCompareRunsMissingArtifact:
-    @mock.patch("src.training.comparison.load_predictions")
+    @mock.patch("src.modeling.comparison.load_predictions")
     def test_candidate_missing_artifact_returns_row(self, mock_load, tmp_path):
         cfg = _make_cfg(tmp_path)
         ref_df = pd.DataFrame(
@@ -284,7 +284,7 @@ class TestCompareRunsMissingArtifact:
 
 
 class TestCompareRunsTimestampMismatch:
-    @mock.patch("src.training.comparison.load_predictions")
+    @mock.patch("src.modeling.comparison.load_predictions")
     def test_timestamp_mismatch_raises(self, mock_load, tmp_path):
         cfg = _make_cfg(tmp_path)
         ref_df = pd.DataFrame(
@@ -313,7 +313,7 @@ class TestCompareRunsTimestampMismatch:
 
 
 class TestCompareRunsCandidateEqualsReference:
-    @mock.patch("src.training.comparison.load_predictions")
+    @mock.patch("src.modeling.comparison.load_predictions")
     def test_candidate_is_reference_returns_special_row(self, mock_load, tmp_path):
         cfg = _make_cfg(tmp_path)
         ref_df = pd.DataFrame(
@@ -340,7 +340,7 @@ class TestCompareRunsCandidateEqualsReference:
 
 
 class TestCompareRunsHappyPath:
-    @mock.patch("src.training.comparison.load_predictions")
+    @mock.patch("src.modeling.comparison.load_predictions")
     def test_computes_dm_row(self, mock_load, tmp_path):
         cfg = _make_cfg(tmp_path)
         cfg.temporal.horizon = 1
@@ -386,7 +386,7 @@ class TestCompareRunsHappyPath:
 
 
 class TestLogDmResult:
-    @mock.patch("src.training.comparison.mlflow")
+    @mock.patch("src.modeling.comparison.mlflow")
     def test_logs_pvalue_and_params(self, mock_mlflow, tmp_path):
         cfg = _make_cfg(tmp_path)
         row = DMRow(
@@ -411,7 +411,7 @@ class TestLogDmResult:
         assert calls["dm_verdict_one_step"] == row.verdict
         assert calls["dm_reference_run_id_one_step"] == "ref-run"
 
-    @mock.patch("src.training.comparison.mlflow")
+    @mock.patch("src.modeling.comparison.mlflow")
     def test_skips_pvalue_when_none(self, mock_mlflow, tmp_path):
         cfg = _make_cfg(tmp_path)
         row = DMRow(
@@ -435,7 +435,7 @@ class TestLogDmResult:
         assert calls["dm_verdict_one_step"] == "artifact missing"
 
 
-    @mock.patch("src.training.comparison.mlflow")
+    @mock.patch("src.modeling.comparison.mlflow")
     def test_keys_carry_the_mode(self, mock_mlflow, tmp_path):
         """Positive: a trajectory result never overwrites the one_step one."""
         row = DMRow(
@@ -565,7 +565,7 @@ def _trajectory_loader(frames):
 class TestCompareRunsTrajectory:
     def _compare(self, tmp_path, frames, candidates):
         with mock.patch(
-            "src.training.comparison.load_trajectories",
+            "src.modeling.comparison.load_trajectories",
             side_effect=_trajectory_loader(frames),
         ):
             return compare_runs(
@@ -628,7 +628,7 @@ class TestCompareRunsTrajectory:
 
 
 class TestCompareRunsOneStepRule:
-    @mock.patch("src.training.comparison.load_predictions")
+    @mock.patch("src.modeling.comparison.load_predictions")
     def test_hln_h1_and_automatic_lags(self, mock_load, tmp_path):
         """Positive: one_step ignores temporal.horizon (HLN h=1, NW lags)."""
         cfg = _make_cfg(tmp_path)
@@ -640,7 +640,7 @@ class TestCompareRunsOneStepRule:
         cand = ref.assign(y_pred=y + rng.normal(0, 1, 200))
         mock_load.side_effect = [ref, cand]
         with mock.patch(
-            "src.training.comparison.dm_test", wraps=dm_test
+            "src.modeling.comparison.dm_test", wraps=dm_test
         ) as spy:
             (row,) = compare_runs(
                 cfg, candidate_ids=["cand"], reference_id="ref",
@@ -662,7 +662,7 @@ class TestPairingOnSharedKeys:
             {"timestamp": ts, "y_true": y, "y_pred": y + rng.normal(0, 1, len(ts))}
         )
 
-    @mock.patch("src.training.comparison.load_predictions")
+    @mock.patch("src.modeling.comparison.load_predictions")
     def test_shorter_multi_step_run_is_paired(self, mock_load, tmp_path):
         """Positive: a direct run lacking its last H-1 targets still compares."""
         ts = pd.date_range("2024-01-01", periods=400, freq="h", tz="UTC")
@@ -676,7 +676,7 @@ class TestPairingOnSharedKeys:
         assert row.n_pairs == 377
         assert row.p_value is not None
 
-    @mock.patch("src.training.comparison.load_predictions")
+    @mock.patch("src.modeling.comparison.load_predictions")
     def test_daily_against_hourly_rejected(self, mock_load, tmp_path):
         """Negative: 1-in-24 shared timestamps is a resolution mismatch."""
         hourly = pd.date_range("2024-01-01", periods=24 * 20, freq="h", tz="UTC")

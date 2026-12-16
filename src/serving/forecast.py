@@ -18,13 +18,13 @@
 3. **Features** — :func:`forecast_day` appends the (unknown) hours of ``D``
    and rebuilds the features with ``features.main.build_features`` and the
    **run's logged config**, then assembles the single origin ``D`` with
-   ``training.horizon.assemble_grid``: the same code that built the training
+   ``modeling.horizon.assemble_grid``: the same code that built the training
    and evaluation data. For a sequence model the stale shift applies to the
    rows of ``D`` only; the encoder rows before ``D`` keep the nominal lags,
    since each was known at its own, earlier origin.
-4. **Model** — ``training.horizon.predict_origins`` (``shared``, ``direct``),
+4. **Model** — ``modeling.horizon.predict_origins`` (``shared``, ``direct``),
    a row-wise ``predict`` (``single_step``) or, for ``native`` sequence
-   models, one sample from ``training.sequence.origin_samples``. The encoder
+   models, one sample from ``modeling.sequence.origin_samples``. The encoder
    is checked first (:func:`check_encoder`). Target transforms are inside the
    logged model.
 5. **Market hours** — the pipeline's 24 normalised slots per day become the
@@ -69,6 +69,9 @@ from src.common.logsetup import setup_logging
 from src.config import load_config
 from src.config.models import PipelineConfig, SplitConfig
 from src.features.main import build_features
+from src.modeling.bundle import target_publication_lag
+from src.modeling.horizon import StepLayout, assemble_grid, predict_origins, step_layout
+from src.modeling.sequence import origin_samples
 from src.serving.inputs import (
     WEATHER_LEAF,
     Coverage,
@@ -84,9 +87,6 @@ from src.serving.inputs import (
 from src.serving.registry import ServedModel, load_served_model
 from src.store import InformationStore
 from src.store.fetch import fetch_groups, run_fetch
-from src.training.horizon import StepLayout, assemble_grid, predict_origins, step_layout
-from src.training.loader import target_publication_lag
-from src.training.sequence import origin_samples
 
 MODULE_LOGGER_NAME = "src.serving.forecast"
 logger = logging.getLogger(MODULE_LOGGER_NAME)

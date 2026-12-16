@@ -1,10 +1,10 @@
-"""Unit tests for training/baselines.py — naive day-ahead benchmarks."""
+"""Unit tests for modeling/baselines.py — naive day-ahead benchmarks."""
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from src.training.baselines import (
+from src.modeling.baselines import (
     PersistenceModel,
     SeasonalNaiveModel,
     score_baseline,

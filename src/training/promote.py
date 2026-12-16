@@ -40,7 +40,7 @@ from src.config import load_config
 from src.config.models import DMMode, PipelineConfig, PromotionConfig
 from src.evaluation.main import score_run_predictions
 from src.evaluation.reporting import get_run_split
-from src.training.comparison import (
+from src.modeling.comparison import (
     NoTrajectoryError,
     PairedComparison,
     compare_frames,

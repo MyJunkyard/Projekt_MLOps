@@ -18,7 +18,7 @@ from src.evaluation.report import (
     build_parser,
     build_report,
 )
-from src.training import comparison
+from src.modeling import comparison
 
 
 @pytest.fixture

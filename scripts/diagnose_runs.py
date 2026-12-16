@@ -174,7 +174,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         import mlflow
 
         from src.common.selection import open_superset
-        from src.training.baselines import target_lookup
+        from src.modeling.baselines import target_lookup
 
         os.environ[CONFIG_ENV_VAR] = str(args.config)
         cfg = load_config()

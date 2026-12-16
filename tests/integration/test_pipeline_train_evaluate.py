@@ -16,7 +16,7 @@ from src.evaluation.reporting import (
     load_test_features,
     resolve_evaluate_columns,
 )
-from src.training.baselines import (
+from src.modeling.baselines import (
     PersistenceModel,
     SeasonalNaiveModel,
     score_baseline,

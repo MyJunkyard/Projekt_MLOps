@@ -20,7 +20,7 @@ One runner per ``temporal.strategy``:
   steps itself.
 
 Multi-step runs log ``{metric}_h{h}`` and ``{metric}_h_mean`` and a
-long-format ``predictions_val.parquet`` (see ``training.horizon``).
+long-format ``predictions_val.parquet`` (see ``modeling.horizon``).
 """
 
 from __future__ import annotations
@@ -51,37 +51,36 @@ from src.config.models import PipelineConfig
 from src.evaluation.analysis import run_analysis
 from src.evaluation.diagnose import diagnose_split
 from src.evaluation.reporting import log_evaluation_results
-from src.monitoring.main import monitor
-from src.training.baselines import (
+from src.modeling.baselines import (
     PersistenceModel,
     SeasonalNaiveModel,
     score_baseline,
     target_lookup,
 )
-from src.training.ensemble import DirectEnsemble
-from src.training.fitting import FitResult, SequenceInputs, fit_model
-from src.training.horizon import (
+from src.modeling.bundle import (
+    HorizonBundle,
+    lead0_view,
+    resolve_naive_period,
+    row_naive_lag,
+    target_publication_lag,
+)
+from src.modeling.horizon import (
     long_predictions,
     score_steps,
     stack_shared,
     unstack_shared,
     with_horizon_step,
 )
-from src.training.loader import (
-    HorizonBundle,
-    lead0_view,
-    load_model,
-    load_superset_features,
-    resolve_naive_period,
-    row_naive_lag,
-    target_publication_lag,
-)
-from src.training.registry import log_to_mlflow
-from src.training.sequence import (
+from src.modeling.sequence import (
     build_sequence_samples,
     is_native_horizon,
     requires_context,
 )
+from src.monitoring.main import monitor
+from src.training.ensemble import DirectEnsemble
+from src.training.fitting import FitResult, SequenceInputs, fit_model
+from src.training.loader import load_model, load_superset_features
+from src.training.registry import log_to_mlflow
 from src.training.target_transform import (
     PriceScaler,
     SequenceTargetTransformedModel,
@@ -608,7 +607,7 @@ def _run_native(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     """A natively multi-horizon sequence model decodes all H steps itself.
 
     Every origin becomes one sample: the superset rows before it (encoder)
-    and its H steps as known at the origin (decoder) — ``training.sequence``.
+    and its H steps as known at the origin (decoder) — ``modeling.sequence``.
 
     Raises:
         ValueError: If the configured model is not natively multi-horizon.

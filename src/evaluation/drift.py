@@ -38,8 +38,8 @@ from scipy import stats
 
 from src.common.columns import DELIVERY_DATE_COL, SLOT_COL, Y_PRED_COL, Y_TRUE_COL
 from src.common.schema import ColumnRole, FeatureSchema
-from src.training.baselines import PersistenceModel, SeasonalNaiveModel
-from src.training.comparison import newey_west_lags
+from src.modeling.baselines import PersistenceModel, SeasonalNaiveModel
+from src.modeling.comparison import newey_west_lags
 
 MODULE_LOGGER_NAME = "src.evaluation.drift"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -109,7 +109,7 @@ def baseline_forecasts(
         keys: ``delivery_date``, ``slot`` and optionally ``lead`` (0 when
             absent) of the target periods.
         history: The period target by ``(delivery_date, slot)``
-            (``training.baselines.target_lookup``).
+            (``modeling.baselines.target_lookup``).
         resolution: Temporal resolution.
         season_length: Seasonal-naive season in origin periods.
         publication_lag_hours: ``training.loader.target_publication_lag``.

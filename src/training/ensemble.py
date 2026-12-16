@@ -6,7 +6,7 @@ models in a plain sklearn-like object, so it goes through
 promotable, loadable.
 
 **Cloudpickle caveat:** pickled by reference — its module path is part of
-the pickle (same as ``training.baselines``).
+the pickle (same as ``modeling.baselines``).
 """
 
 from __future__ import annotations

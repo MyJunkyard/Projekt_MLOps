@@ -19,7 +19,7 @@ Each observed series yields origin-relative features (recent values,
 rolling statistics, derivatives at its last known hour) and target-relative
 same-slot values of earlier periods (``features.asof``). Each feature column
 records its ``alignment`` — how it moves when a later period is forecast from
-an earlier origin (``training.horizon``). The raw external and weather
+an earlier origin (``modeling.horizon``). The raw external and weather
 columns never reach the superset.
 
 Output: featurise writes **one feature superset** into

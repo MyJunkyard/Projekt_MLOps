@@ -1,7 +1,7 @@
 """training/wrappers/lstm.py — ``LSTMRegressor`` (EXP-020), a sequence model.
 
 A natively multi-horizon encoder–head network on the per-origin samples of
-``training.sequence``:
+``modeling.sequence``:
 
 - an LSTM reads the ``sequence_length`` superset rows before the origin
   (their features and their targets, all known at the origin);
@@ -16,7 +16,7 @@ and the float32 tensors are filled chunk by chunk, so the float64 encoder
 windows of the whole training set never exist at once. The loss is the
 squared (default) or the absolute error of the scaled target; training tracks
 a validation loss with early stopping and restores the best epoch's weights.
-Implements the ``training.sequence.SequenceForecaster`` contract.
+Implements the ``modeling.sequence.SequenceForecaster`` contract.
 
 Requires the ``[deep]`` extra; imported lazily by ``training.wrappers``.
 """
@@ -35,7 +35,7 @@ from lightning.pytorch.callbacks import Callback, EarlyStopping
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from src.training.sequence import SequenceSamples
+from src.modeling.sequence import SequenceSamples
 
 MODULE_LOGGER_NAME = "src.training.wrappers.lstm"
 logger = logging.getLogger(MODULE_LOGGER_NAME)

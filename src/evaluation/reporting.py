@@ -425,7 +425,7 @@ def resolve_evaluate_columns(
         )
 
     # ``horizon_step`` is an input of ``shared`` models built by stacking at
-    # score time (training.horizon.HORIZON_STEP_COL) — never a superset column.
+    # score time (common.columns.HORIZON_STEP_COL) — never a superset column.
     missing = [c for c in feature_cols if c not in available and c != HORIZON_STEP_COL]
     if missing:
         raise ValueError(

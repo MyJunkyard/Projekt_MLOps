@@ -17,6 +17,7 @@ from mlflow.protos.databricks_pb2 import (
 
 from src.common.errors import TrackingUnavailableError
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
+from src.modeling.horizon import HORIZON_STEP_COL
 from src.serving import registry
 from src.serving.registry import (
     ModelDependencyError,
@@ -24,7 +25,6 @@ from src.serving.registry import (
     load_run_config,
     load_served_model,
 )
-from src.training.horizon import HORIZON_STEP_COL
 
 
 def _raw_config() -> dict:

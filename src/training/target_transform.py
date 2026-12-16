@@ -45,7 +45,7 @@ import pandas as pd
 
 from src.common.schema import FeatureSchema
 from src.config.models import PipelineConfig
-from src.training.sequence import SequenceSamples
+from src.modeling.sequence import SequenceSamples
 
 MODULE_LOGGER_NAME = "src.training.target_transform"
 logger = logging.getLogger(MODULE_LOGGER_NAME)

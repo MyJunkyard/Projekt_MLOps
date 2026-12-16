@@ -36,7 +36,7 @@ PROMOTED_TAG = "promoted"
 KIND_TAG = "kind"
 
 #: Run-root artifact names (docs/contracts.md §6). Exact names matter:
-#: ``training.comparison.load_predictions`` reads ``predictions_{split}``.
+#: ``modeling.comparison.load_predictions`` reads ``predictions_{split}``.
 PREDICTIONS_VAL_ARTIFACT = "predictions_val.parquet"
 LEARNING_CURVE_ARTIFACT = "learning_curve.json"
 TRAINING_HISTORY_ARTIFACT = "training_history.json"

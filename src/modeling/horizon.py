@@ -1,4 +1,4 @@
-"""training/horizon.py — Origins, steps and the (origin, step) feature assembly.
+"""modeling/horizon.py — Origins, steps and the (origin, step) feature assembly.
 
 Pure helpers shared by training and evaluation for the multi-step strategies
 (``direct``, ``shared``, ``native``).

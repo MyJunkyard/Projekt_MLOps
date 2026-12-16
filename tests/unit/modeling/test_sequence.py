@@ -1,4 +1,4 @@
-"""``training.sequence`` — the sequence-model contract helpers."""
+"""``modeling.sequence`` — the sequence-model contract helpers."""
 
 from dataclasses import replace
 from unittest import mock
@@ -9,8 +9,8 @@ import pytest
 
 from src.common.families import is_known_future
 from src.config.models import PipelineConfig
-from src.training.loader import build_horizon_bundle
-from src.training.sequence import (
+from src.modeling.bundle import build_horizon_bundle
+from src.modeling.sequence import (
     build_sequence_samples,
     feature_availability,
     is_native_horizon,
@@ -101,7 +101,7 @@ class TestBuildSequenceSamples:
         self, sample_superset_frame
     ):
         """No-leakage: at daily resolution a weighted D-1 value is unknown."""
-        from src.training.horizon import step_layout
+        from src.modeling.horizon import step_layout
 
         _, bundle = _bundle(sample_superset_frame)
         daily = replace(
@@ -292,7 +292,7 @@ class TestRowGridEquivalence:
 
     def test_daily_masked_target(self, sample_superset_frame):
         """Positive: a load-weighted daily target hides the unpublished period."""
-        from src.training.horizon import step_layout
+        from src.modeling.horizon import step_layout
 
         frame, bundle = _bundle(sample_superset_frame)
         daily = replace(bundle, layout=step_layout("daily", 1), target_lag=1)
@@ -343,7 +343,7 @@ class TestFillAlongTime:
 
     def test_matches_pandas(self):
         """Positive: leading, inner, trailing and all-NaN runs."""
-        from src.training.sequence import _fill_along_time
+        from src.modeling.sequence import _fill_along_time
 
         rng = np.random.default_rng(0)
         values = rng.normal(size=(6, 9, 4))
@@ -363,7 +363,7 @@ class TestFillAlongTime:
 
     def test_without_gaps_unchanged(self):
         """Positive: nothing to fill returns the input."""
-        from src.training.sequence import _fill_along_time
+        from src.modeling.sequence import _fill_along_time
 
         values = np.arange(12.0).reshape(2, 3, 2)
         assert _fill_along_time(values) is values
@@ -372,7 +372,7 @@ class TestFillAlongTime:
 class TestFromWindows:
     def test_windows_are_returned_as_given(self):
         """Positive: finished windows keep their NaN (no mask, no fill)."""
-        from src.training.sequence import SequenceSamples
+        from src.modeling.sequence import SequenceSamples
 
         encoder = np.arange(24.0).reshape(2, 3, 4)
         encoder[0, 0, 1] = np.nan

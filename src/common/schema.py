@@ -56,7 +56,7 @@ logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 
 #: How a feature value moves when a later target period is forecast from an
-#: earlier origin (multi-period horizons, ``training.horizon``):
+#: earlier origin (multi-period horizons, ``modeling.horizon``):
 #:
 #: - ``origin``: a property of the origin (values known at it, the freshest
 #:   same-slot value); taken from the origin's own period.

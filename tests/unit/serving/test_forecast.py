@@ -15,6 +15,13 @@ import pytest
 
 from src.common.clock import DELIVERY_DATE_COL, SLOT_COL
 from src.config.models import PipelineConfig
+from src.modeling.bundle import build_horizon_bundle
+from src.modeling.horizon import (
+    StepLayout,
+    assemble_grid,
+    predict_origins,
+)
+from src.modeling.sequence import build_sequence_samples
 from src.serving import forecast as forecast_module
 from src.serving.forecast import (
     UnservableModelError,
@@ -39,13 +46,6 @@ from src.serving.inputs import (
 )
 from src.serving.registry import ServedModel
 from src.store import KIND_ACTUAL, KIND_FORECAST, InformationStore, to_records
-from src.training.horizon import (
-    StepLayout,
-    assemble_grid,
-    predict_origins,
-)
-from src.training.loader import build_horizon_bundle
-from src.training.sequence import build_sequence_samples
 from tests.unit.serving._synthetic import (
     NEEDED,
     TZ,

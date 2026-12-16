@@ -1,4 +1,4 @@
-"""training/sequence.py — The sequence-model contract (LSTM, TFT).
+"""modeling/sequence.py — The sequence-model contract (LSTM, TFT).
 
 Sequence models forecast every step of an origin from the **history before
 it**. On the day-ahead superset that history is a run of earlier superset
@@ -11,7 +11,7 @@ rows, and an origin's sample has three parts (:class:`SequenceSamples`):
   published at the origin; a load-weighted daily/weekly target is masked for
   the periods whose load is not yet published (``common.clock.fresh_lag``).
 - **decoder** — the features of the H steps as known at the origin, exactly
-  the ``(origin, step)`` rows of ``training.horizon``.
+  the ``(origin, step)`` rows of ``modeling.horizon``.
 - **targets** — the H target values.
 
 Missing encoder values (data gaps, the start of the data, masked targets) are
@@ -45,8 +45,8 @@ from src.common.columns import DELIVERY_DATE_COL, SLOT_COL
 from src.common.schema import FeatureSchema
 
 if TYPE_CHECKING:
-    from src.training.horizon import StepLayout
-    from src.training.loader import HorizonBundle
+    from src.modeling.bundle import HorizonBundle
+    from src.modeling.horizon import StepLayout
 
 
 #: Samples filled at once in :meth:`SequenceSamples.batch` (bounds the

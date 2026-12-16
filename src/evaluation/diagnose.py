@@ -25,7 +25,7 @@ from src.evaluation.diagnostics import (
     write_diagnostic_artifacts,
 )
 from src.evaluation.drift import baseline_forecasts
-from src.training.loader import resolve_naive_period, target_publication_lag
+from src.modeling.bundle import resolve_naive_period, target_publication_lag
 
 MODULE_LOGGER_NAME = "src.evaluation.diagnose"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -90,7 +90,7 @@ def diagnose_split(
         cfg: Pipeline config (resolution, naive period, diagnostics settings).
         predictions: The split's predictions frame.
         history: Period target by ``(delivery_date, slot)``
-            (``training.baselines.target_lookup``).
+            (``modeling.baselines.target_lookup``).
         split: ``"val"`` or ``"test"``.
         output_dir: Where the artifacts are written.
 

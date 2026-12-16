@@ -12,8 +12,9 @@ import pandas as pd
 import pytest
 
 from src.config.models import PipelineConfig
+from src.modeling.bundle import build_horizon_bundle
 from src.training import main as train_mod
-from src.training.loader import FitOptions, build_horizon_bundle
+from src.training.loader import FitOptions
 
 FEATURES = [
     "hour",

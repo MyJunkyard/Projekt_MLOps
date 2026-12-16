@@ -1,4 +1,4 @@
-"""training/comparison.py — Diebold–Mariano pipeline.
+"""modeling/comparison.py — Diebold–Mariano pipeline.
 
 Leaf module: imports only numpy, pandas, scipy.stats.t, and mlflow.
 No imports from training/evaluation orchestration (like common.metrics).
@@ -44,7 +44,7 @@ from src.common.columns import (
 from src.common.mlflow_errors import is_not_found, unavailable
 from src.config.models import DMMode, PipelineConfig
 
-MODULE_LOGGER_NAME = "src.training.comparison"
+MODULE_LOGGER_NAME = "src.modeling.comparison"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 __all__ = [

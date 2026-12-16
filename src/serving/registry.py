@@ -43,7 +43,7 @@ from src.evaluation.reporting import (
     load_model_from_registry,
 )
 from src.features.lookback import encoder_context_hours
-from src.training.sequence import requires_context
+from src.modeling.sequence import requires_context
 
 MODULE_LOGGER_NAME = "src.serving.registry"
 logger = logging.getLogger(MODULE_LOGGER_NAME)

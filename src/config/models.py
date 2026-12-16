@@ -98,7 +98,7 @@ TemporalResolution = Literal["hourly", "daily", "weekly"]
 #: EXP-021) — the pipeline scores every step.
 ForecastStrategy = Literal["single_step", "direct", "shared", "native"]
 TargetAggregation = Literal["mean", "load_weighted"]
-#: Diebold–Mariano comparison mode (``training.comparison``).
+#: Diebold–Mariano comparison mode (``modeling.comparison``).
 DMMode = Literal["one_step", "trajectory"]
 
 FillMethod = Literal["ffill", "interpolate"]

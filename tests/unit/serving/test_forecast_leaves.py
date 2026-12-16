@@ -16,6 +16,7 @@ from src.ingestion.forecasts.previous_runs import (
     previous_runs_source,
     proper_lead_hours,
 )
+from src.modeling.horizon import assemble_grid, predict_origins
 from src.serving.forecast import forecast_day, forecast_layout
 from src.serving.inputs import (
     Coverage,
@@ -30,7 +31,6 @@ from src.serving.inputs import (
 from src.store import KIND_ACTUAL, KIND_FORECAST, InformationStore, to_records
 from src.store import fetch as store_fetch
 from src.store.fetch import complete_hours, fetch_groups, fetch_window
-from src.training.horizon import assemble_grid, predict_origins
 from tests.unit.serving._synthetic import (
     D,
     forecast_inputs,

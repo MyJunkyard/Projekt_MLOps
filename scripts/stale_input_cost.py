@@ -105,7 +105,7 @@ def score(config_path: Path, run_id: str | None) -> tuple[str, pd.DataFrame]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Score the run on every superset and print the cost table."""
-    from src.training.comparison import compare_frames
+    from src.modeling.comparison import compare_frames
 
     args = build_parser().parse_args(argv)
     logging.basicConfig(

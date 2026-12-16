@@ -1,4 +1,4 @@
-"""Unit tests for training/horizon.py.
+"""Unit tests for modeling/horizon.py.
 
 These tests pin the step layout (lead and slot of every step), the
 alignment-driven feature assembly of each ``(origin, step)`` (origin-aligned
@@ -13,7 +13,7 @@ import pytest
 
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.config.models import DataConfig
-from src.training.horizon import (
+from src.modeling.horizon import (
     HORIZON_STEP_COL,
     assemble_grid,
     lead0_steps,

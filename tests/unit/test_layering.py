@@ -44,17 +44,6 @@ ALLOWED_PACKAGE_EDGES: frozenset[tuple[str, str]] = frozenset(
 #: Imports that break the layering today: ``(importing module, imported module)``.
 KNOWN_LAYER_VIOLATIONS: frozenset[tuple[str, str]] = frozenset(
     {
-        # TODO: Stage 5 - the forecasting primitives evaluation shares with
-        # training (horizon grid, sequence samples, naive baselines, DM
-        # comparison, horizon bundle) move to src.modeling.
-        ("src.evaluation.diagnose", "src.training.loader"),
-        ("src.evaluation.drift", "src.training.baselines"),
-        ("src.evaluation.drift", "src.training.comparison"),
-        ("src.evaluation.main", "src.training.baselines"),
-        ("src.evaluation.main", "src.training.horizon"),
-        ("src.evaluation.main", "src.training.loader"),
-        ("src.evaluation.main", "src.training.sequence"),
-        ("src.evaluation.report", "src.training.comparison"),
         # TODO: Stage 5 - MLflow run access moves to src.tracking.
         ("src.training.main", "src.evaluation.reporting"),
         ("src.training.promote", "src.evaluation.reporting"),

@@ -26,9 +26,9 @@ from src.ingestion.forecasts.previous_runs import SOURCE_PREVIOUS_RUNS
 from src.ingestion.manifest import SOURCE_ENTSOE
 from src.ingestion.weather.cache import _weather_cache
 from src.ingestion.weather.openmeteo import SOURCE_OPEN_METEO
+from src.modeling.horizon import HORIZON_STEP_COL
 from src.serving.registry import ServedModel
 from src.training.ensemble import DirectEnsemble
-from src.training.horizon import HORIZON_STEP_COL
 
 TZ = "Europe/Warsaw"
 START = pd.Timestamp("2024-01-01 00:00", tz="UTC")
