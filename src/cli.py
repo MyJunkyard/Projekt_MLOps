@@ -40,20 +40,15 @@ from collections.abc import Callable
 
 from pydantic import ValidationError
 
+from src.common.errors import ConfigError, DataUnavailableError
 from src.config.loader import CONFIG_ENV_VAR
 from src.evaluation.main import main as evaluate_main
 from src.evaluation.report import main as report_main
 from src.features.main import main as featurise_main
-from src.ingestion.entsoe import (
-    ApiKeyConfigError,
-    InvalidBiddingZoneError,
-    MissingApiKeyError,
-    redact_api_key,
-)
+from src.ingestion.entsoe import redact_api_key
 from src.ingestion.main import main as ingest_main
 from src.monitoring.main import main as monitor_main
 from src.serving.forecast import main as forecast_main
-from src.serving.inputs import MissingInputsError
 from src.store.main import fetch_main as store_fetch_main
 from src.training.main import main as train_main
 from src.training.promote import main as promote_main
@@ -237,7 +232,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-#: Exit code of ``forecast`` when its inputs are incomplete (retry later).
+#: Exit code of any command whose input data does not exist yet
+#: (``DataUnavailableError``; e.g. ``forecast`` before its inputs are
+#: published): retry later.
 FORECAST_INPUTS_EXIT_CODE = 3
 
 
@@ -263,35 +260,38 @@ COMMANDS: dict[str, Callable[[], object]] = {
 
 
 #: Exceptions that mean the configuration is wrong (see :func:`is_config_error`).
-_CONFIG_ERRORS = (
-    MissingApiKeyError,
-    ApiKeyConfigError,
-    InvalidBiddingZoneError,
-    ValidationError,
-)
+_CONFIG_ERRORS = (ConfigError, ValidationError)
+
+
+def _find_in_chain(
+    exc: BaseException, kinds: tuple[type[BaseException], ...]
+) -> BaseException | None:
+    """The first exception of ``kinds`` in ``exc``'s cause/context chain."""
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        if isinstance(current, kinds):
+            return current
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def is_config_error(exc: BaseException) -> bool:
     """Whether ``exc``, or an exception it was raised from, is a config error.
 
-    Ingest wraps a missing API key in a ``RuntimeError``, so the whole
-    ``__cause__`` / ``__context__`` chain is searched.
+    The whole ``__cause__`` / ``__context__`` chain is searched, so a config
+    error wrapped by a library or a retry loop is still recognised.
 
     Args:
         exc: The exception a command raised.
 
     Returns:
-        True for a missing or misconfigured ENTSO-E key, an invalid bidding
-        zone or a pydantic ``ValidationError`` anywhere in the chain.
+        True for a :class:`~src.common.errors.ConfigError` (e.g. a missing or
+        misconfigured ENTSO-E key, an invalid bidding zone) or a pydantic
+        ``ValidationError`` anywhere in the chain.
     """
-    seen: set[int] = set()
-    current: BaseException | None = exc
-    while current is not None and id(current) not in seen:
-        if isinstance(current, _CONFIG_ERRORS):
-            return True
-        seen.add(id(current))
-        current = current.__cause__ or current.__context__
-    return False
+    return _find_in_chain(exc, _CONFIG_ERRORS) is not None
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -317,11 +317,15 @@ def main(argv: list[str] | None = None) -> None:
     try:
         _dispatch(args)
     except Exception as exc:
-        if not is_config_error(exc):
+        if is_config_error(exc):
+            message = redact_api_key(f"{type(exc).__name__}: {exc}")
+            sys.stderr.write(f"configuration error: {message}\n")
+            sys.exit(CONFIG_EXIT_CODE)
+        unavailable = _find_in_chain(exc, (DataUnavailableError,))
+        if unavailable is None:
             raise
-        message = redact_api_key(f"{type(exc).__name__}: {exc}")
-        sys.stderr.write(f"configuration error: {message}\n")
-        sys.exit(CONFIG_EXIT_CODE)
+        sys.stderr.write(f"{unavailable}\n")
+        sys.exit(FORECAST_INPUTS_EXIT_CODE)
 
 
 def _dispatch(args: argparse.Namespace) -> None:
@@ -337,16 +341,12 @@ def _dispatch(args: argparse.Namespace) -> None:
         if result.failed:
             sys.exit(DRIFT_EXIT_CODE)
     elif args.command == "forecast":
-        try:
-            forecast_main(
-                delivery_date=args.date,
-                model_type=args.model_type,
-                inputs=args.inputs,
-                fetch=not args.no_fetch,
-            )
-        except MissingInputsError as exc:
-            sys.stderr.write(f"{exc}\n")
-            sys.exit(FORECAST_INPUTS_EXIT_CODE)
+        forecast_main(
+            delivery_date=args.date,
+            model_type=args.model_type,
+            inputs=args.inputs,
+            fetch=not args.no_fetch,
+        )
     elif args.command == "store":
         every = not (args.actuals or args.weather or args.forecasts)
         summary = store_fetch_main(

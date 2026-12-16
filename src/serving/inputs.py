@@ -55,7 +55,9 @@ from typing import Any, Literal
 import numpy as np
 import pandas as pd
 
+from src.common.atomic import write_parquet_atomic, write_text_atomic
 from src.common.clock import cutoff_utc, day_start_utc, market_tz, origin_utc
+from src.common.errors import DataUnavailableError
 from src.common.schema import FeatureSchema
 from src.config.models import LOAD_COLUMN, PipelineConfig
 from src.features.forecast import (
@@ -92,8 +94,8 @@ _ONE_HOUR = pd.Timedelta(hours=1)
 _RAW_FILE = "entsoe_prices.csv"
 
 
-class MissingInputsError(RuntimeError):
-    """The information set lacks inputs the model needs.
+class MissingInputsError(DataUnavailableError, RuntimeError):
+    """The information set lacks inputs the model needs (a later run can succeed).
 
     Attributes:
         missing: ``{series: what is missing}``.
@@ -835,14 +837,14 @@ def save_snapshot(
             columns=lambda c, loc=location: weather_feature_name(c, loc)
         )
         frame = frame.join(renamed, how="outer")
-    frame.reset_index().to_parquet(parquet, index=False)
+    write_parquet_atomic(frame.reset_index(), parquet, index=False)
     forecasts = _forecasts_frame(snapshot.forecasts)
     forecasts_path = _forecasts_path(parquet)
     if forecasts is not None:
-        forecasts.to_parquet(forecasts_path, index=False)
+        write_parquet_atomic(forecasts, forecasts_path, index=False)
     elif forecasts_path.exists():
         forecasts_path.unlink()
-    meta.write_text(json.dumps(snapshot.meta, indent=2), encoding="utf-8")
+    write_text_atomic(json.dumps(snapshot.meta, indent=2), meta)
     logger.info("Saved %s input snapshot: %s", snapshot.builder, parquet)
     return parquet
 

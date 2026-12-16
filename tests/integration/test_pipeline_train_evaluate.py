@@ -284,6 +284,8 @@ class TestOnlyPrimaryModelPromoted:
         # Pin the val-split analysis OFF — this test pins promotion
         # behaviour only; the flag defaults to true in EvaluationConfig.
         sample_config_stage2.evaluation.run_analysis_after_train = False
+        # Research setup: the champion moves at train time (opt-in).
+        sample_config_stage2.mlflow.promote_to_production = True
         sample_config_stage2.temporal.strategy = strategy
         sample_config_stage2.temporal.horizon = horizon
         # 72-hour fixture: a weekly season has no history for the baseline.

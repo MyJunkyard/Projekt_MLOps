@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
+from src.common.mlflow_errors import alias_version
 from src.common.schema import FeatureSchema
 from src.common.schema_artifact import (
     SchemaConnectionError,
@@ -34,7 +35,7 @@ def load_model_from_registry(
 ):
     """Load a model from MLflow — the champion alias by default, or a given run.
 
-    With no ``run_id`` (default) the alias ``serving.model_alias`` of
+    With no ``run_id`` (default) the alias ``mlflow.champion_alias`` of
     ``model_type`` (default ``serving.default_model_type``) is used; an alias
     points to exactly one registered version. With ``run_id`` the
     model comes from that run's own artifact via ``runs:/{run_id}/model`` —
@@ -59,7 +60,7 @@ def load_model_from_registry(
     if run_id is not None:
         model_uri = f"runs:/{run_id}/model"
     else:
-        alias = cfg.serving.model_alias
+        alias = cfg.mlflow.champion_alias
         name = model_type or cfg.serving.default_model_type
         model_uri = f"models:/{name}@{alias}"
     logger.info("Loading model from %s", model_uri)
@@ -212,7 +213,7 @@ def get_model_run_id(
 ) -> str | None:
     """Resolve the MLflow run ID that produced an aliased model version.
 
-    Looks up the registered version behind the alias (``serving.model_alias``,
+    Looks up the registered version behind the alias (``mlflow.champion_alias``,
     the champion, by default) and returns the run that created it, so
     evaluation results can be attached to the model's own run page. This is
     the *single* alias→run_id resolver; callers that already hold a run id
@@ -225,23 +226,23 @@ def get_model_run_id(
         model_type: Optional model type (short key, doubles as the
             registered-model name). Defaults to ``serving.default_model_type``.
         alias: Optional registry alias, e.g. ``mlflow.challenger_alias``.
-            Defaults to ``serving.model_alias``.
+            Defaults to ``mlflow.champion_alias``.
 
     Returns:
-        The training run ID, or None if it cannot be resolved (e.g. the
-        registry is unavailable or the alias does not exist yet).
+        The training run ID, or None when the model or the alias does not
+        exist (yet).
+
+    Raises:
+        TrackingUnavailableError: When the registry could not be asked.
     """
-    try:
-        mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
-        client = mlflow.MlflowClient()
-        name = model_type or cfg.serving.default_model_type
-        version = client.get_model_version_by_alias(
-            name, alias or cfg.serving.model_alias
-        )
-        return version.run_id
-    except Exception as e:  # noqa: BLE001 - None means "no run" to every caller
-        logger.warning("Could not resolve model run ID: %s", e)
+    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
+    name = model_type or cfg.serving.default_model_type
+    alias = alias or cfg.mlflow.champion_alias
+    version = alias_version(mlflow.MlflowClient(), name, alias)
+    if version is None:
+        logger.warning("Model %s has no '%s' alias", name, alias)
         return None
+    return str(version.run_id)
 
 
 def log_evaluation_results(

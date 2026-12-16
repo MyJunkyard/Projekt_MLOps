@@ -20,6 +20,7 @@ from pathlib import Path
 
 import pandas as pd
 
+from src.common.errors import ExternalServiceError, SyntheticDataRefusedError
 from src.config.models import WeatherConfig
 from src.ingestion.cache import (
     DEFAULT_REFRESH,
@@ -32,6 +33,7 @@ from src.ingestion.manifest import SOURCE_SYNTHETIC
 from src.ingestion.weather.locations import validate_location
 from src.ingestion.weather.openmeteo import (
     SOURCE_OPEN_METEO,
+    OpenMeteoError,
     download_weather,
 )
 from src.ingestion.weather.synthetic import generate_synthetic_weather
@@ -86,7 +88,7 @@ def ingest_weather(
         gate.
 
     Raises:
-        RuntimeError: If a download fails and ``allow_synthetic`` is
+        OpenMeteoError: If a download fails and ``allow_synthetic`` is
             false, or the download fails in a non-transient way (bad
             response payload).
     """
@@ -133,12 +135,14 @@ def ingest_weather(
             source = SOURCE_OPEN_METEO
         except RuntimeError as exc:
             if not cfg.allow_synthetic:
-                raise RuntimeError(
+                raise OpenMeteoError(
                     f"Weather download failed for {location!r} and "
                     "features.weather.allow_synthetic is false — fix the "
                     "connection/API or set the flag explicitly to generate "
                     "SYNTHETIC data (not valid for real training runs). "
-                    f"Underlying error: {exc}"
+                    f"Underlying error: {exc}",
+                    transient=isinstance(exc, ExternalServiceError)
+                    and exc.transient,
                 ) from exc
             logger.warning(
                 "Open-Meteo download failed for %s: %s", location, exc
@@ -199,7 +203,7 @@ def load_weather_cache(
     Raises:
         ValueError: If the location is unknown, the cache is missing, or
             it does not cover the requested range/variables.
-        RuntimeError: If the cached data is synthetic and
+        SyntheticDataRefusedError: If the cached data is synthetic and
             ``allow_synthetic`` is false.
     """
     validate_location(location)
@@ -211,7 +215,7 @@ def load_weather_cache(
             "`python -m src ingest` with features.weather.level.enabled: true."
         )
     if entry.get("source") == SOURCE_SYNTHETIC and not allow_synthetic:
-        raise RuntimeError(
+        raise SyntheticDataRefusedError(
             f"Weather cache for {location!r} is SYNTHETIC — refusing to "
             "build training/evaluation features from it. Re-run "
             "`python -m src ingest` with network access, or set "

@@ -46,7 +46,6 @@ from __future__ import annotations
 
 import logging
 import math
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -448,40 +447,20 @@ def _fetch_group(
     window: FetchWindow,
     store: InformationStore,
     clock: Clock,
-    attempts: int,
-    pause_seconds: float,
 ) -> tuple[pd.DataFrame, int, pd.Timestamp]:
-    """Download and store one group, retrying a failed download.
+    """Download and store one group.
 
-    A missing or misconfigured API key is not retried: another try cannot
-    succeed.
+    Transient service errors are retried by the client functions the
+    downloads call (the ENTSO-E chunk query, the Open-Meteo request), not
+    here.
 
     Returns:
         ``(records, rows written, knowledge time)``.
 
     Raises:
-        MissingApiKeyError: At once, when no ENTSO-E key is configured.
-        ApiKeyConfigError: At once, when the key sources are misconfigured.
-        Exception: The last download error after ``attempts`` tries.
+        Exception: The download error, unchanged.
     """
-    for attempt in range(1, max(attempts, 1) + 1):
-        try:
-            frame = group.download(window)
-            break
-        except (MissingApiKeyError, ApiKeyConfigError):
-            raise
-        except Exception as exc:  # noqa: BLE001 - retried, then re-raised
-            if attempt >= attempts:
-                raise
-            logger.warning(
-                "store fetch %s attempt %d/%d failed (%s); retrying in %.0f s",
-                group.name,
-                attempt,
-                attempts,
-                redact_api_key(f"{type(exc).__name__}: {exc}"),
-                pause_seconds,
-            )
-            time.sleep(pause_seconds)
+    frame = group.download(window)
     knowledge_time = as_utc(clock())
     records = to_records(frame, group.kind, group.source, knowledge_time)
     return records, store.append(records), knowledge_time
@@ -495,17 +474,15 @@ def run_fetch(
     days: int | None = None,
     context_hours: int = 0,
     clock: Clock = utc_now,
-    attempts: int = 2,
-    retry_pause_seconds: float = 10.0,
 ) -> FetchSummary:
     """Download every group, store what is new, and log the outcome.
 
     The ``knowledge_time`` of a group's records is the clock reading right
-    after its download returned. A failing group is retried (ENTSO-E answers
-    transient 5xx, e.g. 599, every few runs); its last error is logged.
-    A missing or misconfigured ENTSO-E key is a configuration error, not a
-    failed group: every group is still tried and logged, then the error is
-    raised.
+    after its download returned. Transient service errors (ENTSO-E answers
+    5xx, e.g. 599, every few runs) are retried inside the downloads; a group
+    that still fails is logged with its error. A missing or misconfigured
+    ENTSO-E key is a configuration error, not a failed group: every group is
+    still tried and logged, then the error is raised.
 
     Args:
         cfg: Pipeline config.
@@ -514,8 +491,6 @@ def run_fetch(
         days: Window override (:func:`fetch_window`).
         context_hours: Encoder history to add (:func:`fetch_window`).
         clock: Current-time source.
-        attempts: Tries per group (>= 1).
-        retry_pause_seconds: Pause before a retry.
 
     Returns:
         The :class:`FetchSummary`.
@@ -541,7 +516,7 @@ def run_fetch(
     for group in groups:
         try:
             records, written, knowledge_time = _fetch_group(
-                group, window, store, clock, attempts, retry_pause_seconds
+                group, window, store, clock
             )
         except Exception as exc:  # noqa: BLE001 - one group must not stop the rest
             if isinstance(exc, (MissingApiKeyError, ApiKeyConfigError)):

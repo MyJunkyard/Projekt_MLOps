@@ -10,7 +10,12 @@ from unittest import mock
 
 import pytest
 import yaml
+from mlflow.exceptions import MlflowException
+from mlflow.protos.databricks_pb2 import (
+    RESOURCE_DOES_NOT_EXIST,
+)
 
+from src.common.errors import TrackingUnavailableError
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.serving import registry
 from src.serving.registry import (
@@ -79,12 +84,27 @@ class TestLoadRunConfig:
             load_run_config("r1")
 
     def test_missing_artifact(self):
-        """Negative: an unreadable artifact is a RunConfigError, not a crash."""
+        """Negative: an absent artifact is a RunConfigError, not a crash."""
+        missing = MlflowException(
+            "Failed to download artifacts", error_code=RESOURCE_DOES_NOT_EXIST
+        )
         with (
             mock.patch.object(
-                registry.mlflow.artifacts, "load_text", side_effect=OSError("404")
+                registry.mlflow.artifacts, "load_text", side_effect=missing
             ),
             pytest.raises(RunConfigError, match="no readable"),
+        ):
+            load_run_config("r1")
+
+    def test_unreachable_server_is_not_a_missing_config(self):
+        """Negative: an outage stays retryable instead of "retrain the model"."""
+        with (
+            mock.patch.object(
+                registry.mlflow.artifacts,
+                "load_text",
+                side_effect=MlflowException("API request failed"),
+            ),
+            pytest.raises(TrackingUnavailableError),
         ):
             load_run_config("r1")
 

@@ -182,6 +182,7 @@ def _attach_val_analysis(
         )
     except Exception as exc:  # noqa: BLE001 - a train-time hook never fails training
         logger.warning("Could not attach val-split analysis artifacts: %s", exc)
+        return
     logger.info("Val-split residual analysis attached to run %s", primary_run_id)
 
 
@@ -255,6 +256,19 @@ def _monitor_after_train(cfg: PipelineConfig, run_id: str) -> None:
         )
 
 
+def _require_finite(predictions: np.ndarray, model_type: str, what: str) -> None:
+    """Refuse NaN or infinite predictions (every strategy).
+
+    Raises:
+        ValueError: Naming how many ``what`` are not finite.
+    """
+    bad = int((~np.isfinite(predictions)).sum())
+    if bad:
+        raise ValueError(
+            f"{model_type} produced non-finite predictions for {bad} {what}"
+        )
+
+
 def _require_bundle(loaded: Any, strategy: str) -> HorizonBundle:
     """The multi-step runners need a :class:`HorizonBundle`."""
     if not isinstance(loaded, HorizonBundle):
@@ -313,7 +327,8 @@ def _run_single_step(
     logger.info("Training complete")
 
     logger.info("Evaluating on validation set")
-    y_pred = np.asarray(model.predict(X_val))
+    y_pred = np.asarray(model.predict(X_val), dtype=float)
+    _require_finite(y_pred, str(cfg.model.model_type), "val rows")
     metrics = compute_metrics(
         y_val,
         y_pred,
@@ -416,11 +431,9 @@ def _finish_multi_step(
     Y_val = val.Y.to_numpy(dtype=float)
     y_train = bundle.parts[0].Y["y_h1"].to_numpy(dtype=float)
     Y_pred_val = np.asarray(Y_pred_val, dtype=float)
-    if not np.isfinite(Y_pred_val).all():
-        raise ValueError(
-            f"{cfg.model.model_type} produced non-finite predictions for "
-            f"{int((~np.isfinite(Y_pred_val)).sum())} val (origin, step) cells"
-        )
+    _require_finite(
+        Y_pred_val, str(cfg.model.model_type), "val (origin, step) cells"
+    )
     metrics = score_steps(
         Y_val,
         Y_pred_val,
@@ -718,9 +731,9 @@ def main() -> str:
             fit the strategy (e.g. a sequence model with ``direct``).
     """
     cfg = load_config()
-    # Package-scope logger by explicit name (never `__name__`: under
-    # `python -m` it is "__main__" and would bypass the configured handlers).
-    setup_logging(cfg.logging, logger_name="src.training")
+    # The whole ``src`` logger tree: every package this stage calls logs
+    # with the same handlers and level.
+    setup_logging(cfg.logging)
     logger.info("Stage: training")
     # One split for the whole run: a rolling split is resolved here against
     # the superset, and every consumer (masks, grids, MLflow params) gets it.

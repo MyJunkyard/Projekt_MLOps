@@ -15,8 +15,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 import src.serving.app as serve
+from src.common import retry
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
-from src.serving.forecast import forecast_snapshot
+from src.serving.forecast import forecast_snapshot, read_forecast_log
 from src.serving.inputs import build_archive_snapshot, load_snapshot, save_snapshot
 from src.serving.registry import ModelDependencyError, RunConfigError, ServedModel
 from tests.unit.serving._synthetic import D, served_model, serving_config
@@ -266,7 +267,7 @@ class TestLoadModelType:
     def caches(self, monkeypatch):
         monkeypatch.setattr(serve, "_served", {})
         monkeypatch.setattr(serve, "_load_errors", {})
-        monkeypatch.setattr(serve.time, "sleep", lambda _s: None)
+        monkeypatch.setattr(retry.time, "sleep", lambda _s: None)
 
     def test_loaded_model_is_cached(self, prediction_schema):
         """Positive: one load, then the cache answers."""
@@ -394,8 +395,8 @@ class TestForecast:
         assert pd.Timestamp(body["points"][0]["timestamp_utc"]) == pd.Timestamp(
             "2024-02-14 23:00Z"
         )
-        log = pd.read_parquet(
-            f"{forecast_cfg.serving.forecast.log_dir}/2024-02-15.parquet"
+        log = read_forecast_log(
+            forecast_cfg.serving.forecast.log_dir, pd.Timestamp("2024-02-15")
         )
         assert len(log) == 24
 

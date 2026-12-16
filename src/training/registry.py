@@ -148,9 +148,16 @@ def log_feature_importances(model, feature_names: list[str]) -> None:
     importances = model.feature_importances_
     if len(importances) == 0:
         return
+    if len(importances) != len(feature_names):
+        logger.warning(
+            "feature importances not logged: %d values for %d feature names",
+            len(importances),
+            len(feature_names),
+        )
+        return
 
     importance_dict = {
-        name: float(imp) for name, imp in zip(feature_names, importances, strict=False)
+        name: float(imp) for name, imp in zip(feature_names, importances, strict=True)
     }
 
     # Sort by importance descending

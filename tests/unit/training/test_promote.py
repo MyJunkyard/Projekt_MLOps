@@ -13,7 +13,9 @@ import numpy as np
 import pandas as pd
 import pytest
 from mlflow.exceptions import MlflowException
+from mlflow.protos.databricks_pb2 import INVALID_PARAMETER_VALUE
 
+from src.common.errors import TrackingUnavailableError
 from src.config.models import PromotionConfig
 from src.training import promote
 from src.training.promote import (
@@ -66,7 +68,10 @@ def _client(challenger=None, champion=None):
     def by_alias(name, alias):
         version = aliases.get(alias)
         if version is None:
-            raise MlflowException(f"alias {alias} not found")
+            raise MlflowException(
+                f"Registered model alias {alias} not found.",
+                error_code=INVALID_PARAMETER_VALUE,
+            )
         return version
 
     client.get_model_version_by_alias.side_effect = by_alias
@@ -167,6 +172,26 @@ class TestDecide:
         """Negative: nothing to promote -> actionable error."""
         with pytest.raises(ValueError, match="make train"):
             decide(sample_config, _client(), "xgboost")
+
+    def test_registry_outage_never_bootstraps(self, sample_config, scored):
+        """Negative: a failed champion lookup is an error, not "no champion".
+
+        Otherwise an outage between the two lookups would promote the
+        challenger without the gate.
+        """
+        client = _client(challenger=_version("3", "run-c"))
+        challenger_lookup = client.get_model_version_by_alias.side_effect
+
+        def by_alias(name, alias):
+            if alias == "champion":
+                raise MlflowException("API request to http://mlflow:5000 failed")
+            return challenger_lookup(name, alias)
+
+        client.get_model_version_by_alias.side_effect = by_alias
+        with pytest.raises(TrackingUnavailableError):
+            decide(sample_config, client, "xgboost")
+        client.set_registered_model_alias.assert_not_called()
+        scored.mock.assert_not_called()
 
     def test_baseline_model_type_refused(self, sample_config, scored):
         """Negative: baselines are never candidates."""

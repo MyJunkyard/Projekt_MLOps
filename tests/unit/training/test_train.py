@@ -412,6 +412,7 @@ class TestLogToMlflowPromotion:
     @mock.patch("src.training.registry.mlflow")
     def test_promotes_when_flag_set(self, mock_mlflow, mock_log_model, sample_config):
         """Positive: primary version gets the challenger and champion aliases."""
+        sample_config.mlflow.promote_to_production = True
         mock_run = mock.MagicMock()
         mock_run.info.run_id = "run-promote"
         mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
@@ -506,6 +507,7 @@ class TestLogToMlflowPromotion:
         """Positive: alias name is taken from mlflow.champion_alias."""
         cfg = sample_config
         cfg.mlflow.champion_alias = "prod"
+        cfg.mlflow.promote_to_production = True
         mock_run = mock.MagicMock()
         mock_run.info.run_id = "run-alias"
         mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
@@ -529,6 +531,7 @@ class TestLogToMlflowPromotion:
     @mock.patch("src.training.registry.mlflow")
     def test_promotion_logged(self, mock_mlflow, mock_log_model, sample_config, caplog):
         """Positive: promotion emits an INFO log record."""
+        sample_config.mlflow.promote_to_production = True
         mock_run = mock.MagicMock()
         mock_run.info.run_id = "run-log"
         mock_mlflow.start_run.return_value.__enter__.return_value = mock_run

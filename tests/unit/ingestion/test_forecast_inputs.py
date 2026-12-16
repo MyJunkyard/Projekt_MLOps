@@ -11,6 +11,7 @@ import pandas as pd
 import pytest
 
 from src.config.models import PipelineConfig
+from src.ingestion.entsoe import MissingApiKeyError
 from src.ingestion.forecasts import cache as forecast_cache
 from src.ingestion.forecasts import load_forecast, previous_runs
 from src.ingestion.forecasts.cache import ingest_forecast_inputs, load_forecast_inputs
@@ -112,40 +113,26 @@ class TestDownloadLoadForecastHistory:
         assert download.call_count == 2
         assert frame["load_mw"].tolist() == [100.0, 110.0, 2.5, 6.5]
 
-    def test_transient_error_is_retried(self):
-        """Positive: a 599 is retried; the year still arrives."""
-        good = pd.DataFrame(
-            {"load_mw": [1.0]},
-            index=pd.DatetimeIndex([pd.Timestamp("2024-01-01", tz="UTC")]),
-        )
-        with mock.patch.object(
-            load_forecast,
-            "download_load_forecast",
-            side_effect=[ValueError("599"), good],
-        ):
-            frame = download_load_forecast_history(
-                mock.MagicMock(),
-                pd.Timestamp("2024-01-01", tz="UTC"),
-                pd.Timestamp("2024-01-01", tz="UTC"),
-                pause_seconds=0,
-            )
-        assert frame["load_mw"].tolist() == [1.0]
+    def test_errors_are_not_retried_again(self):
+        """Negative: the chunk query already retried; one failure propagates.
 
-    def test_persistent_error_raises(self):
-        """Negative: after the last attempt the error propagates."""
+        A missing API key in particular must surface at once instead of after
+        rounds of sleeping.
+        """
         with (
             mock.patch.object(
-                load_forecast, "download_load_forecast", side_effect=ValueError("599")
-            ),
-            pytest.raises(ValueError, match="599"),
+                load_forecast,
+                "download_load_forecast",
+                side_effect=MissingApiKeyError("no key"),
+            ) as download,
+            pytest.raises(MissingApiKeyError),
         ):
             download_load_forecast_history(
                 mock.MagicMock(),
                 pd.Timestamp("2024-01-01", tz="UTC"),
                 pd.Timestamp("2024-01-01", tz="UTC"),
-                attempts=2,
-                pause_seconds=0,
             )
+        assert download.call_count == 1
 
 
 def _config(model: str = "jma_gsm") -> PipelineConfig:

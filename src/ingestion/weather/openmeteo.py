@@ -8,12 +8,13 @@ policy lives in ``weather.synthetic`` and is enforced by
 """
 
 import logging
-import time
 from collections.abc import Sequence
 
 import pandas as pd
 import requests
 
+from src.common.errors import ExternalServiceError
+from src.common.retry import retry_call
 from src.ingestion.weather.locations import validate_location
 
 # Stable module name (not `__name__` — under `python -m` it is `"__main__"`
@@ -33,6 +34,21 @@ MAX_ATTEMPTS = 3
 RETRY_BACKOFF_SECONDS = 2.0
 
 
+class OpenMeteoError(ExternalServiceError, RuntimeError):
+    """An Open-Meteo request failed or returned unusable data.
+
+    ``transient`` is true for network errors and 5xx answers.
+    """
+
+
+def is_transient_request_error(exc: requests.RequestException) -> bool:
+    """A network error or a 5xx answer (worth retrying); 4xx are not."""
+    if isinstance(exc, (requests.ConnectionError, requests.Timeout)):
+        return True
+    response = exc.response if isinstance(exc, requests.HTTPError) else None
+    return response is not None and response.status_code >= 500
+
+
 def get_json_with_retries(url: str, params: dict, location: str) -> dict:
     """GET an Open-Meteo endpoint, retrying transient failures.
 
@@ -45,30 +61,31 @@ def get_json_with_retries(url: str, params: dict, location: str) -> dict:
         The decoded JSON body.
 
     Raises:
-        RuntimeError: If all ``MAX_ATTEMPTS`` attempts fail.
+        OpenMeteoError: If the request still fails after ``MAX_ATTEMPTS``
+            tries, or at once for a non-transient (4xx) answer.
     """
-    last_error: Exception | None = None
-    for attempt in range(1, MAX_ATTEMPTS + 1):
-        try:
-            response = requests.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
-            response.raise_for_status()
-            payload: dict = response.json()
-            return payload
-        except requests.RequestException as exc:
-            last_error = exc
-            logger.warning(
-                "Open-Meteo request attempt %d/%d failed for %s: %s",
-                attempt,
-                MAX_ATTEMPTS,
-                location,
-                exc,
-            )
-            if attempt < MAX_ATTEMPTS:
-                time.sleep(RETRY_BACKOFF_SECONDS * 2 ** (attempt - 1))
-    raise RuntimeError(
-        f"Open-Meteo download failed for {location!r} after "
-        f"{MAX_ATTEMPTS} attempts: {last_error}"
-    ) from last_error
+
+    def get() -> dict:
+        response = requests.get(url, params=params, timeout=REQUEST_TIMEOUT_SECONDS)
+        response.raise_for_status()
+        payload: dict = response.json()
+        return payload
+
+    try:
+        return retry_call(
+            get,
+            attempts=MAX_ATTEMPTS,
+            pause_seconds=RETRY_BACKOFF_SECONDS,
+            backoff=2.0,
+            label=f"Open-Meteo request for {location}",
+            retry_on=lambda exc: isinstance(exc, requests.RequestException)
+            and is_transient_request_error(exc),
+        )
+    except requests.RequestException as exc:
+        raise OpenMeteoError(
+            f"Open-Meteo download failed for {location!r}: {exc}",
+            transient=is_transient_request_error(exc),
+        ) from exc
 
 
 def download_weather(
@@ -93,7 +110,7 @@ def download_weather(
         float column per requested variable, sorted by timestamp.
 
     Raises:
-        RuntimeError: If all attempts fail, or the API response does not
+        OpenMeteoError: If all attempts fail, or the API response does not
             contain the requested variables, or it contains duplicate
             timestamps.
     """
@@ -128,15 +145,16 @@ def parse_hourly_response(
         float column per requested variable, sorted by timestamp.
 
     Raises:
-        RuntimeError: If the response is missing requested data or
-            contains duplicate timestamps.
+        OpenMeteoError: If the response is missing requested data or
+            contains duplicate timestamps (not transient).
     """
     hourly = payload.get("hourly") or {}
     missing = [v for v in variables if v not in hourly]
     if "time" not in hourly or missing:
-        raise RuntimeError(
+        raise OpenMeteoError(
             f"Open-Meteo response for {location!r} is missing requested "
-            f"data: {'time' if 'time' not in hourly else missing}"
+            f"data: {'time' if 'time' not in hourly else missing}",
+            transient=False,
         )
 
     timestamps = pd.to_datetime(hourly["time"], utc=True).as_unit("ns")
@@ -148,9 +166,10 @@ def parse_hourly_response(
         ).astype(float)
 
     if df["timestamp"].duplicated().any():
-        raise RuntimeError(
+        raise OpenMeteoError(
             f"Open-Meteo response for {location!r} contains duplicate "
-            "timestamps — refusing to return ambiguous data."
+            "timestamps — refusing to return ambiguous data.",
+            transient=False,
         )
     df = df.sort_values("timestamp").reset_index(drop=True)
     logger.info(

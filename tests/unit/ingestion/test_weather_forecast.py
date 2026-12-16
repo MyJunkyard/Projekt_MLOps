@@ -58,10 +58,10 @@ class TestDownloadWeatherForecast:
                 download_weather_forecast("warsaw", VARIABLES, past, ahead)
         mock_get.assert_not_called()
 
-    @mock.patch("src.ingestion.weather.openmeteo.time.sleep")
+    @mock.patch("src.common.retry.time.sleep")
     @mock.patch("src.ingestion.weather.openmeteo.requests.get")
     def test_offline_raises_after_retries(self, mock_get, _sleep):
         """Negative: a dead network is a RuntimeError, never synthetic data."""
         mock_get.side_effect = requests.ConnectionError("offline")
-        with pytest.raises(RuntimeError, match="after"):
+        with pytest.raises(RuntimeError, match="Open-Meteo download failed"):
             download_weather_forecast("warsaw", VARIABLES, 1, 0)

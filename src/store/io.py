@@ -27,13 +27,13 @@ files; a database is not needed.
 from __future__ import annotations
 
 import logging
-import os
 from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from src.common.atomic import write_parquet_atomic
 from src.store.model import (
     KIND_ACTUAL,
     STORE_COLUMNS,
@@ -82,10 +82,7 @@ def _unused(path: Path) -> Path:
 
 def _write_parquet(frame: pd.DataFrame, path: Path) -> None:
     """Write atomically: a temporary file renamed into place."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(".tmp")
-    frame.to_parquet(temporary, index=False)
-    os.replace(temporary, path)
+    write_parquet_atomic(frame, path, index=False)
 
 
 class InformationStore:

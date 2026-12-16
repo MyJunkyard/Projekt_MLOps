@@ -41,6 +41,7 @@ from typing import Literal
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from src.common.atomic import write_text_atomic
 from src.common.families import Availability, availability_of
 
 MODULE_LOGGER_NAME = "src.common.schema"
@@ -230,9 +231,7 @@ class FeatureSchema(BaseModel):
 
     def save(self, path: str | Path) -> Path:
         """Write the schema as JSON; returns the written path."""
-        path_obj = Path(path)
-        path_obj.parent.mkdir(parents=True, exist_ok=True)
-        path_obj.write_text(self.model_dump_json(indent=2), encoding="utf-8")
+        path_obj = write_text_atomic(self.model_dump_json(indent=2), path)
         logger.info("Feature schema written to %s", path_obj)
         return path_obj
 

@@ -33,10 +33,9 @@ def fetch_main(
         The run's :class:`~src.store.fetch.FetchSummary`.
     """
     cfg = load_config()
-    # Package loggers by explicit name; the downloaders log under
-    # src.ingestion.
-    setup_logging(cfg.logging, logger_name="src.store")
-    setup_logging(cfg.logging, logger_name="src.ingestion")
+    # The whole ``src`` logger tree: every package this stage calls logs
+    # with the same handlers and level.
+    setup_logging(cfg.logging)
     logger.info("Stage: store fetch")
     store = InformationStore(cfg.serving.forecast.store_dir)
     groups = fetch_groups(cfg, actuals=actuals, weather=weather, forecasts=forecasts)

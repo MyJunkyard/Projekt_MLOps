@@ -10,7 +10,12 @@ from unittest import mock
 import numpy as np
 import pandas as pd
 import pytest
+from mlflow.exceptions import MlflowException
+from mlflow.protos.databricks_pb2 import (
+    INVALID_PARAMETER_VALUE,
+)
 
+from src.common.errors import TrackingUnavailableError
 from src.common.schema import FeatureSchema
 from src.common.selection import drop_selected_nan_rows, open_superset
 from src.config.models import EvaluationConfig
@@ -333,12 +338,12 @@ class TestGetModelRunId:
         assert run_id == "train-run-1"
         mock_client.get_model_version_by_alias.assert_called_once_with(
             "xgboost",
-            sample_config.serving.model_alias,
+            sample_config.mlflow.champion_alias,
         )
 
     @mock.patch("src.evaluation.reporting.mlflow")
     def test_other_alias(self, mock_mlflow, sample_config):
-        """Positive: an explicit alias replaces serving.model_alias."""
+        """Positive: an explicit alias replaces mlflow.champion_alias."""
         mock_client = mock_mlflow.MlflowClient.return_value
         mock_client.get_model_version_by_alias.return_value.run_id = "chal-1"
 
@@ -348,12 +353,28 @@ class TestGetModelRunId:
         )
 
     @mock.patch("src.evaluation.reporting.mlflow")
-    def test_returns_none_on_registry_error(self, mock_mlflow, sample_config):
-        """Negative: registry failure returns None instead of raising."""
+    def test_returns_none_when_the_alias_does_not_exist(
+        self, mock_mlflow, sample_config
+    ):
+        """Positive: no champion yet is None (callers apply their fallback)."""
         client = mock_mlflow.MlflowClient.return_value
-        client.get_model_version_by_alias.side_effect = RuntimeError("registry down")
-
+        client.get_model_version_by_alias.side_effect = MlflowException(
+            "Registered model alias champion not found.",
+            error_code=INVALID_PARAMETER_VALUE,
+        )
         assert get_model_run_id(sample_config) is None
+
+    @mock.patch("src.evaluation.reporting.mlflow")
+    def test_raises_when_the_registry_is_unreachable(
+        self, mock_mlflow, sample_config
+    ):
+        """Negative: an outage is never read as "no champion"."""
+        client = mock_mlflow.MlflowClient.return_value
+        client.get_model_version_by_alias.side_effect = MlflowException(
+            "API request to http://mlflow:5000 failed"
+        )
+        with pytest.raises(TrackingUnavailableError):
+            get_model_run_id(sample_config)
 
 
 class TestEvaluateDefaultRun:
@@ -378,6 +399,23 @@ class TestEvaluateDefaultRun:
         ):
             evaluate_main.main()
         resolve.assert_called_once_with(sample_config, "lstm")
+
+    def test_no_champion_stops_with_an_actionable_error(self, sample_config):
+        """Negative: no champion -> clear error, no fallback to features.select."""
+        from src.evaluation import main as evaluate_main
+
+        with (
+            mock.patch.object(evaluate_main, "load_config", return_value=sample_config),
+            mock.patch.object(evaluate_main, "setup_logging"),
+            mock.patch.object(
+                evaluate_main, "open_superset", return_value=(None, None)
+            ),
+            mock.patch.object(evaluate_main, "get_model_run_id", return_value=None),
+            mock.patch.object(evaluate_main, "resolve_evaluate_columns") as columns,
+            pytest.raises(ValueError, match="no 'champion' alias"),
+        ):
+            evaluate_main.main()
+        columns.assert_not_called()
 
 
 class TestEvaluateChallenger:

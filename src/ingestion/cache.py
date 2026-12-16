@@ -45,6 +45,7 @@ from typing import Any, Literal
 
 import pandas as pd
 
+from src.common.atomic import write_text_atomic
 from src.ingestion.manifest import save_raw_data
 
 MODULE_LOGGER_NAME = "src.ingestion.cache"
@@ -397,8 +398,7 @@ class CsvCache:
         }
         manifest = self.read_manifest()
         manifest[key] = entry
-        with open(self.manifest_path, "w", encoding="utf-8") as handle:
-            json.dump(manifest, handle, indent=2)
+        write_text_atomic(json.dumps(manifest, indent=2), self.manifest_path)
         logger.info("Cache manifest updated: %s [%s]", self.manifest_path, key)
         return entry
 

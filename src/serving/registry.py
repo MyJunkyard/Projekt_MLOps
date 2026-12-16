@@ -31,6 +31,8 @@ import mlflow
 import yaml
 from pydantic import ValidationError
 
+from src.common.errors import ConfigError
+from src.common.mlflow_errors import alias_version, is_not_found, unavailable
 from src.common.schema import FeatureSchema
 from src.common.schema_artifact import read_feature_schema
 from src.config.models import PipelineConfig
@@ -51,7 +53,7 @@ class RunConfigError(RuntimeError):
     """A run's logged config is missing or no longer validates."""
 
 
-class ModelDependencyError(RuntimeError):
+class ModelDependencyError(ConfigError, RuntimeError):
     """The model needs an optional extra that is not installed."""
 
 
@@ -150,13 +152,16 @@ def load_run_config(run_id: str) -> PipelineConfig:
     Raises:
         RunConfigError: If the artifact is missing or no longer validates
             against the current config schema (retrain the model).
+        TrackingUnavailableError: If MLflow could not be asked.
     """
     try:
         text = mlflow.artifacts.load_text(f"runs:/{run_id}/{LOGGED_CONFIG}")
-    except Exception as exc:  # noqa: BLE001 - any read failure means "no config"
-        raise RunConfigError(
-            f"run {run_id} has no readable {LOGGED_CONFIG}: {exc}"
-        ) from exc
+    except Exception as exc:  # noqa: BLE001 - classified: absent vs unavailable
+        if is_not_found(exc):
+            raise RunConfigError(
+                f"run {run_id} has no readable {LOGGED_CONFIG}: {exc}"
+            ) from exc
+        raise unavailable(exc, f"for the config of run {run_id}") from exc
     try:
         return PipelineConfig.model_validate(yaml.safe_load(text) or {})
     except ValidationError as exc:
@@ -174,7 +179,7 @@ def load_served_model(
     """Load a registered model (or a given run) with its provenance.
 
     Args:
-        cfg: Server config (``mlflow``, ``serving.model_alias``,
+        cfg: Server config (``mlflow``, ``mlflow.champion_alias``,
             ``serving.default_model_type``).
         model_type: Registered model (default ``serving.default_model_type``).
         run_id: Load this run instead of the alias (backfills, tests).
@@ -193,9 +198,10 @@ def load_served_model(
     version: str | None = None
     tags: dict[str, str] = {}
     if run_id is None:
-        info = mlflow.MlflowClient().get_model_version_by_alias(
-            name, cfg.serving.model_alias
-        )
+        alias = cfg.mlflow.champion_alias
+        info = alias_version(mlflow.MlflowClient(), name, alias)
+        if info is None:
+            raise ValueError(f"model {name} has no {alias!r} alias")
         version, run_id, tags = (
             str(info.version),
             str(info.run_id),

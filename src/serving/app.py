@@ -32,7 +32,6 @@ answers 503 with the extra to install and is not retried until
 """
 
 import logging
-import time
 from contextlib import asynccontextmanager
 
 import mlflow
@@ -40,6 +39,7 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException
 
 from src.common.logsetup import setup_logging
+from src.common.retry import retry_call
 from src.config import load_config
 from src.serving.forecast import (
     UnservableModelError,
@@ -82,6 +82,13 @@ SERVABLE = "servable"
 
 #: Snapshot builders ``/forecast`` tries, in order, when none is requested.
 _DEFAULT_INPUTS = ("live", "archive")
+
+#: Tries of one model load (the registry may still be starting) and the pause.
+_LOAD_ATTEMPTS = 5
+_LOAD_PAUSE_SECONDS = 2.0
+
+#: Load errors that another try cannot fix (recorded until ``/admin/reload``).
+_PERMANENT_LOAD_ERRORS = (RunConfigError, ModelDependencyError, ValueError)
 
 
 def predict_refusal(served: ServedModel) -> str | None:
@@ -154,46 +161,34 @@ def _load_model_type(model_type: str) -> None:
     if model_type in _served or model_type in _load_errors:
         return
 
-    max_attempts = 5
-    delay_seconds = 2
-    last_error: Exception | None = None
-
-    for attempt in range(1, max_attempts + 1):
-        try:
-            served = load_served_model(cfg, model_type)
-        except (RunConfigError, ModelDependencyError, ValueError) as exc:
-            _load_errors[model_type] = str(exc)
-            logger.error("Model %s cannot be served: %s", model_type, exc)
-            return
-        except Exception as exc:  # noqa: BLE001 - registry not reachable yet
-            last_error = exc
-            if attempt < max_attempts:
-                logger.warning(
-                    "Model load attempt %d/%d for %s failed: %s. Retrying in %ds...",
-                    attempt,
-                    max_attempts,
-                    model_type,
-                    exc,
-                    delay_seconds,
-                )
-                time.sleep(delay_seconds)
-            continue
-        _served[model_type] = served
-        logger.info(
-            "Model %s loaded (version %s, %s, /predict: %s, /forecast: %s)",
+    try:
+        served = retry_call(
+            lambda: load_served_model(cfg, model_type),
+            attempts=_LOAD_ATTEMPTS,
+            pause_seconds=_LOAD_PAUSE_SECONDS,
+            label=f"model load for {model_type}",
+            retry_on=lambda exc: not isinstance(exc, _PERMANENT_LOAD_ERRORS),
+        )
+    except _PERMANENT_LOAD_ERRORS as exc:
+        _load_errors[model_type] = str(exc)
+        logger.error("Model %s cannot be served: %s", model_type, exc)
+        return
+    except Exception as exc:  # noqa: BLE001 - registry unreachable; next request retries
+        logger.error(
+            "Could not load model %s after %d attempts: %s",
             model_type,
-            served.version,
-            served.strategy,
-            predict_refusal(served) or SERVABLE,
-            forecast_refusal(served) or SERVABLE,
+            _LOAD_ATTEMPTS,
+            exc,
         )
         return
-
-    logger.error(
-        "Could not load model %s after %d attempts: %s",
+    _served[model_type] = served
+    logger.info(
+        "Model %s loaded (version %s, %s, /predict: %s, /forecast: %s)",
         model_type,
-        max_attempts,
-        last_error,
+        served.version,
+        served.strategy,
+        predict_refusal(served) or SERVABLE,
+        forecast_refusal(served) or SERVABLE,
     )
 
 
@@ -222,10 +217,9 @@ async def lifespan(app: FastAPI):
 
     Other model types are lazy-loaded on first request.
     """
-    # Configure the *package* logger by explicit name (never `__name__` — the
-    # uvicorn runner may set it to "__main__"). Package scope so sibling module
-    # loggers (schemas, validation, forecast) inherit handlers and level.
-    setup_logging(cfg.logging, logger_name="src.serving")
+    # The whole ``src`` logger tree: every package this stage calls logs
+    # with the same handlers and level.
+    setup_logging(cfg.logging)
     logger.info(
         "Loading default model type %s from MLflow registry",
         cfg.serving.default_model_type,

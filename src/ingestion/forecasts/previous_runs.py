@@ -19,6 +19,7 @@ import pandas as pd
 
 from src.ingestion.weather.locations import validate_location
 from src.ingestion.weather.openmeteo import (
+    OpenMeteoError,
     get_json_with_retries,
     parse_hourly_response,
 )
@@ -50,7 +51,7 @@ def model_last_run(model: str) -> tuple[pd.Timestamp, pd.Timedelta]:
         ``(initialisation time UTC, update interval)``.
 
     Raises:
-        RuntimeError: If the metadata cannot be read.
+        OpenMeteoError: If the metadata cannot be read.
     """
     meta = get_json_with_retries(MODEL_META_URL.format(model=model), {}, model)
     try:
@@ -58,7 +59,9 @@ def model_last_run(model: str) -> tuple[pd.Timestamp, pd.Timedelta]:
         last = pd.Timestamp(seconds, unit="s", tz="UTC")
         interval = pd.Timedelta(seconds=int(meta["update_interval_seconds"]))
     except (KeyError, TypeError, ValueError) as exc:
-        raise RuntimeError(f"unreadable run metadata for {model}: {meta}") from exc
+        raise OpenMeteoError(
+            f"unreadable run metadata for {model}: {meta}", transient=False
+        ) from exc
     return last, interval
 
 
@@ -119,7 +122,7 @@ def download_previous_runs(
         variable (the suffix stripped); missing values stay NaN.
 
     Raises:
-        RuntimeError: If a request fails after retries or a field is missing.
+        OpenMeteoError: If a request fails after retries or a field is missing.
     """
     lat, lon = validate_location(location)
     fields = [previous_runs_field(v, lead_days) for v in variables]
