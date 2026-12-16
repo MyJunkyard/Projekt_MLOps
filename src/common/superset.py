@@ -42,6 +42,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, field_validator
 
+from src.common.atomic import write_text_atomic
 from src.common.hashing import (
     compute_params_hash,
     compute_sha256_file,
@@ -256,7 +257,7 @@ def write_manifest(paths: SupersetPaths, manifest: SupersetManifest) -> None:
         manifest: The manifest to persist.
     """
     paths.ensure_dir()
-    paths.manifest.write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
+    write_text_atomic(manifest.model_dump_json(indent=2), paths.manifest)
     logger.info(
         "Superset manifest written to %s (materialisation_hash=%s)",
         paths.manifest,

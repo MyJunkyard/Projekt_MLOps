@@ -153,3 +153,25 @@ class TestSetupLogging:
         )
         logger = setup_logging(logging_cfg, logger_name=name)
         assert logger.level == logging.DEBUG
+
+
+class TestStageLoggingScope:
+    """A stage configures the whole ``src`` tree, not only its own package."""
+
+    def test_other_packages_log_at_info(self, monkeypatch):
+        """Positive: train's calls into evaluation/monitoring keep their INFO."""
+        root = logging.getLogger("src")
+        monkeypatch.setattr(root, "level", root.level)
+        monkeypatch.setattr(root, "handlers", list(root.handlers))
+        setup_logging(LoggingConfig(level="INFO"))
+        for name in ("src.evaluation.analysis", "src.monitoring.main", "src.common"):
+            assert logging.getLogger(name).isEnabledFor(logging.INFO), name
+
+    def test_no_stage_configures_a_single_package(self, repo_root):
+        """Negative: ``logger_name=`` in a stage would drop other packages' INFO."""
+        offenders = [
+            path.relative_to(repo_root).as_posix()
+            for path in (repo_root / "src").rglob("*.py")
+            if "setup_logging(cfg.logging, logger_name=" in path.read_text("utf-8")
+        ]
+        assert offenders == []

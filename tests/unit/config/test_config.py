@@ -933,6 +933,32 @@ class TestMlflowPromotion:
             MlflowConfig(promotion={"dm_alfa": 0.05})
 
 
+class TestServingModelAlias:
+    """``serving.model_alias`` is deprecated; ``mlflow.champion_alias`` is the key."""
+
+    def test_logged_configs_with_the_key_still_validate(self):
+        """Positive: a run's logged config with the matching key is accepted."""
+        raw = {**_minimal_raw(), "serving": {"model_alias": "champion"}}
+        cfg = PipelineConfig.model_validate(raw)
+        assert cfg.mlflow.champion_alias == "champion"
+        assert not hasattr(cfg.serving, "model_alias")
+
+    def test_matching_a_custom_champion_alias(self):
+        """Positive: equal to a renamed champion alias is accepted."""
+        raw = {
+            **_minimal_raw(),
+            "mlflow": {"champion_alias": "prod"},
+            "serving": {"model_alias": "prod"},
+        }
+        assert PipelineConfig.model_validate(raw).mlflow.champion_alias == "prod"
+
+    def test_a_different_alias_is_rejected(self):
+        """Negative: readers and writers can never point at different aliases."""
+        raw = {**_minimal_raw(), "serving": {"model_alias": "staging"}}
+        with pytest.raises(ValidationError, match="must equal mlflow.champion_alias"):
+            PipelineConfig.model_validate(raw)
+
+
 class TestMonitoringConfig:
     """``monitoring`` — the drift check."""
 

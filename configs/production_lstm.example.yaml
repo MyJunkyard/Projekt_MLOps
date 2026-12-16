@@ -329,7 +329,6 @@ mlflow:
 serving:
   port: 8000
   default_model_type: xgboost   # eager-loaded at API startup; others load on first request
-  model_alias: champion         # registry alias to load
   torch_threads: 2              # CPU threads of a served sequence model (lstm, tft)
   validation:
     max_rows: 1000

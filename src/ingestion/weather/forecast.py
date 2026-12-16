@@ -58,7 +58,7 @@ def download_weather_forecast(
     Raises:
         ValueError: If ``past_days`` or ``forecast_days`` is out of range, or
             the location is unknown.
-        RuntimeError: If the request fails after retries or the response
+        OpenMeteoError: If the request fails after retries or the response
             lacks a requested variable.
     """
     if not 1 <= past_days <= MAX_WEATHER_PAST_DAYS:

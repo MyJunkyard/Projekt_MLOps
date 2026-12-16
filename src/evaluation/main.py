@@ -211,9 +211,9 @@ def main(run_id: str | None = None, challenger: bool = False) -> None:
         ValueError: If ``challenger`` is set and the alias cannot be resolved.
     """
     cfg = load_config()
-    # Package-scope logger by explicit name (never `__name__`: under
-    # `python -m` it is "__main__" and would bypass the configured handlers).
-    setup_logging(cfg.logging, logger_name="src.evaluation")
+    # The whole ``src`` logger tree: every package this stage calls logs
+    # with the same handlers and level.
+    setup_logging(cfg.logging)
     reports_dir = Path("reports")
 
     logger.info("Stage: evaluation")
@@ -229,10 +229,14 @@ def main(run_id: str | None = None, challenger: bool = False) -> None:
     target_run = (
         run_id if run_id is not None else get_model_run_id(cfg, cfg.model.model_type)
     )
-    logger.info(
-        "Resolving feature columns for run %s",
-        target_run if target_run is not None else "champion (alias)",
-    )
+    if target_run is None:
+        alias = cfg.mlflow.champion_alias
+        logger.error("no '%s' alias on model %s", alias, cfg.model.model_type)
+        raise ValueError(
+            f"Model {cfg.model.model_type!r} has no {alias!r} alias — train "
+            "(and promote) a model first, or pass --run-id."
+        )
+    logger.info("Resolving feature columns for run %s", target_run)
     feature_cols, _ = resolve_evaluate_columns(cfg, schema, run_id=target_run)
     strategy, horizon = get_run_temporal(cfg, target_run)
     # The run's own split (logged at train time), not a re-resolved one: a
@@ -306,25 +310,22 @@ def main(run_id: str | None = None, challenger: bool = False) -> None:
     )
 
     # Log metrics and artifacts to MLflow, attached to the scored run (the
-    # champion alias's run by default, or the explicit RUN_ID). Logging
-    # outside an active run would silently create an orphan anonymous run.
+    # champion alias's run by default, or the explicit RUN_ID). Logging is
+    # what evaluate is for: a failure fails the command, so a scheduler
+    # retries it instead of reporting a success with nothing logged.
+    artifact_paths = list(result.artifact_paths)
+    logged_metrics = dict(metrics)
+    if diagnostics is not None:
+        artifact_paths.extend(diagnostics.artifact_paths)
+        logged_metrics.update(diagnostics.metrics)
+    # Attach the test-split predictions as a parquet artifact.
+    pred_path = log_predictions(predictions, artifact_name="predictions_test.parquet")
     try:
-        artifact_paths = list(result.artifact_paths)
-        logged_metrics = dict(metrics)
-        if diagnostics is not None:
-            artifact_paths.extend(diagnostics.artifact_paths)
-            logged_metrics.update(diagnostics.metrics)
-        # Attach the test-split predictions as a parquet artifact.
-        pred_path = log_predictions(
-            predictions, artifact_name="predictions_test.parquet"
-        )
-        artifact_paths.append(pred_path)
         log_evaluation_results(
-            cfg, logged_metrics, artifact_paths, run_id=target_run
+            cfg, logged_metrics, [*artifact_paths, pred_path], run_id=target_run
         )
+    finally:
         shutil.rmtree(Path(pred_path).parent, ignore_errors=True)
-    except Exception as e:
-        logger.warning("Could not log results to MLflow: %s", e)
 
     logger.info("Evaluation complete")
 

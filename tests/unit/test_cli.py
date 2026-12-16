@@ -5,7 +5,14 @@ from unittest.mock import patch
 import pytest
 
 from src import cli
+from src.common.errors import DataUnavailableError, SyntheticDataRefusedError
 from src.config.loader import CONFIG_ENV_VAR
+from src.ingestion.entsoe import (
+    ApiKeyConfigError,
+    InvalidBiddingZoneError,
+    MissingApiKeyError,
+)
+from src.serving.inputs import MissingInputsError
 
 
 class TestGlobalConfigFlag:
@@ -178,7 +185,7 @@ class TestForecastCommand:
 
     def test_missing_inputs_exit_with_code_3(self):
         """Negative: incomplete inputs -> retryable exit code."""
-        error = cli.MissingInputsError({"load_mw": "7 h behind"})
+        error = MissingInputsError({"load_mw": "7 h behind"})
         with patch.object(cli, "forecast_main", side_effect=error):
             with pytest.raises(SystemExit) as exit_info:
                 cli.main(["forecast"])
@@ -228,7 +235,7 @@ class TestConfigExitCode:
 
     def test_missing_api_key_exits_with_code_5(self, capsys):
         """Negative: no ENTSO-E key -> configuration exit code."""
-        error = cli.MissingApiKeyError("no key")
+        error = MissingApiKeyError("no key")
         with patch.object(cli, "forecast_main", side_effect=error):
             with pytest.raises(SystemExit) as exit_info:
                 cli.main(["forecast"])
@@ -240,8 +247,8 @@ class TestConfigExitCode:
 
         def ingest(full_refresh):
             try:
-                raise cli.MissingApiKeyError("no key")
-            except cli.MissingApiKeyError as exc:
+                raise MissingApiKeyError("no key")
+            except MissingApiKeyError as exc:
                 raise RuntimeError("ENTSO-E download unavailable") from exc
 
         with patch.object(cli, "ingest_main", side_effect=ingest):
@@ -252,8 +259,8 @@ class TestConfigExitCode:
     @pytest.mark.parametrize(
         "error",
         [
-            cli.ApiKeyConfigError("Unable to read ENTSOE secret file: /x"),
-            cli.InvalidBiddingZoneError("PSE"),
+            ApiKeyConfigError("Unable to read ENTSOE secret file: /x"),
+            InvalidBiddingZoneError("PSE"),
         ],
     )
     def test_key_setup_and_zone_errors_exit_with_code_5(self, error):
@@ -281,6 +288,55 @@ class TestConfigExitCode:
         exc = RuntimeError("loop")
         exc.__context__ = exc
         assert not cli.is_config_error(exc)
+
+    def test_refused_synthetic_data_exits_with_code_5(self):
+        """Negative: synthetic data not allowed by the config -> code 5."""
+        error = SyntheticDataRefusedError("Price cache is SYNTHETIC")
+        with patch.object(cli, "ingest_main", side_effect=error):
+            with pytest.raises(SystemExit) as exit_info:
+                cli.main(["ingest"])
+        assert exit_info.value.code == cli.CONFIG_EXIT_CODE
+
+
+class TestDataUnavailableExitCode:
+    """Data that does not exist yet exits with code 3 (retry later)."""
+
+    def test_any_command_maps_data_unavailable_to_code_3(self, capsys):
+        """Negative: not only forecast — any stage's missing data -> code 3."""
+        error = DataUnavailableError("prices of D-1 not published yet")
+        with patch.dict(cli.COMMANDS, {"train": _raise(error)}):
+            with pytest.raises(SystemExit) as exit_info:
+                cli.main(["train"])
+        assert exit_info.value.code == cli.FORECAST_INPUTS_EXIT_CODE
+        assert "not published yet" in capsys.readouterr().err
+
+    def test_wrapped_data_unavailable_is_found_in_the_chain(self):
+        """Negative: a wrapped DataUnavailableError still maps to code 3."""
+
+        def forecast(**_):
+            try:
+                raise MissingInputsError({"load_mw": "7 h behind"})
+            except MissingInputsError as exc:
+                raise RuntimeError("forecast failed") from exc
+
+        with patch.object(cli, "forecast_main", side_effect=forecast):
+            with pytest.raises(SystemExit) as exit_info:
+                cli.main(["forecast"])
+        assert exit_info.value.code == cli.FORECAST_INPUTS_EXIT_CODE
+
+    def test_config_error_wins_over_data_unavailable(self):
+        """Edge: a config error in the chain is never retried."""
+
+        def ingest(full_refresh):
+            try:
+                raise MissingApiKeyError("no key")
+            except MissingApiKeyError as exc:
+                raise DataUnavailableError("no prices") from exc
+
+        with patch.object(cli, "ingest_main", side_effect=ingest):
+            with pytest.raises(SystemExit) as exit_info:
+                cli.main(["ingest"])
+        assert exit_info.value.code == cli.CONFIG_EXIT_CODE
 
 
 def _raise(exc: Exception):

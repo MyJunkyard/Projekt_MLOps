@@ -77,8 +77,8 @@ _saved_env: dict[str, str] = {}
 def pytest_configure(config: pytest.Config) -> None:
     """Remove the pipeline env vars before collection.
 
-    Some modules read config at import (``src.serving.app``), which happens
-    during collection, before any fixture runs.
+    Collection imports every module under test, before any fixture runs; a
+    module that read an env var at import would see the developer's shell.
     """
     for name in _PIPELINE_ENV_VARS:
         if name in os.environ:

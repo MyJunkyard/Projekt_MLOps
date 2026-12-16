@@ -105,7 +105,14 @@ select = [
     "I",   # isort
     "B",   # flake8-bugbear
     "C4",  # flake8-comprehensions
+    "BLE", # flake8-blind-except: every `except Exception` says why
+    "T20", # flake8-print: src logs, it does not print
 ]
+
+[tool.ruff.lint.per-file-ignores]
+# Scripts and tests are command-line tools / test code: printing is their output.
+"scripts/*" = ["T20"]
+"tests/*" = ["T20"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["src"]
@@ -114,7 +121,7 @@ known-first-party = ["src"]
 # Mypy — static type checking
 # =============================================================================
 [tool.mypy]
-files = ["src"]
+files = ["src", "scripts"]
 ignore_missing_imports = true
 disallow_untyped_defs = false
 

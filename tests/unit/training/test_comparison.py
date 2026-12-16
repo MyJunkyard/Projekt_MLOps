@@ -10,7 +10,10 @@ from unittest import mock
 import numpy as np
 import pandas as pd
 import pytest
+from mlflow.exceptions import MlflowException
+from mlflow.protos.databricks_pb2 import RESOURCE_DOES_NOT_EXIST
 
+from src.common.errors import TrackingUnavailableError
 from src.config.models import PipelineConfig
 from src.training.comparison import (
     DMRow,
@@ -129,10 +132,24 @@ def _make_cfg(tmp_path) -> PipelineConfig:
 class TestLoadPredictionsMissingArtifact:
     @mock.patch("src.training.comparison.mlflow.artifacts.download_artifacts")
     def test_missing_artifact_raises_actionable(self, mock_download, tmp_path):
-        mock_download.side_effect = Exception("artifact not found")
+        """Negative: an absent artifact names the command that logs it."""
+        mock_download.side_effect = MlflowException(
+            "Failed to download artifacts", error_code=RESOURCE_DOES_NOT_EXIST
+        )
         cfg = _make_cfg(tmp_path)
         with pytest.raises(ValueError, match="Missing predictions artifact"):
             load_predictions(cfg, "run-123", "val")
+
+    @mock.patch("src.training.comparison.mlflow.artifacts.download_artifacts")
+    def test_unreachable_server_is_not_a_missing_artifact(
+        self, mock_download, tmp_path
+    ):
+        """Negative: an outage never reads as "run evaluate first"."""
+        mock_download.side_effect = MlflowException("API request failed")
+        cfg = _make_cfg(tmp_path)
+        with pytest.raises(TrackingUnavailableError) as raised:
+            load_predictions(cfg, "run-123", "val")
+        assert raised.value.transient
 
     @mock.patch("src.training.comparison.mlflow.artifacts.download_artifacts")
     def test_missing_columns_raises(self, mock_download, tmp_path):

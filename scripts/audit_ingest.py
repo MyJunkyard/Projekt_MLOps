@@ -47,9 +47,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.config import load_config  # noqa: E402
 from src.config.models import PipelineConfig  # noqa: E402
 from src.ingestion.entsoe import (  # noqa: E402
-    _require_api_key,
     entsoe_client,
     redact_api_key,
+    require_api_key,
 )
 from src.ingestion.forecasts.previous_runs import PREVIOUS_RUNS_URL  # noqa: E402
 from src.ingestion.weather.locations import validate_location  # noqa: E402
@@ -343,15 +343,15 @@ def weather_rows(cfg: PipelineConfig, days: Sequence[str]) -> list[dict]:
             )
             hourly = payload["hourly"]
             index = pd.to_datetime(hourly["time"], utc=True)
-            for variable, field in zip(leaf.variables, fields, strict=True):
+            for forecast_variable, field in zip(leaf.variables, fields, strict=True):
                 fresh = pd.Series(
                     pd.to_numeric(pd.Series(hourly[field]), errors="coerce").to_numpy(),
                     index=index,
                 )
                 rows.append(
                     _compare(
-                        day, f"forecast:{location}__{variable}", "previous_runs_cache",
-                        fresh, cached.get(variable),
+                        day, f"forecast:{location}__{forecast_variable}",
+                        "previous_runs_cache", fresh, cached.get(forecast_variable),
                     )
                 )  # fmt: skip
     return rows
@@ -403,7 +403,7 @@ def _compare(
 
 def audit(cfg: PipelineConfig, days: Sequence[str], weather: bool) -> pd.DataFrame:
     """Run every check; one row per day × series × stored path."""
-    client = entsoe_client(_require_api_key())
+    client = entsoe_client(require_api_key())
     neighbours = list(cfg.features.external.cross_border.neighbours)
     paths = stored_paths(cfg)
     rows: list[dict] = []

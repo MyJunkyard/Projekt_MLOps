@@ -72,13 +72,9 @@ def main(full_refresh: bool = False) -> None:
             overlap).
     """
     cfg = load_config()
-    # Configure the *package* logger by explicit name (never `__name__` —
-    # under `python -m` that resolves to "__main__" and would bypass the
-    # configured handlers; see MODULE_LOGGER_NAME above). Package scope so
-    # every sibling module logger (entsoe, validation, manifest, ...)
-    # inherits the handlers and level; leaf-scope would leave them
-    # unconfigured (effective WARNING, INFO logs silently dropped).
-    setup_logging(cfg.logging, logger_name="src.ingestion")
+    # The whole ``src`` logger tree: every package this stage calls logs
+    # with the same handlers and level.
+    setup_logging(cfg.logging)
     raw_path = cfg.data.raw_path
     # Raw data is always stored at the native hourly grid; aggregation to
     # temporal.resolution (daily/weekly) happens only in featurise step 0.

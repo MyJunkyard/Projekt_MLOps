@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.common.errors import SyntheticDataRefusedError
 from src.config.models import EntsoeConfig, ExternalCrossBorderConfig, flow_column
 from src.ingestion.cache import (
     DEFAULT_REFRESH,
@@ -46,11 +47,11 @@ from src.ingestion.entsoe import (
     EntsoeClient,
     InvalidBiddingZoneError,
     MissingApiKeyError,
-    _require_api_key,
     _resolve_area_tz,
     _resolve_bidding_zone,
     query_bounds_for,
     query_in_year_chunks,
+    require_api_key,
 )
 from src.ingestion.entsoe_frames import complete_hour_means
 from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC
@@ -123,7 +124,7 @@ def download_flow_direction(
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
     origin = _resolve_bidding_zone(origin)
     target = _resolve_bidding_zone(target)
-    client = EntsoeClient(api_key=_require_api_key(), timeout=REQUEST_TIMEOUT_SECONDS)
+    client = EntsoeClient(api_key=require_api_key(), timeout=REQUEST_TIMEOUT_SECONDS)
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = query_bounds_for(entsoe, start, end, area_tz)
     return query_in_year_chunks(
@@ -168,7 +169,7 @@ def download_cross_border_flows(
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
     for zone in neighbours:
         _resolve_bidding_zone(zone)
-    client = EntsoeClient(api_key=_require_api_key(), timeout=REQUEST_TIMEOUT_SECONDS)
+    client = EntsoeClient(api_key=require_api_key(), timeout=REQUEST_TIMEOUT_SECONDS)
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = query_bounds_for(entsoe, start, end, area_tz)
     logger.info(
@@ -285,7 +286,7 @@ def ingest_cross_border_flows(
 
     Raises:
         InvalidBiddingZoneError: On a bad bidding zone or neighbour code.
-        RuntimeError: If no API key is configured and synthetic data is not
+        SyntheticDataRefusedError: If no API key is configured and synthetic data is not
             allowed, or a synthetic cache exists while it is not allowed.
         ValueError: If a query fails or a neighbour has no data.
     """
@@ -305,7 +306,7 @@ def ingest_cross_border_flows(
     )
     if entry is not None and plan.is_hit:
         if entry.get("source") == SOURCE_SYNTHETIC and not entsoe.allow_synthetic:
-            raise RuntimeError(
+            raise SyntheticDataRefusedError(
                 "Cross-border flow cache is SYNTHETIC — refusing to build "
                 "training/evaluation features from it. Re-run "
                 "`python -m src ingest` with network access, or set "
@@ -334,7 +335,7 @@ def ingest_cross_border_flows(
         raise
     except MissingApiKeyError as exc:
         if not entsoe.allow_synthetic:
-            raise RuntimeError(
+            raise SyntheticDataRefusedError(
                 "ENTSO-E cross-border flow download unavailable and "
                 "data.entsoe.allow_synthetic is false — provide "
                 "ENTSOE_API_KEY (local) or ENTSOE_API_TOKEN_FILE (Docker) "

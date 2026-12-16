@@ -16,8 +16,8 @@ Design notes:
   are required (``data.target_col``, ``model.type``, and ``data.train_end``
   / ``data.val_end`` under a fixed split); everything else defaults to its
   effective value
-  (e.g. a missing ``mlflow.promote_to_production`` means "promotion
-  enabled").
+  (e.g. a missing ``mlflow.promote_to_production`` means "only the
+  promotion gate moves the champion").
 - **Dates are ``datetime.date``.** Pydantic parses the YAML strings once
   at load time; ``pd.Timestamp(d, tz="UTC")`` and entsoe-py both accept
   ``date`` objects directly.
@@ -1228,8 +1228,8 @@ class MlflowConfig(_Strict):
 
     Every newly registered non-baseline version gets ``challenger_alias``.
     ``promote_to_production: true`` also moves ``champion_alias`` at train
-    time (the research setup); with ``false`` only ``python -m src promote``
-    moves it, through the ``promotion`` gate.
+    time (the research setup); with ``false`` (the default, fail-safe) only
+    ``python -m src promote`` moves it, through the ``promotion`` gate.
     """
 
     tracking_uri: str = "http://localhost:5000"
@@ -1237,7 +1237,7 @@ class MlflowConfig(_Strict):
     supported_model_types: list[str] = ["xgboost"]
     champion_alias: str = "champion"
     challenger_alias: str = "challenger"
-    promote_to_production: bool = True
+    promote_to_production: bool = False
     promotion: PromotionConfig = PromotionConfig()
     run_tags: dict[str, str] = {}
 
@@ -1356,12 +1356,11 @@ class ServingConfig(_Strict):
     """``serving`` — HTTP API settings and request-validation policy.
 
     ``torch_threads`` is the CPU thread count of a served sequence model
-    (process-wide in torch).
+    (process-wide in torch). The served alias is ``mlflow.champion_alias``.
     """
 
     port: PositiveInt = 8000
     default_model_type: str = "xgboost"
-    model_alias: str = "champion"
     torch_threads: Annotated[int, Field(ge=1, le=64)] = 2
     validation: ServingValidationConfig = ServingValidationConfig()
     forecast: ServingForecastConfig = ServingForecastConfig()
@@ -1413,6 +1412,43 @@ class PipelineConfig(_Strict):
     serving: ServingConfig = ServingConfig()
     monitoring: MonitoringConfig = MonitoringConfig()
     logging: LoggingConfig = LoggingConfig()
+
+    @model_validator(mode="before")
+    @classmethod
+    def _drop_serving_model_alias(cls, data: Any) -> Any:
+        """Accept the deprecated ``serving.model_alias`` and drop it.
+
+        Every alias reader uses ``mlflow.champion_alias``. Configs logged with
+        older runs still carry ``serving.model_alias``; it is accepted only
+        when it names the same alias, so a run's logged config keeps
+        validating and no reader can be pointed at a different alias.
+
+        TODO: Stage 5 - reject the key once no registered model's logged
+        config carries it.
+
+        Raises:
+            ValueError: If ``serving.model_alias`` differs from
+                ``mlflow.champion_alias``.
+        """
+        if not isinstance(data, dict):
+            return data
+        serving = data.get("serving")
+        if not isinstance(serving, dict) or "model_alias" not in serving:
+            return data
+        mlflow_section = data.get("mlflow")
+        champion = (
+            mlflow_section.get("champion_alias", "champion")
+            if isinstance(mlflow_section, dict)
+            else "champion"
+        )
+        if serving["model_alias"] != champion:
+            raise ValueError(
+                f"serving.model_alias ({serving['model_alias']!r}) is deprecated "
+                f"and must equal mlflow.champion_alias ({champion!r}): every "
+                "reader uses mlflow.champion_alias — remove serving.model_alias"
+            )
+        serving = {key: value for key, value in serving.items() if key != "model_alias"}
+        return {**data, "serving": serving}
 
     @model_validator(mode="after")
     def _load_weighted_needs_load(self) -> "PipelineConfig":

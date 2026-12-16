@@ -40,6 +40,12 @@ from requests import ConnectionError as RequestsConnectionError
 from requests import HTTPError, RequestException, Timeout
 
 from src.common.clock import market_tz
+from src.common.errors import (
+    ConfigError,
+    ExternalServiceError,
+    SyntheticDataRefusedError,
+)
+from src.common.retry import retry_call
 from src.config.models import LOAD_COLUMN, EntsoeConfig, ExternalGenerationConfig
 from src.ingestion.cache import (
     DEFAULT_REFRESH,
@@ -104,24 +110,24 @@ _PRICES_KEY = "prices"
 PRICE_COLUMN = "price_eur_mwh"
 
 
-class InvalidBiddingZoneError(ValueError):
+class InvalidBiddingZoneError(ConfigError, ValueError):
     """Configured ``data.entsoe.bidding_zone`` is not a valid ENTSO-E Area.
 
-    Subclasses ``ValueError`` so generic ``except ValueError`` fallback
-    paths match it, while letting callers distinguish a config error
+    A :class:`~src.common.errors.ConfigError`; also a ``ValueError`` so
+    generic ``except ValueError`` paths match it, while callers can tell it
     (must never fall back to synthetic data) from a missing API key via
     ``except InvalidBiddingZoneError`` before the generic handler.
     """
 
 
-class MissingApiKeyError(ValueError):
+class MissingApiKeyError(ConfigError, ValueError):
     """No usable ENTSO-E API key found for the current runtime.
 
-    Subclasses ``ValueError`` so generic ``except ValueError`` handlers
-    match it, while letting callers trigger the synthetic-data
-    fallback *only* for this cause. Query/network failures raise plain
-    ``ValueError`` and must never fall back to synthetic data — silently
-    fabricating training data on a transient outage would poison runs.
+    A :class:`~src.common.errors.ConfigError` (also a ``ValueError``) that
+    lets callers trigger the synthetic-data fallback *only* for this cause.
+    Query/network failures raise :class:`EntsoeRequestError` and must never
+    fall back to synthetic data — silently fabricating training data on a
+    transient outage would poison runs.
 
     Single key source per runtime (no dual lookup): Docker Compose sets
     ``ENTSOE_API_TOKEN_FILE`` and the key is read from that secret file;
@@ -131,12 +137,20 @@ class MissingApiKeyError(ValueError):
     """
 
 
-class ApiKeyConfigError(ValueError):
+class ApiKeyConfigError(ConfigError, ValueError):
     """The ENTSO-E key sources are misconfigured.
 
     Both ``ENTSOE_API_KEY`` and ``ENTSOE_API_TOKEN_FILE`` are set, or the
     secret file cannot be read. Unlike :class:`MissingApiKeyError` it never
     triggers the synthetic-data fallback: a broken secret mount must fail.
+    """
+
+
+class EntsoeRequestError(ExternalServiceError, ValueError):
+    """An ENTSO-E request failed (network error or an HTTP error answer).
+
+    ``transient`` is true for network errors and 5xx answers. The message
+    never contains the API key.
     """
 
 
@@ -295,7 +309,9 @@ def redact_api_key(text: str) -> str:
     return _TOKEN_IN_URL.sub(r"\g<1>***", text)
 
 
-def _request_failed(label: str, area: str, exc: RequestException) -> ValueError:
+def _request_failed(
+    label: str, area: str, exc: RequestException
+) -> EntsoeRequestError:
     """A token-free query error for an HTTP/network failure.
 
     Raise it ``from None``: chaining the original exception would put the
@@ -306,7 +322,7 @@ def _request_failed(label: str, area: str, exc: RequestException) -> ValueError:
         f"({type(exc).__name__}): {redact_api_key(str(exc))}"
     )
     logger.error(message)
-    return ValueError(message)
+    return EntsoeRequestError(message, transient=_is_transient(exc))
 
 
 def _is_transient(exc: RequestException) -> bool:
@@ -335,26 +351,18 @@ def _query_with_retries(
         RequestException: The last error, after :data:`CHUNK_ATTEMPTS` tries
             or at once for a non-transient one.
     """
-    for attempt in range(1, CHUNK_ATTEMPTS + 1):
-        try:
-            return query(start, end)
-        except RequestException as exc:
-            if attempt == CHUNK_ATTEMPTS or not _is_transient(exc):
-                raise
-            logger.warning(
-                "ENTSO-E %s %s attempt %d/%d failed (%s); retrying in %.0f s",
-                label,
-                area,
-                attempt,
-                CHUNK_ATTEMPTS,
-                redact_api_key(str(exc)),
-                CHUNK_RETRY_PAUSE_SECONDS,
-            )
-            _sleep(CHUNK_RETRY_PAUSE_SECONDS)
-    raise AssertionError("unreachable")  # pragma: no cover
+    return retry_call(
+        lambda: query(start, end),
+        attempts=CHUNK_ATTEMPTS,
+        pause_seconds=CHUNK_RETRY_PAUSE_SECONDS,
+        label=f"ENTSO-E {label} {area}",
+        retry_on=lambda exc: isinstance(exc, RequestException) and _is_transient(exc),
+        describe=lambda exc: redact_api_key(str(exc)),
+        sleep=_sleep,
+    )
 
 
-def _require_api_key() -> str:
+def require_api_key() -> str:
     """The ENTSO-E API key, or :class:`MissingApiKeyError` when none is set.
 
     Raises:
@@ -681,7 +689,7 @@ def download_entsoe_data(
             ``ValueError`` and must propagate.
     """
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-    client = entsoe_client(_require_api_key())
+    client = entsoe_client(require_api_key())
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = query_bounds_for(entsoe, start, end, area_tz)
 
@@ -774,7 +782,7 @@ def ingest_prices(
     Raises:
         InvalidBiddingZoneError: If ``bidding_zone`` is not a known ENTSO-E
             Area code (config error; never falls back).
-        RuntimeError: If no API key is configured and synthetic data is not
+        SyntheticDataRefusedError: If no API key is configured and synthetic data is not
             allowed, or a synthetic cache exists while it is not allowed.
         ValueError: If a query fails (never falls back to synthetic data).
     """
@@ -793,7 +801,7 @@ def ingest_prices(
     )
     if entry is not None and plan.is_hit:
         if entry.get("source") == SOURCE_SYNTHETIC and not entsoe.allow_synthetic:
-            raise RuntimeError(
+            raise SyntheticDataRefusedError(
                 "Price cache is SYNTHETIC — refusing to build training data "
                 "from it. Re-run `python -m src ingest` with an API key, or "
                 "set data.entsoe.allow_synthetic: true explicitly."
@@ -824,7 +832,7 @@ def ingest_prices(
         # data when explicitly opted in. Query/network failures (plain
         # ValueError) propagate — they must never fabricate training data.
         if not entsoe.allow_synthetic:
-            raise RuntimeError(
+            raise SyntheticDataRefusedError(
                 "ENTSO-E download unavailable (missing ENTSOE_API_KEY locally "
                 "or ENTSOE_API_TOKEN_FILE in Docker). "
                 "Provide the key for real data, or set "
@@ -893,7 +901,7 @@ def download_generation_psr(
         ValueError: If a query fails.
     """
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-    api_key = _require_api_key()
+    api_key = require_api_key()
     # Query bounds in the area tz (see download_entsoe_data): entsoe-py
     # truncates in area tz internally; chunks come back normalized to UTC.
     area_tz = _resolve_area_tz(bidding_zone)
@@ -939,7 +947,7 @@ def download_load_forecast(
         ValueError: If the query fails or returns no data.
     """
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-    api_key = _require_api_key()
+    api_key = require_api_key()
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = _entsoe_query_bounds(start, end, area_tz)
     client = entsoe_client(api_key)
@@ -988,7 +996,7 @@ def download_wind_solar_forecast(
         ValueError: If the query fails or returns no data.
     """
     bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-    api_key = _require_api_key()
+    api_key = require_api_key()
     area_tz = _resolve_area_tz(bidding_zone)
     start, end = _entsoe_query_bounds(start, end, area_tz)
     client = entsoe_client(api_key)
@@ -1105,10 +1113,10 @@ def ingest_generation_mix(
             a bad zone is a config error, not a missing credential.
         MissingApiKeyError: If no key is configured (caller falls back to
             synthetic generation for all-synthetic runs, gated by
-            ``data.entsoe.allow_synthetic``). Query failures raise plain
-            ``ValueError`` and must propagate.
-        RuntimeError: If the download fails for any other reason, or a
-            synthetic cache entry exists while
+            ``data.entsoe.allow_synthetic``). Query failures raise
+            ``EntsoeRequestError`` and must propagate.
+        SyntheticDataRefusedError: If no key is configured while synthetic
+            data is not allowed, or a synthetic cache entry exists while
             ``data.entsoe.allow_synthetic`` is false.
     """
     zone = _resolve_bidding_zone(entsoe.bidding_zone)
@@ -1130,7 +1138,7 @@ def ingest_generation_mix(
             logger.error(
                 "Generation cache is SYNTHETIC but data.entsoe.allow_synthetic is false"
             )
-            raise RuntimeError(
+            raise SyntheticDataRefusedError(
                 "Generation cache is SYNTHETIC — refusing to build "
                 "training/evaluation features from it. Re-run "
                 "`python -m src ingest` with network access, or set "
@@ -1179,7 +1187,7 @@ def ingest_generation_mix(
         # ValueError) propagate — they must never fabricate training data.
         if not entsoe.allow_synthetic:
             logger.error("ENTSO-E generation download unavailable: %s", exc)
-            raise RuntimeError(
+            raise SyntheticDataRefusedError(
                 "ENTSO-E generation download unavailable and "
                 "data.entsoe.allow_synthetic is false — provide "
                 "ENTSOE_API_KEY (local) or ENTSOE_API_TOKEN_FILE (Docker) "

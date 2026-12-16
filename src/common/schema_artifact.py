@@ -17,6 +17,7 @@ import mlflow
 import requests
 from mlflow.exceptions import MlflowException
 
+from src.common.retry import retry_call
 from src.common.schema import FeatureSchema
 
 MODULE_LOGGER_NAME = "src.common.schema_artifact"
@@ -120,32 +121,33 @@ def _download_with_retry(run_id: str, artifact_path: str) -> str:
         SchemaConnectionError: Still failing after ``MAX_DOWNLOAD_ATTEMPTS``.
         Exception: Any unclassified error, unchanged (no retry).
     """
-    for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS + 1):
-        logger.debug(
-            "attempt %d/%d: downloading %s for run %s",
-            attempt, MAX_DOWNLOAD_ATTEMPTS, artifact_path, run_id,
-        )
+
+    def download() -> str:
+        logger.debug("downloading %s for run %s", artifact_path, run_id)
         try:
             return mlflow.MlflowClient().download_artifacts(run_id, artifact_path)
         except Exception as exc:  # noqa: BLE001 - classified below
             typed = _classify_download_error(exc)
             if typed is None:
                 raise
-            if isinstance(typed, SchemaNotFoundError):
-                raise typed from exc
-            if attempt == MAX_DOWNLOAD_ATTEMPTS:
-                logger.error(
-                    "mlflow still failing for run %s after %d attempts: %s",
-                    run_id, MAX_DOWNLOAD_ATTEMPTS, exc,
-                )
-                raise typed from exc
-            delay = BACKOFF_SECONDS * attempt
-            logger.warning(
-                "mlflow download failed (attempt %d/%d): %s; retrying in %.0fs",
-                attempt, MAX_DOWNLOAD_ATTEMPTS, exc, delay,
-            )
-            _sleep(delay)
-    raise AssertionError("unreachable")  # pragma: no cover
+            raise typed from exc
+
+    try:
+        return retry_call(
+            download,
+            attempts=MAX_DOWNLOAD_ATTEMPTS,
+            pause_seconds=BACKOFF_SECONDS,
+            backoff=2.0,
+            label=f"mlflow download of {artifact_path} for run {run_id}",
+            retry_on=lambda exc: isinstance(exc, SchemaConnectionError),
+            sleep=_sleep,
+        )
+    except SchemaConnectionError as exc:
+        logger.error(
+            "mlflow still failing for run %s after %d attempts: %s",
+            run_id, MAX_DOWNLOAD_ATTEMPTS, exc,
+        )
+        raise
 
 
 def _parse_schema(path: str | Path, run_id: str | None) -> FeatureSchema:

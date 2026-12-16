@@ -215,7 +215,7 @@ class TestRunFetch:
             _stub_group("ok", KIND_ACTUAL, self._frame([1.0, 2.0])),
         ]
         summary = run_fetch(
-            sample_config, store, groups, clock=_clock(), retry_pause_seconds=0
+            sample_config, store, groups, clock=_clock()
         )
         assert summary.failed
         log = store.read_fetch_log().set_index("group")
@@ -232,7 +232,7 @@ class TestRunFetch:
             _stub_group("w", KIND_FORECAST, self._frame([5.0])),
         ]
         summary = run_fetch(
-            sample_config, store, groups, clock=_clock(), retry_pause_seconds=0
+            sample_config, store, groups, clock=_clock()
         )
         assert not summary.failed
         times = store.read().groupby("kind")["knowledge_time"].first()
@@ -253,7 +253,6 @@ class TestRunFetch:
             store,
             [_stub_group("a", KIND_ACTUAL, self._frame([1.0, 2.0]))],
             clock=_clock(NOW + pd.Timedelta(minutes=15)),
-            retry_pause_seconds=0,
         )
         assert summary.log["rows_written"].tolist() == [1]
 
@@ -280,7 +279,7 @@ class TestMissingApiKey:
         ]
         with pytest.raises(error):
             run_fetch(
-                sample_config, store, groups, clock=_clock(), retry_pause_seconds=0
+                sample_config, store, groups, clock=_clock()
             )
         assert calls == [1]
         log = store.read_fetch_log().set_index("group")
@@ -301,15 +300,15 @@ class _Flaky:
         return self.frame
 
 
-class TestRetry:
-    """A transient ENTSO-E error is retried once."""
+class TestNoSecondRetry:
+    """The store does not retry a group; the downloads retry inside."""
 
     def _frame(self):
         hours = pd.date_range("2026-12-08 05:00", periods=2, freq="h", tz="UTC")
         return pd.DataFrame({"timestamp": hours, "load_mw": [1.0, 2.0]})
 
-    def test_one_failure_then_success(self, sample_config, tmp_path):
-        """Positive: the second attempt stores the data."""
+    def test_failure_is_logged_after_one_call(self, sample_config, tmp_path):
+        """Negative: a group whose download failed is an error, not re-called."""
         flaky = _Flaky(1, self._frame())
         group = FetchGroup("flows", KIND_ACTUAL, "stub", flaky)
         summary = run_fetch(
@@ -317,27 +316,24 @@ class TestRetry:
             InformationStore(tmp_path / "store"),
             [group],
             clock=_clock(),
-            retry_pause_seconds=0,
         )
-        assert not summary.failed
-        assert flaky.calls == 2
-        assert summary.log["rows_written"].tolist() == [2]
+        assert summary.failed
+        assert flaky.calls == 1
+        assert "599" in summary.log["error"].iloc[0]
 
-    def test_persistent_failure_is_logged(self, sample_config, tmp_path):
-        """Negative: after the last attempt the group is an error."""
-        flaky = _Flaky(5, self._frame())
+    def test_success_is_stored(self, sample_config, tmp_path):
+        """Positive: a group that downloads is stored in one call."""
+        flaky = _Flaky(0, self._frame())
         group = FetchGroup("flows", KIND_ACTUAL, "stub", flaky)
         summary = run_fetch(
             sample_config,
             InformationStore(tmp_path / "store"),
             [group],
             clock=_clock(),
-            attempts=3,
-            retry_pause_seconds=0,
         )
-        assert summary.failed
-        assert flaky.calls == 3
-        assert "599" in summary.log["error"].iloc[0]
+        assert not summary.failed
+        assert flaky.calls == 1
+        assert summary.log["rows_written"].tolist() == [2]
 
     def test_empty_answer_still_logs_its_knowledge_time(self, sample_config, tmp_path):
         """Positive: a group with no rows still records when it was fetched."""
@@ -349,7 +345,6 @@ class TestRetry:
             InformationStore(tmp_path / "store"),
             [group],
             clock=_clock(),
-            retry_pause_seconds=0,
         )
         assert summary.log["knowledge_time"].notna().all()
 

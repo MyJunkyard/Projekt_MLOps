@@ -25,6 +25,7 @@ series (``--series``) may be compared against one reference
 
 import argparse
 import logging
+import sys
 from collections.abc import Sequence
 
 import mlflow
@@ -555,7 +556,7 @@ def main(argv: list[str] | None = None) -> None:
         dm_mode=args.dm_mode,
         diagnostics=args.diagnostics,
     )
-    print(table)
+    sys.stdout.write(f"{table}\n")
 
 
 if __name__ == "__main__":

@@ -33,7 +33,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.config.models import EntsoeConfig  # noqa: E402
 from src.ingestion import cross_border, entsoe  # noqa: E402
-from src.ingestion.entsoe import _require_api_key  # noqa: E402
+from src.ingestion.entsoe import require_api_key  # noqa: E402
 
 FIXTURE_DIR = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "entsoe"
 ENTSOE = EntsoeConfig.model_validate({"bidding_zone": "PL", "start_date": "2019-11-20"})
@@ -128,7 +128,7 @@ def record(case: str, call: Callable[[], object], api_key: str) -> Path:
 def main(argv: list[str] | None = None) -> None:
     """Record the named cases (default: all)."""
     names = (argv if argv is not None else sys.argv[1:]) or list(CASES)
-    api_key = _require_api_key()
+    api_key = require_api_key()
     for name in names:
         path = record(name, CASES[name], api_key)
         print(f"{name}: {path.stat().st_size / 1024:.0f} KiB")  # noqa: T201

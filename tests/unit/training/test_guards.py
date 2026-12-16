@@ -1,0 +1,74 @@
+"""Training guards: finite predictions, importance names, hook logging."""
+
+import logging
+from unittest import mock
+
+import numpy as np
+import pytest
+
+from src.config.models import MlflowConfig
+from src.training import main as train_main
+from src.training.registry import log_feature_importances
+
+
+class TestRequireFinite:
+    """Every strategy refuses NaN or infinite val predictions."""
+
+    def test_finite_predictions_pass(self):
+        """Positive: finite values are accepted."""
+        train_main._require_finite(np.array([1.0, 2.0]), "xgboost", "val rows")
+
+    @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
+    def test_non_finite_predictions_raise(self, bad):
+        """Negative: one bad value fails the run with a count."""
+        with pytest.raises(ValueError, match="non-finite predictions for 1 val rows"):
+            train_main._require_finite(np.array([1.0, bad]), "xgboost", "val rows")
+
+
+class TestFeatureImportances:
+    """Importances are logged only when they match the names."""
+
+    @mock.patch("src.training.registry.mlflow")
+    def test_matching_lengths_are_logged(self, mock_mlflow):
+        """Positive: one value per name, sorted descending."""
+        model = mock.MagicMock(feature_importances_=np.array([0.2, 0.8]))
+        log_feature_importances(model, ["a", "b"])
+        logged = mock_mlflow.log_dict.call_args.args[0]
+        assert list(logged) == ["b", "a"]
+
+    @mock.patch("src.training.registry.mlflow")
+    def test_length_mismatch_is_not_logged(self, mock_mlflow, caplog):
+        """Negative: never pair importances with the wrong names."""
+        model = mock.MagicMock(feature_importances_=np.array([0.2, 0.8, 0.0]))
+        with caplog.at_level(logging.WARNING, logger="src.training.registry"):
+            log_feature_importances(model, ["a", "b"])
+        mock_mlflow.log_dict.assert_not_called()
+        assert "3 values for 2 feature names" in caplog.text
+
+
+class TestValAnalysisHook:
+    """The val-split analysis hook reports what happened."""
+
+    def test_failed_attach_is_not_reported_as_attached(self, sample_config, caplog):
+        """Negative: a failed attach logs a warning only."""
+        result = mock.MagicMock(artifact_paths=("a.csv",))
+        with (
+            mock.patch.object(train_main, "run_analysis", return_value=result),
+            mock.patch.object(
+                train_main, "log_evaluation_results", side_effect=RuntimeError("down")
+            ),
+            caplog.at_level(logging.INFO, logger="src.training.main"),
+        ):
+            train_main._attach_val_analysis(
+                sample_config, mock.MagicMock(), mock.MagicMock(), ["x"], "run-1"
+            )
+        assert "Could not attach" in caplog.text
+        assert "attached to run" not in caplog.text
+
+
+class TestPromotionDefault:
+    """The champion moves at train time only when a config says so."""
+
+    def test_default_is_the_gate(self):
+        """Positive: without the key only ``promote`` moves the champion."""
+        assert MlflowConfig().promote_to_production is False

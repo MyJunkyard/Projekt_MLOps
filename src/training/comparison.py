@@ -34,6 +34,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import t as student_t
 
+from src.common.mlflow_errors import is_not_found, unavailable
 from src.config.models import DMMode, PipelineConfig
 
 MODULE_LOGGER_NAME = "src.training.comparison"
@@ -270,6 +271,7 @@ def _read_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFr
     Raises:
         ValueError: If the artifact is missing (actionable error naming
             ``make evaluate RUN_ID=``) or lacks a required column.
+        TrackingUnavailableError: If MLflow could not be asked.
     """
     artifact_name = f"predictions_{split}.parquet"
     try:
@@ -277,6 +279,8 @@ def _read_predictions(cfg: PipelineConfig, run_id: str, split: str) -> pd.DataFr
             f"runs:/{run_id}/{artifact_name}"
         )
     except Exception as exc:
+        if not is_not_found(exc):
+            raise unavailable(exc, f"for {artifact_name} of run {run_id}") from exc
         raise ValueError(
             f"Missing predictions artifact {artifact_name!r} for run {run_id} — "
             f"run `make evaluate RUN_ID={run_id}` first to log "

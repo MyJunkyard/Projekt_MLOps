@@ -44,6 +44,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from src.common.schema import FeatureSchema  # noqa: E402
 from src.common.splits import get_split_masks, resolve_split_for_frame  # noqa: E402
 from src.config.loader import CONFIG_ENV_VAR, load_config  # noqa: E402
 from src.config.models import PipelineConfig  # noqa: E402
@@ -161,7 +162,7 @@ def select_runs(
 
 def load_errors(
     cfg: PipelineConfig, runs: dict[str, str]
-) -> tuple[pd.DataFrame, pd.DataFrame, object]:
+) -> tuple[pd.DataFrame, pd.DataFrame, FeatureSchema]:
     """Val + test errors of every run and both baselines; also the superset.
 
     Returns:

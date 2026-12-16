@@ -6,6 +6,7 @@ models are deterministic linear stand-ins reading every feature.
 """
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
 import numpy as np
@@ -23,6 +24,7 @@ from src.serving.forecast import (
     forecast_layout,
     forecast_snapshot,
     predict_day,
+    read_forecast_log,
     run_forecast,
     stale_config,
     to_market_hours,
@@ -221,7 +223,7 @@ class TestSequenceParity:
         np.testing.assert_allclose(
             _served_values(result), _sequence_reference(served, frame), rtol=1e-9
         )
-        log = pd.read_parquet(tmp_path / "forecasts" / "2024-02-15.parquet")
+        log = read_forecast_log(tmp_path / "forecasts", D)
         assert set(log["encoder_filled"]) == {"{}"}
 
     def test_window_one_day_short_is_refused(self, tmp_path, raw_store):
@@ -418,12 +420,16 @@ class TestLog:
         return forecast_day(served, snapshot, NO_STALE)
 
     def test_rerun_replaces_the_same_forecast(self, tmp_path, raw_store):
-        """Positive: one forecast per model version and builder."""
+        """Positive: the reader keeps one forecast per model version and builder."""
         result = self._result(tmp_path, raw_store)
-        append_log(result, tmp_path / "log")
-        path = append_log(result, tmp_path / "log")
-        log = pd.read_parquet(path)
+        first = append_log(result, tmp_path / "log")
+        second = append_log(result, tmp_path / "log")
+        assert first != second
+        log = read_forecast_log(tmp_path / "log", D)
         assert len(log) == 24
+        assert log["created_at"].nunique() == 1
+        newest = pd.read_parquet(second)["created_at"].iloc[0]
+        assert log["created_at"].iloc[0] == newest
         assert json.loads(log["stale_hours"].iloc[0]) == {}
         assert set(log["builder"]) == {"archive"}
 
@@ -432,8 +438,37 @@ class TestLog:
         result = self._result(tmp_path, raw_store)
         append_log(result, tmp_path / "log")
         other = result.__class__(**{**result.__dict__, "model_version": "8"})
-        log = pd.read_parquet(append_log(other, tmp_path / "log"))
+        append_log(other, tmp_path / "log")
+        log = read_forecast_log(tmp_path / "log", D)
         assert sorted(log["model_version"].unique()) == ["7", "8"]
+
+    def test_concurrent_writers_keep_every_forecast(self, tmp_path, raw_store):
+        """Negative: model types logged at the same time never overwrite."""
+        result = self._result(tmp_path, raw_store)
+        results = [
+            result.__class__(**{**result.__dict__, "model_type": name})
+            for name in ("xgboost", "lstm", "tft", "catboost")
+        ]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda r: append_log(r, tmp_path / "log"), results))
+        log = read_forecast_log(tmp_path / "log", D)
+        expected = ["catboost", "lstm", "tft", "xgboost"]
+        assert sorted(log["model_type"].unique()) == expected
+        assert len(log) == 4 * 24
+        assert not list((tmp_path / "log").rglob("*.tmp"))
+
+    def test_legacy_day_file_is_read(self, tmp_path, raw_store):
+        """Positive: a ``{D}.parquet`` from the single-file layout still counts."""
+        result = self._result(tmp_path, raw_store)
+        path = append_log(result, tmp_path / "log")
+        legacy = pd.read_parquet(path).assign(model_version="6")
+        legacy.to_parquet(tmp_path / "log" / "2024-02-15.parquet", index=False)
+        log = read_forecast_log(tmp_path / "log", D)
+        assert sorted(log["model_version"].unique()) == ["6", "7"]
+
+    def test_nothing_logged(self, tmp_path):
+        """Edge: a day without forecasts reads as an empty frame."""
+        assert read_forecast_log(tmp_path / "log", D).empty
 
 
 class TestRunForecast:
@@ -447,7 +482,7 @@ class TestRunForecast:
         assert len(result.points) == 24
         inputs_dir = cfg.serving.forecast.inputs_dir
         assert load_snapshot(inputs_dir, "archive", served.model_type, D).meta
-        assert (tmp_path / "forecasts" / "2024-02-15.parquet").exists()
+        assert len(read_forecast_log(tmp_path / "forecasts", D)) == 24
 
     def test_live_run_from_the_store(self, tmp_path):
         """Positive: a store complete at the origin gives the same forecast."""

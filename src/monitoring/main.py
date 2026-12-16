@@ -479,7 +479,9 @@ def main(run_id: str | None = None, model_type: str | None = None) -> MonitorRes
         The result; the CLI exits with code 2 when ``result.failed``.
     """
     cfg = load_config()
-    setup_logging(cfg.logging, logger_name="src.monitoring")
+    # The whole ``src`` logger tree: every package this stage calls logs
+    # with the same handlers and level.
+    setup_logging(cfg.logging)
     logger.info("Stage: monitor")
     mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
     result = monitor(cfg, run_id=run_id, model_type=model_type)

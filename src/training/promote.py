@@ -32,9 +32,9 @@ from typing import Any
 import mlflow
 import numpy as np
 import pandas as pd
-from mlflow.exceptions import MlflowException
 
 from src.common.logsetup import setup_logging
+from src.common.mlflow_errors import alias_version
 from src.common.selection import open_superset
 from src.config import load_config
 from src.config.models import DMMode, PipelineConfig, PromotionConfig
@@ -142,11 +142,14 @@ def gate(
 def _version_by_alias(
     client: mlflow.MlflowClient, model_type: str, alias: str
 ) -> Any | None:
-    """The model version holding ``alias``, or ``None`` when unset."""
-    try:
-        return client.get_model_version_by_alias(model_type, alias)
-    except MlflowException:
-        return None
+    """The model version holding ``alias``, or ``None`` when it does not exist.
+
+    Raises:
+        TrackingUnavailableError: When the registry could not be asked — an
+            outage must not look like "no champion" (that would promote the
+            challenger without the gate).
+    """
+    return alias_version(client, model_type, alias)
 
 
 def _is_baseline(model_type: str, version: Any) -> bool:
@@ -380,7 +383,9 @@ def main(model_type: str | None = None, dry_run: bool = False) -> PromotionDecis
         The decision.
     """
     cfg = load_config()
-    setup_logging(cfg.logging, logger_name="src.training")
+    # The whole ``src`` logger tree: every package this stage calls logs
+    # with the same handlers and level.
+    setup_logging(cfg.logging)
     logger.info("Stage: promote")
     model_type = model_type or cfg.serving.default_model_type
     mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)

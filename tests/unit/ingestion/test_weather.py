@@ -26,7 +26,7 @@ from src.ingestion.weather import (
     select_weather_columns,
     weather_feature_name,
 )
-from src.ingestion.weather.openmeteo import download_weather
+from src.ingestion.weather.openmeteo import OpenMeteoError, download_weather
 from src.ingestion.weather.synthetic import generate_synthetic_weather
 
 VARIABLES = ["temperature_2m", "wind_speed_100m"]
@@ -180,7 +180,7 @@ class TestDownloadWeather:
         with pytest.raises(RuntimeError, match="missing requested data"):
             download_weather("warsaw", VARIABLES, START, END)
 
-    @mock.patch("src.ingestion.weather.openmeteo.time.sleep")
+    @mock.patch("src.common.retry.time.sleep")
     @mock.patch("src.ingestion.weather.openmeteo.requests.get")
     def test_retries_then_succeeds(self, mock_get, mock_sleep):
         frame = _weather_frame()
@@ -195,12 +195,29 @@ class TestDownloadWeather:
         assert mock_get.call_count == 3
         assert len(df) == len(frame)
 
-    @mock.patch("src.ingestion.weather.openmeteo.time.sleep")
+    @mock.patch("src.common.retry.time.sleep")
     @mock.patch("src.ingestion.weather.openmeteo.requests.get")
     def test_exhausted_retries_raise_runtime_error(self, mock_get, mock_sleep):
         mock_get.side_effect = requests.ConnectionError("down")
-        with pytest.raises(RuntimeError, match="after 3 attempts"):
+        with pytest.raises(RuntimeError, match="Open-Meteo download failed"):
             download_weather("warsaw", VARIABLES, START, END)
+
+    @mock.patch("src.common.retry.time.sleep")
+    @mock.patch("src.ingestion.weather.openmeteo.requests.get")
+    def test_client_error_is_not_retried(self, mock_get, mock_sleep):
+        """Negative: a 4xx answer fails at once, marked not transient."""
+        response = requests.Response()
+        response.status_code = 400
+        failing = mock.MagicMock()
+        failing.raise_for_status.side_effect = requests.HTTPError(
+            "400", response=response
+        )
+        mock_get.return_value = failing
+        with pytest.raises(OpenMeteoError) as error:
+            download_weather("warsaw", VARIABLES, START, END)
+        assert mock_get.call_count == 1
+        assert error.value.transient is False
+        mock_sleep.assert_not_called()
 
     def test_unknown_location_raises_without_http(self):
         with mock.patch(

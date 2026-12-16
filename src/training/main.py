@@ -1,4 +1,4 @@
-﻿"""training/main.py — Training orchestration.
+"""training/main.py — Training orchestration.
 
 Orchestrates: load features → fit the configured model (strategy-specific)
 → score on val → log to MLflow (primary run: challenger alias, champion
@@ -180,12 +180,13 @@ def _attach_val_analysis(
         log_evaluation_results(
             cfg, {}, list(result.artifact_paths), run_id=primary_run_id
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - a train-time hook never fails training
         logger.warning("Could not attach val-split analysis artifacts: %s", exc)
+        return
     logger.info("Val-split residual analysis attached to run %s", primary_run_id)
 
 
-def _fit_inputs(
+def fit_inputs(
     scaler: PriceScaler | None,
     X_train: pd.DataFrame,
     y_train: Any,
@@ -203,7 +204,7 @@ def _fit_inputs(
     )
 
 
-def _wrap_transformed(model: Any, scaler: PriceScaler | None) -> Any:
+def wrap_transformed(model: Any, scaler: PriceScaler | None) -> Any:
     """The model that predicts raw prices (wrapped when a scaler is used)."""
     return model if scaler is None else TargetTransformedModel(model, scaler)
 
@@ -228,7 +229,7 @@ def _attach_val_diagnostics(cfg: PipelineConfig, outcome: TrainOutcome) -> None:
             diagnostics.artifact_paths,
             run_id=outcome.run_id,
         )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - a train-time hook never fails training
         logger.warning("Could not attach val diagnostics: %s", exc)
 
 
@@ -243,7 +244,7 @@ def _monitor_after_train(cfg: PipelineConfig, run_id: str) -> None:
         return
     try:
         result = monitor(cfg, run_id=run_id, log_to_run=True)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - a train-time hook never fails training
         logger.warning("Could not attach the drift report to run %s: %s", run_id, exc)
         return
     if result.failed:
@@ -252,6 +253,19 @@ def _monitor_after_train(cfg: PipelineConfig, run_id: str) -> None:
             result.oor_family,
             100 * result.oor_share_max,
             100 * cfg.monitoring.oor_share_fail,
+        )
+
+
+def _require_finite(predictions: np.ndarray, model_type: str, what: str) -> None:
+    """Refuse NaN or infinite predictions (every strategy).
+
+    Raises:
+        ValueError: Naming how many ``what`` are not finite.
+    """
+    bad = int((~np.isfinite(predictions)).sum())
+    if bad:
+        raise ValueError(
+            f"{model_type} produced non-finite predictions for {bad} {what}"
         )
 
 
@@ -305,15 +319,16 @@ def _run_single_step(
     logger.info("Training %s (single_step)", cfg.model.model_type)
     fit: FitResult = fit_model(
         model,
-        *_fit_inputs(scaler, X_train, y_train, X_val, y_val),
+        *fit_inputs(scaler, X_train, y_train, X_val, y_val),
         fit_options,
         feature_names=feature_names,
     )
-    model = _wrap_transformed(model, scaler)
+    model = wrap_transformed(model, scaler)
     logger.info("Training complete")
 
     logger.info("Evaluating on validation set")
-    y_pred = np.asarray(model.predict(X_val))
+    y_pred = np.asarray(model.predict(X_val), dtype=float)
+    _require_finite(y_pred, str(cfg.model.model_type), "val rows")
     metrics = compute_metrics(
         y_val,
         y_pred,
@@ -416,11 +431,9 @@ def _finish_multi_step(
     Y_val = val.Y.to_numpy(dtype=float)
     y_train = bundle.parts[0].Y["y_h1"].to_numpy(dtype=float)
     Y_pred_val = np.asarray(Y_pred_val, dtype=float)
-    if not np.isfinite(Y_pred_val).all():
-        raise ValueError(
-            f"{cfg.model.model_type} produced non-finite predictions for "
-            f"{int((~np.isfinite(Y_pred_val)).sum())} val (origin, step) cells"
-        )
+    _require_finite(
+        Y_pred_val, str(cfg.model.model_type), "val (origin, step) cells"
+    )
     metrics = score_steps(
         Y_val,
         Y_pred_val,
@@ -513,7 +526,7 @@ def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
         fits.append(
             fit_model(
                 model,
-                *_fit_inputs(
+                *fit_inputs(
                     scaler,
                     train.X_steps[h - 1],
                     train.Y[f"y_h{h}"],
@@ -526,7 +539,7 @@ def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
         )
         # Each step model predicts raw prices; the step features carry the
         # origin's target.scale statistics, so one scaler serves every step.
-        members.append(_wrap_transformed(model, scaler))
+        members.append(wrap_transformed(model, scaler))
     ensemble = DirectEnsemble(members, [f.best_iteration for f in fits])
     curves = {
         f"val_h{h}": f.learning_curve["val_0"]
@@ -566,11 +579,11 @@ def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     )
     fit = fit_model(
         model,
-        *_fit_inputs(scaler, X_tr, y_tr, X_va, y_va),
+        *fit_inputs(scaler, X_tr, y_tr, X_va, y_va),
         fit_options,
         feature_names=feature_names,
     )
-    model = _wrap_transformed(model, scaler)
+    model = wrap_transformed(model, scaler)
     Y_pred = unstack_shared(model.predict(X_va), len(val), bundle.horizon)
     return _finish_multi_step(
         cfg,
@@ -718,9 +731,9 @@ def main() -> str:
             fit the strategy (e.g. a sequence model with ``direct``).
     """
     cfg = load_config()
-    # Package-scope logger by explicit name (never `__name__`: under
-    # `python -m` it is "__main__" and would bypass the configured handlers).
-    setup_logging(cfg.logging, logger_name="src.training")
+    # The whole ``src`` logger tree: every package this stage calls logs
+    # with the same handlers and level.
+    setup_logging(cfg.logging)
     logger.info("Stage: training")
     # One split for the whole run: a rolling split is resolved here against
     # the superset, and every consumer (masks, grids, MLflow params) gets it.

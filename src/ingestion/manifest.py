@@ -8,6 +8,9 @@ from pathlib import Path
 
 import pandas as pd
 
+from src.common.atomic import write_csv_atomic, write_text_atomic
+from src.common.errors import SyntheticDataRefusedError
+
 MODULE_LOGGER_NAME = "src.ingestion.manifest"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
@@ -86,8 +89,7 @@ def write_manifest(
         manifest["freq"] = imputation_stats.get("freq", "h")
 
     manifest_path = path_obj / "manifest.json"
-    with open(manifest_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
+    write_text_atomic(json.dumps(manifest, indent=2), manifest_path)
 
     logger.info("Manifest written to %s", manifest_path)
 
@@ -105,7 +107,7 @@ def ensure_consistent_sources(sources: dict[str, str]) -> None:
             ``"weather/warsaw"``) to its manifest ``source`` value.
 
     Raises:
-        RuntimeError: If at least one dataset is synthetic and at least
+        SyntheticDataRefusedError: If at least one dataset is synthetic and at least
             one is real.
     """
     synthetic = sorted(
@@ -115,7 +117,7 @@ def ensure_consistent_sources(sources: dict[str, str]) -> None:
         name for name, value in sources.items() if value != SOURCE_SYNTHETIC
     )
     if synthetic and real:
-        raise RuntimeError(
+        raise SyntheticDataRefusedError(
             "Run mixes real and synthetic data sources — refusing to "
             f"continue. synthetic: {synthetic}; real: {real}. Fix the "
             "failing download, or explicitly allow synthetic data for the "
@@ -141,7 +143,7 @@ def save_raw_data(df: pd.DataFrame, path: str) -> str:
     path_obj = Path(path)
     path_obj.parent.mkdir(parents=True, exist_ok=True)
 
-    df.to_csv(path_obj, index=False)
+    write_csv_atomic(df, path_obj, index=False)
 
     # Compute SHA256 of the on-disk file
     sha256_hash = hashlib.sha256(path_obj.read_bytes()).hexdigest()

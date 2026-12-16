@@ -31,9 +31,10 @@
    day's real hours: 23 on the spring DST day (the interpolated slot is
    dropped), 25 in autumn (the slot-2 value for both 02:00 hours, the
    mean-of-two-hours target the model was trained on).
-6. **Log** — the points with their provenance are written to
-   ``serving.forecast.log_dir/{D}.parquet`` (idempotent per model version and
-   input builder).
+6. **Log** — the points with their provenance are written as a new file under
+   ``serving.forecast.log_dir/{D}/{model_type}/`` (append-only;
+   :func:`read_forecast_log` keeps the newest per model version and input
+   builder).
 
 Served: hourly resolution, strategies ``single_step``, ``shared``, ``direct``
 and ``native``. TODO: Stage 5 - the daily/weekly resolutions.
@@ -43,6 +44,7 @@ from __future__ import annotations
 
 import json
 import logging
+import uuid
 from dataclasses import dataclass, field
 from datetime import timedelta
 from pathlib import Path
@@ -51,6 +53,7 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
+from src.common.atomic import write_parquet_atomic
 from src.common.clock import (
     DELIVERY_DATE_COL,
     SLOT_COL,
@@ -567,20 +570,23 @@ def forecast_day(
 # Log
 # ---------------------------------------------------------------------------
 
-#: Key of one served forecast in the log (a re-run replaces it).
-_LOG_KEY = ["model_type", "model_version", "run_id", "builder"]
+#: Key of one served forecast in the log (a newer one with the same key wins).
+LOG_KEY = ["model_type", "model_version", "run_id", "builder"]
 
 
 def append_log(result: ForecastResult, log_dir: str | Path) -> Path:
-    """Write the forecast to ``{log_dir}/{D}.parquet``.
+    """Write the forecast as a new file under ``{log_dir}/{D}/{model_type}/``.
 
-    One row per point plus its provenance. A forecast with the same model
-    version, run and input builder replaces the earlier one.
+    One row per point plus its provenance. The log is append-only: every call
+    writes its own file (unique name, atomic rename), so concurrent forecasts
+    of one day — the daily run's model types in parallel, API requests —
+    never overwrite each other. :func:`read_forecast_log` returns the newest
+    forecast per :data:`LOG_KEY`, so a re-run still replaces the earlier
+    forecast of the same model version and input builder.
 
     Returns:
-        The log file.
+        The file written.
     """
-    path = Path(log_dir) / f"{result.delivery_date.date().isoformat()}.parquet"
     rows = result.points.copy()
     rows["forecast_date"] = result.delivery_date
     rows["origin_utc"] = result.origin_utc
@@ -593,15 +599,43 @@ def append_log(result: ForecastResult, log_dir: str | Path) -> Path:
     rows["decision_time"] = result.decision_time or ""
     rows["stale_hours"] = json.dumps(result.stale_hours, sort_keys=True)
     rows["encoder_filled"] = json.dumps(result.encoder_filled, sort_keys=True)
-    rows["created_at"] = pd.Timestamp.now(tz="UTC")
-    if path.exists():
-        old = pd.read_parquet(path)
-        same = (old[_LOG_KEY] == rows[_LOG_KEY].iloc[0]).all(axis=1)
-        rows = pd.concat([old.loc[~same], rows], ignore_index=True)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    rows.to_parquet(path, index=False)
+    created = pd.Timestamp.now(tz="UTC")
+    rows["created_at"] = created
+    day = result.delivery_date.date().isoformat()
+    name = f"{created:%Y%m%dT%H%M%S%f}-{uuid.uuid4().hex[:8]}.parquet"
+    path = write_parquet_atomic(
+        rows, Path(log_dir) / day / result.model_type / name, index=False
+    )
     logger.info("Forecast log: %s", path)
     return path
+
+
+def read_forecast_log(log_dir: str | Path, delivery_date: pd.Timestamp) -> pd.DataFrame:
+    """The logged forecasts of one delivery day, newest per :data:`LOG_KEY`.
+
+    Reads every file :func:`append_log` wrote for the day, and the single
+    ``{log_dir}/{D}.parquet`` file older versions wrote.
+
+    Args:
+        log_dir: ``serving.forecast.log_dir``.
+        delivery_date: ``D``.
+
+    Returns:
+        One row per point of each kept forecast, sorted by model type and
+        time; empty (no columns) when nothing was logged for ``D``.
+    """
+    day = pd.Timestamp(delivery_date).date().isoformat()
+    root = Path(log_dir)
+    files = sorted((root / day).glob("*/*.parquet"))
+    legacy = root / f"{day}.parquet"
+    if legacy.exists():
+        files.append(legacy)
+    if not files:
+        return pd.DataFrame()
+    frame = pd.concat([pd.read_parquet(path) for path in files], ignore_index=True)
+    newest = frame.groupby(LOG_KEY, dropna=False)["created_at"].transform("max")
+    kept = frame.loc[frame["created_at"] == newest]
+    return kept.sort_values(["model_type", "timestamp_utc"]).reset_index(drop=True)
 
 
 # ---------------------------------------------------------------------------
@@ -732,8 +766,9 @@ def main(
         The :class:`ForecastResult`.
     """
     cfg = load_config()
-    for package in ("src.serving", "src.store", "src.ingestion"):
-        setup_logging(cfg.logging, logger_name=package)
+    # The whole ``src`` logger tree: every package this stage calls logs
+    # with the same handlers and level.
+    setup_logging(cfg.logging)
     logger.info("Stage: forecast")
     day = pd.Timestamp(delivery_date) if delivery_date else tomorrow(cfg)
     served = load_served_model(cfg, model_type)

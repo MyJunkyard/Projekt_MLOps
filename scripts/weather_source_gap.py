@@ -67,16 +67,17 @@ def download_forecast_past(
 ) -> pd.DataFrame:
     """Hourly forecast-API values for the last ``past_days`` days (UTC)."""
     latitude, longitude = validate_location(location)
+    params: dict[str, str | int | float] = {
+        "latitude": latitude,
+        "longitude": longitude,
+        "hourly": ",".join(variables),
+        "past_days": past_days,
+        "forecast_days": 1,
+        "timezone": "UTC",
+    }
     response = requests.get(
         FORECAST_URL,
-        params={
-            "latitude": latitude,
-            "longitude": longitude,
-            "hourly": ",".join(variables),
-            "past_days": past_days,
-            "forecast_days": 1,
-            "timezone": "UTC",
-        },
+        params=params,
         timeout=REQUEST_TIMEOUT_SECONDS,
     )
     response.raise_for_status()

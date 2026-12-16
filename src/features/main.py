@@ -44,6 +44,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.common.atomic import write_parquet_atomic
 from src.common.clock import (
     DELIVERY_DATE_COL,
     DST_FILLED_COL,
@@ -213,7 +214,7 @@ def materialize_superset(
 
     paths = superset_paths(cfg)
     paths.ensure_dir()
-    df.to_parquet(paths.parquet, index=False)
+    write_parquet_atomic(df, paths.parquet, index=False)
     schema.save(paths.schema)
     logger.info(
         "Saved superset: %s (%s rows x %s columns)",
@@ -237,9 +238,7 @@ def save_reference_data(train: pd.DataFrame, reference_path: str) -> None:
         train: Training split DataFrame (NaN-free, all superset columns).
         reference_path: Path to write the reference Parquet.
     """
-    reference_path_obj = Path(reference_path)
-    reference_path_obj.parent.mkdir(parents=True, exist_ok=True)
-    train.to_parquet(reference_path_obj, index=False)
+    reference_path_obj = write_parquet_atomic(train, reference_path, index=False)
     logger.info(
         "Saved reference dataset: %s (%s rows)",
         reference_path_obj,
@@ -1019,13 +1018,9 @@ def build_features(
 def main() -> None:
     """Orchestrate the feature engineering pipeline (superset output)."""
     cfg = load_config()
-    # Configure the *package* logger by explicit name (never `__name__` —
-    # under `python -m` that resolves to "__main__" and would bypass the
-    # configured handlers; see MODULE_LOGGER_NAME above). Package scope so
-    # every sibling module logger (calendar, lags, derivatives, ...)
-    # inherits the handlers and level; leaf-scope would leave them
-    # unconfigured (effective WARNING, INFO logs silently dropped).
-    setup_logging(cfg.logging, logger_name="src.features")
+    # The whole ``src`` logger tree: every package this stage calls logs
+    # with the same handlers and level.
+    setup_logging(cfg.logging)
     raw_path = Path(cfg.data.raw_path) / "entsoe_prices.csv"
     reference_path = cfg.data.reference_path
 
