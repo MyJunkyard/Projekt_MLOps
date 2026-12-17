@@ -379,12 +379,12 @@ class TestMain:
         with (
             mock.patch.object(mon, "load_config", return_value=cfg),
             mock.patch.object(mon, "setup_logging"),
-            mock.patch.object(mon, "mlflow") as mlflow,
+            mock.patch.object(mon, "connect") as connect,
             mock.patch.object(mon, "monitor") as monitor,
         ):
             result = mon.main(model_type="lightgbm")
 
-        mlflow.set_tracking_uri.assert_called_once_with(cfg.mlflow.tracking_uri)
+        connect.assert_called_once_with(cfg.mlflow)
         monitor.assert_called_once_with(cfg, run_id=None, model_type="lightgbm")
         assert result is monitor.return_value
 

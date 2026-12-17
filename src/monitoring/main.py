@@ -61,6 +61,7 @@ from src.common.splits import get_split_masks
 from src.config import load_config
 from src.config.models import DataConfig, PipelineConfig
 from src.evaluation.drift import column_drift
+from src.tracking.client import connect
 from src.tracking.runs import get_model_run_id, get_run_split, resolve_run_columns
 from src.tracking.tags import KIND_TAG, STAGE
 
@@ -478,7 +479,7 @@ def main(run_id: str | None = None, model_type: str | None = None) -> MonitorRes
     # with the same handlers and level.
     setup_logging(cfg.logging)
     logger.info("Stage: monitor")
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
+    connect(cfg.mlflow)
     result = monitor(cfg, run_id=run_id, model_type=model_type)
     logger.info("Monitor complete")
     return result

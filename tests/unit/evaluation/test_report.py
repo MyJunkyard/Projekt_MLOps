@@ -120,10 +120,10 @@ class TestFormatRow:
 class TestBuildReport:
     """build_report: selection wiring, table shape, and the --dm reservation."""
 
-    @mock.patch("src.evaluation.report.mlflow")
-    def test_run_id_selects_single_run(self, mock_mlflow, sample_config):
+    @mock.patch("src.evaluation.report.connect")
+    def test_run_id_selects_single_run(self, mock_connect, sample_config):
         """Positive: an explicit run_id fetches exactly that run."""
-        client = mock_mlflow.MlflowClient.return_value
+        client = mock_connect.return_value
         client.get_experiment_by_name.return_value = mock.MagicMock(
             experiment_id="exp-1"
         )
@@ -139,10 +139,10 @@ class TestBuildReport:
         assert "arm-c" in table
         assert "direct" in table
 
-    @mock.patch("src.evaluation.report.mlflow")
-    def test_series_filter_builds_filter_string(self, mock_mlflow, sample_config):
+    @mock.patch("src.evaluation.report.connect")
+    def test_series_filter_builds_filter_string(self, mock_connect, sample_config):
         """Positive: series/exp_id reach search_runs as a filter string."""
-        client = mock_mlflow.MlflowClient.return_value
+        client = mock_connect.return_value
         client.get_experiment_by_name.return_value = mock.MagicMock(
             experiment_id="exp-1"
         )
@@ -154,10 +154,10 @@ class TestBuildReport:
         assert "`series`" in kwargs["filter_string"]
         assert "`exp_id`" in kwargs["filter_string"]
 
-    @mock.patch("src.evaluation.report.mlflow")
-    def test_table_has_header_and_metric_columns(self, mock_mlflow, sample_config):
+    @mock.patch("src.evaluation.report.connect")
+    def test_table_has_header_and_metric_columns(self, mock_connect, sample_config):
         """Positive: the table has a markdown header incl. the metric columns."""
-        client = mock_mlflow.MlflowClient.return_value
+        client = mock_connect.return_value
         client.get_experiment_by_name.return_value = mock.MagicMock(
             experiment_id="exp-1"
         )
@@ -173,10 +173,10 @@ class TestBuildReport:
         # The experiment params are columns too.
         assert "temporal.strategy" in header
 
-    @mock.patch("src.evaluation.report.mlflow")
-    def test_diagnostics_table(self, mock_mlflow, sample_config):
+    @mock.patch("src.evaluation.report.connect")
+    def test_diagnostics_table(self, mock_connect, sample_config):
         """Positive: --diagnostics shows the diag columns; missing ones as "—"."""
-        client = mock_mlflow.MlflowClient.return_value
+        client = mock_connect.return_value
         client.get_experiment_by_name.return_value = mock.MagicMock(
             experiment_id="exp-1"
         )
@@ -196,10 +196,10 @@ class TestBuildReport:
         assert "—" in row  # diag metrics this run does not have
         assert "baseline-persistence" not in table  # baselines left out
 
-    @mock.patch("src.evaluation.report.mlflow")
-    def test_kind_tagged_runs_left_out(self, mock_mlflow, sample_config):
+    @mock.patch("src.evaluation.report.connect")
+    def test_kind_tagged_runs_left_out(self, mock_connect, sample_config):
         """Negative: promotion and monitoring runs are not training rows."""
-        client = mock_mlflow.MlflowClient.return_value
+        client = mock_connect.return_value
         client.get_experiment_by_name.return_value = mock.MagicMock(
             experiment_id="exp-1"
         )
@@ -219,10 +219,10 @@ class TestBuildReport:
         assert "promote-xgboost" not in table
         assert "monitor-xgboost" not in table
 
-    @mock.patch("src.evaluation.report.mlflow")
-    def test_experiment_missing_returns_note(self, mock_mlflow, sample_config):
+    @mock.patch("src.evaluation.report.connect")
+    def test_experiment_missing_returns_note(self, mock_connect, sample_config):
         """Negative: a missing experiment returns a note, does not raise."""
-        client = mock_mlflow.MlflowClient.return_value
+        client = mock_connect.return_value
         client.get_experiment_by_name.return_value = None
 
         table = build_report(sample_config)
@@ -231,8 +231,8 @@ class TestBuildReport:
 
     def test_dm_no_longer_raises_renders_table(self, sample_config, caplog):
         """Positive: --dm delegates to build_dm_report."""
-        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
-            client = mock_mlflow.MlflowClient.return_value
+        with mock.patch("src.evaluation.report.connect") as mock_connect:
+            client = mock_connect.return_value
             client.get_experiment_by_name.return_value = mock.MagicMock(
                 experiment_id="exp-1"
             )
@@ -278,8 +278,8 @@ class TestBuildReport:
     def test_dm_config_reference_used(self, sample_config):
         """Positive: config dm_reference_run_id is used when --reference is absent."""
         sample_config.evaluation.dm_reference_run_id = "r-cfg-ref"
-        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
-            client = mock_mlflow.MlflowClient.return_value
+        with mock.patch("src.evaluation.report.connect") as mock_connect:
+            client = mock_connect.return_value
             client.get_experiment_by_name.return_value = mock.MagicMock(
                 experiment_id="exp-1"
             )
@@ -300,8 +300,8 @@ class TestBuildReport:
     def test_dm_reference_missing_predictions_raises(self, sample_config):
         """Negative: reference without predictions → whole command raises."""
         sample_config.evaluation.dm_reference_run_id = "r-ref-no-pred"
-        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
-            client = mock_mlflow.MlflowClient.return_value
+        with mock.patch("src.evaluation.report.connect") as mock_connect:
+            client = mock_connect.return_value
             client.get_experiment_by_name.return_value = mock.MagicMock(
                 experiment_id="exp-1"
             )
@@ -318,8 +318,8 @@ class TestBuildReport:
     def test_dm_candidate_missing_predictions_artifact_missing_row(self, sample_config):
         """Candidate without predictions → row 'artifact missing', exit 0."""
         sample_config.evaluation.dm_reference_run_id = "r-ref"
-        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
-            client = mock_mlflow.MlflowClient.return_value
+        with mock.patch("src.evaluation.report.connect") as mock_connect:
+            client = mock_connect.return_value
             client.get_experiment_by_name.return_value = mock.MagicMock(
                 experiment_id="exp-1"
             )
@@ -362,8 +362,8 @@ class TestBuildReport:
     def test_dm_test_false_note_plus_regular_table(self, sample_config, caplog):
         """Negative: dm_test: false → WARNING + regular table + note."""
         sample_config.evaluation.dm_test = False
-        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
-            client = mock_mlflow.MlflowClient.return_value
+        with mock.patch("src.evaluation.report.connect") as mock_connect:
+            client = mock_connect.return_value
             client.get_experiment_by_name.return_value = mock.MagicMock(
                 experiment_id="exp-1"
             )
@@ -385,8 +385,8 @@ class TestDmMode:
 
     def _run(self, sample_config, **kwargs):
         sample_config.evaluation.dm_reference_run_id = "r-ref"
-        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
-            client = mock_mlflow.MlflowClient.return_value
+        with mock.patch("src.evaluation.report.connect") as mock_connect:
+            client = mock_connect.return_value
             client.get_experiment_by_name.return_value = mock.MagicMock(
                 experiment_id="exp-1"
             )
@@ -431,8 +431,8 @@ class TestDmMode:
 
     def test_single_step_reference_in_trajectory_mode_raises(self, sample_config):
         sample_config.evaluation.dm_reference_run_id = "r-ref"
-        with mock.patch("src.evaluation.report.mlflow") as mock_mlflow:
-            client = mock_mlflow.MlflowClient.return_value
+        with mock.patch("src.evaluation.report.connect") as mock_connect:
+            client = mock_connect.return_value
             client.get_experiment_by_name.return_value = mock.MagicMock(
                 experiment_id="exp-1"
             )
@@ -471,7 +471,8 @@ def _dm_cfg() -> PipelineConfig:
 
 class TestLogDmResult:
     @mock.patch("src.tracking.runs.mlflow")
-    def test_logs_pvalue_and_params(self, mock_mlflow, tmp_path):
+    @mock.patch("src.tracking.runs.connect")
+    def test_logs_pvalue_and_params(self, mock_connect, mock_mlflow, tmp_path):
         cfg = _dm_cfg()
         row = comparison.DMRow(
             candidate_id="cand-run",
@@ -487,7 +488,7 @@ class TestLogDmResult:
 
         log_dm_result(cfg, "cand-run", "ref-run", row)
 
-        mock_mlflow.set_tracking_uri.assert_called_once_with("http://localhost:5000")
+        mock_connect.assert_called_once_with(cfg.mlflow)
         mock_mlflow.log_metric.assert_called_once_with("dm_pvalue_one_step", 0.03)
         calls = {
             call.args[0]: call.args[1] for call in mock_mlflow.set_tag.call_args_list
@@ -496,7 +497,8 @@ class TestLogDmResult:
         assert calls["dm_reference_run_id_one_step"] == "ref-run"
 
     @mock.patch("src.tracking.runs.mlflow")
-    def test_skips_pvalue_when_none(self, mock_mlflow, tmp_path):
+    @mock.patch("src.tracking.runs.connect")
+    def test_skips_pvalue_when_none(self, mock_connect, mock_mlflow, tmp_path):
         cfg = _dm_cfg()
         row = comparison.DMRow(
             candidate_id="cand-run",
@@ -520,7 +522,8 @@ class TestLogDmResult:
 
 
     @mock.patch("src.tracking.runs.mlflow")
-    def test_keys_carry_the_mode(self, mock_mlflow, tmp_path):
+    @mock.patch("src.tracking.runs.connect")
+    def test_keys_carry_the_mode(self, mock_connect, mock_mlflow, tmp_path):
         """Positive: a trajectory result never overwrites the one_step one."""
         row = comparison.DMRow(
             candidate_id="cand-run",

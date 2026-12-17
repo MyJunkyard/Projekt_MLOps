@@ -45,7 +45,6 @@ import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
-import mlflow
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 
@@ -70,6 +69,7 @@ from src.serving.schemas import (
     PredictResponse,
 )
 from src.serving.validation import PredictionInputError, validate_feature_rows
+from src.tracking.client import connect
 from src.tracking.runs import RunConfigError
 
 # Stable module name (not `__name__` — the FastAPI/uvicorn runner sets it to
@@ -250,7 +250,7 @@ def create_app(
             cfg.serving.default_model_type,
         )
         # load_config applied $MLFLOW_TRACKING_URI (docker-compose) already.
-        mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
+        connect(cfg.mlflow)
         models.load(cfg.serving.default_model_type, STARTUP_LOAD_ATTEMPTS)
         yield
         logger.info("Shutting down API")

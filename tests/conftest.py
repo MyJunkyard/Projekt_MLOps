@@ -229,6 +229,30 @@ def _no_project_log_pollution(tmp_path, monkeypatch):
 
 
 
+@pytest.fixture(autouse=True)
+def _no_tracking_server(monkeypatch):
+    """Fail a test that points MLflow at a tracking server.
+
+    The config default (``http://localhost:5000``) is the developer's live
+    server; a test that reaches it reads or writes real runs. Tests log to
+    ``tests.fakes.tracker.FakeTracker``, patch ``connect`` / ``mlflow`` in the
+    module under test, or use a ``file:`` store under ``tmp_path``.
+    """
+    import mlflow
+
+    real_set_tracking_uri = mlflow.set_tracking_uri
+
+    def guarded(uri, *args, **kwargs):
+        if str(uri).startswith(("http://", "https://")):
+            raise AssertionError(
+                f"test pointed MLflow at the tracking server {uri} — use "
+                "FakeTracker or patch src.tracking.client.connect"
+            )
+        return real_set_tracking_uri(uri, *args, **kwargs)
+
+    monkeypatch.setattr(mlflow, "set_tracking_uri", guarded)
+
+
 @pytest.fixture
 def sample_config() -> PipelineConfig:
     """Minimal valid PipelineConfig; model defaults fill every other key."""

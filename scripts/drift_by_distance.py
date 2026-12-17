@@ -125,10 +125,9 @@ def select_runs(
     Raises:
         ValueError: If no run matches.
     """
-    import mlflow
+    from src.tracking.client import connect
 
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
-    client = mlflow.MlflowClient()
+    client = connect(cfg.mlflow)
     selected: dict[str, str] = {}
     ref_id = cfg.evaluation.dm_reference_run_id
     if add_reference and ref_id:

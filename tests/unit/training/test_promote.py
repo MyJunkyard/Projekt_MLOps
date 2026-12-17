@@ -1,19 +1,16 @@
 """Unit tests for the challenger → champion promotion (training/promote.py).
 
-The registry is a mocked ``MlflowClient``; scoring is patched
+The registry is an in-memory ``FakeTracker``; scoring is patched
 (``score_on_window``) to return synthetic long-format predictions, so the
 gate, the alias moves and the promotion run are tested without MLflow or a
 superset.
 """
 
-from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
 import pandas as pd
 import pytest
-from mlflow.exceptions import MlflowException
-from mlflow.protos.databricks_pb2 import INVALID_PARAMETER_VALUE
 
 from src.common.errors import TrackingUnavailableError
 from src.config.models import PromotionConfig
@@ -27,6 +24,7 @@ from src.training.promote import (
     gate,
     log_promotion_run,
 )
+from tests.fakes.tracker import FakeTracker
 
 HORIZON = 24
 N_ORIGINS = 28
@@ -56,26 +54,36 @@ def _trajectories(error: float, noise: float = 1.0, seed: int = 0) -> pd.DataFra
     return pd.DataFrame(rows)
 
 
-def _version(version: str, run_id: str, tags: dict | None = None):
-    return SimpleNamespace(version=version, run_id=run_id, tags=tags or {})
+def _registry(
+    name: str = "xgboost",
+    *,
+    champion: bool = True,
+    challenger: bool = True,
+    same: bool = False,
+    challenger_tags: dict | None = None,
+    **kwargs,
+) -> FakeTracker:
+    """A registry with champion v1 (``run-old``) and challenger v2 (``run-new``).
 
-
-def _client(challenger=None, champion=None):
-    """A mocked client whose aliases resolve to the given versions."""
-    client = mock.MagicMock()
-    aliases = {"challenger": challenger, "champion": champion}
-
-    def by_alias(name, alias):
-        version = aliases.get(alias)
-        if version is None:
-            raise MlflowException(
-                f"Registered model alias {alias} not found.",
-                error_code=INVALID_PARAMETER_VALUE,
-            )
-        return version
-
-    client.get_model_version_by_alias.side_effect = by_alias
-    return client
+    ``same`` puts both aliases on v1; ``kwargs`` go to :class:`FakeTracker`.
+    """
+    tracker = FakeTracker(**kwargs)
+    tracker.add_run("run-old")
+    tracker.add_run("run-new")
+    tracker.add_version(
+        name,
+        "run-old",
+        aliases=(("champion",) if champion else ())
+        + (("challenger",) if challenger and same else ()),
+    )
+    if not same:
+        tracker.add_version(
+            name,
+            "run-new",
+            tags=challenger_tags,
+            aliases=("challenger",) if challenger else (),
+        )
+    return tracker
 
 
 @pytest.fixture
@@ -161,8 +169,8 @@ class TestDecide:
 
     def test_no_champion_bootstraps(self, sample_config, scored):
         """Positive: without a champion the challenger is promoted unscored."""
-        client = _client(challenger=_version("3", "run-c"))
-        decision, predictions = decide(sample_config, client, "xgboost")
+        tracker = _registry(champion=False)
+        decision, predictions = decide(sample_config, tracker, "xgboost")
         assert decision.promote is True
         assert "bootstrap" in decision.reason
         assert predictions is None
@@ -171,7 +179,7 @@ class TestDecide:
     def test_no_challenger_raises(self, sample_config, scored):
         """Negative: nothing to promote -> actionable error."""
         with pytest.raises(ValueError, match="make train"):
-            decide(sample_config, _client(), "xgboost")
+            decide(sample_config, _registry(challenger=False), "xgboost")
 
     def test_registry_outage_never_bootstraps(self, sample_config, scored):
         """Negative: a failed champion lookup is an error, not "no champion".
@@ -179,39 +187,30 @@ class TestDecide:
         Otherwise an outage between the two lookups would promote the
         challenger without the gate.
         """
-        client = _client(challenger=_version("3", "run-c"))
-        challenger_lookup = client.get_model_version_by_alias.side_effect
-
-        def by_alias(name, alias):
-            if alias == "champion":
-                raise MlflowException("API request to http://mlflow:5000 failed")
-            return challenger_lookup(name, alias)
-
-        client.get_model_version_by_alias.side_effect = by_alias
+        tracker = _registry(
+            champion=False, unreachable_aliases=frozenset({"champion"})
+        )
         with pytest.raises(TrackingUnavailableError):
-            decide(sample_config, client, "xgboost")
-        client.set_registered_model_alias.assert_not_called()
+            decide(sample_config, tracker, "xgboost")
+        assert ("xgboost", "champion") not in tracker.aliases
         scored.mock.assert_not_called()
 
     def test_baseline_model_type_refused(self, sample_config, scored):
         """Negative: baselines are never candidates."""
-        client = _client(challenger=_version("1", "run-b"))
+        tracker = _registry("baseline_persistence", champion=False)
         with pytest.raises(ValueError, match="Baselines"):
-            decide(sample_config, client, "baseline_persistence")
+            decide(sample_config, tracker, "baseline_persistence")
 
     def test_baseline_tagged_version_refused(self, sample_config, scored):
         """Negative: a version tagged is_baseline is refused too."""
-        client = _client(
-            challenger=_version("1", "run-b", {"is_baseline": "true"})
-        )
+        tracker = _registry(champion=False, challenger_tags={"is_baseline": "true"})
         with pytest.raises(ValueError, match="Baselines"):
-            decide(sample_config, client, "xgboost")
+            decide(sample_config, tracker, "xgboost")
 
     def test_same_version_is_a_no_op(self, sample_config, scored):
         """Negative: challenger == champion -> keep, nothing scored."""
-        version = _version("4", "run-x")
         decision, predictions = decide(
-            sample_config, _client(challenger=version, champion=version), "xgboost"
+            sample_config, _registry(same=True), "xgboost"
         )
         assert decision.promote is False and predictions is None
         scored.mock.assert_not_called()
@@ -219,10 +218,7 @@ class TestDecide:
     def test_better_challenger_promoted(self, sample_config, scored):
         """Positive: a clearly better challenger passes the gate."""
         scored.set(challenger_err=5.0, champion_err=10.0)
-        client = _client(
-            challenger=_version("5", "run-new"), champion=_version("4", "run-old")
-        )
-        decision, predictions = decide(sample_config, client, "xgboost")
+        decision, predictions = decide(sample_config, _registry(), "xgboost")
         assert decision.promote is True
         assert decision.mae_challenger < decision.mae_champion
         assert decision.dm_mode == "trajectory"
@@ -233,10 +229,7 @@ class TestDecide:
     def test_worse_challenger_kept(self, sample_config, scored):
         """Negative: a worse challenger keeps the champion."""
         scored.set(challenger_err=12.0, champion_err=10.0)
-        client = _client(
-            challenger=_version("5", "run-new"), champion=_version("4", "run-old")
-        )
-        decision, _ = decide(sample_config, client, "xgboost")
+        decision, _ = decide(sample_config, _registry(), "xgboost")
         assert decision.promote is False
         assert decision.dm_statistic > 0
 
@@ -248,18 +241,15 @@ class TestDecide:
             challenger,
             champion.drop(columns=["origin_timestamp", "horizon_step", "lead"]),
         )
-        client = _client(
-            challenger=_version("5", "run-new"), champion=_version("4", "run-old")
-        )
-        decision, _ = decide(sample_config, client, "xgboost")
+        decision, _ = decide(sample_config, _registry(), "xgboost")
         assert decision.dm_mode == "one_step"
         assert decision.n_pairs == N_ORIGINS * HORIZON
 
 
-def _decision(promote_: bool, champion: str | None = "4") -> PromotionDecision:
+def _decision(promote_: bool, champion: str | None = "1") -> PromotionDecision:
     return PromotionDecision(
         model_type="xgboost",
-        challenger_version="5",
+        challenger_version="2",
         challenger_run_id="run-new",
         champion_version=champion,
         champion_run_id=None if champion is None else "run-old",
@@ -279,51 +269,45 @@ class TestApplyPromotion:
 
     def test_moves_champion_and_tags(self, sample_config):
         """Positive: champion -> challenger version; old champion retired."""
-        client = mock.MagicMock()
-        apply_promotion(sample_config, client, _decision(True))
-        client.set_registered_model_alias.assert_called_once_with(
-            name="xgboost", alias="champion", version="5"
-        )
-        tags = {c.args[1:3] for c in client.set_model_version_tag.call_args_list}
-        assert {("5", "promoted"), ("5", "promoted_at"), ("4", "retired_at")} <= tags
-        client.set_tag.assert_called_once_with("run-new", "promoted", "true")
+        tracker = _registry()
+        apply_promotion(sample_config, tracker, _decision(True))
+        assert tracker.aliases[("xgboost", "champion")] == "2"
+        new, old = tracker.version("xgboost", "2"), tracker.version("xgboost", "1")
+        assert new.tags["promoted"] == "true" and "promoted_at" in new.tags
+        assert "retired_at" in old.tags and "promoted" not in old.tags
+        assert tracker.runs["run-new"].tags == {"promoted": "true"}
 
     def test_bootstrap_retires_nothing(self, sample_config):
         """Negative: without an old champion nothing is retired."""
-        client = mock.MagicMock()
-        apply_promotion(sample_config, client, _decision(True, champion=None))
-        tags = {c.args[2] for c in client.set_model_version_tag.call_args_list}
-        assert "retired_at" not in tags
+        tracker = _registry(champion=False)
+        apply_promotion(sample_config, tracker, _decision(True, champion=None))
+        assert not any(
+            "retired_at" in version.tags for version in tracker.versions["xgboost"]
+        )
 
 
 class TestLogPromotionRun:
     """The promotion run records the decision."""
 
-    @mock.patch("src.training.promote.log_predictions_artifact")
-    @mock.patch("src.training.promote.mlflow")
-    def test_logged(self, mock_mlflow, mock_log_preds, sample_config):
+    def test_logged(self, sample_config):
         """Positive: tags, params, metrics and both prediction sets."""
-        mock_mlflow.start_run.return_value.__enter__.return_value.info.run_id = "p1"
+        tracker = FakeTracker()
         frames = (_trajectories(1.0), _trajectories(2.0))
-        run_id = log_promotion_run(sample_config, _decision(True), frames)
+        run_id = log_promotion_run(sample_config, tracker, _decision(True), frames)
 
-        assert run_id == "p1"
-        tags = mock_mlflow.set_tags.call_args.args[0]
-        assert tags["kind"] == "promotion" and tags["decision"] == "promote"
-        params = mock_mlflow.log_params.call_args.args[0]
-        assert params["challenger_version"] == "5"
-        assert params["champion_version"] == "4"
-        metrics = mock_mlflow.log_metrics.call_args.args[0]
-        assert metrics["dm_pvalue"] == 0.04 and metrics["mae_champion"] == 10.0
-        mock_mlflow.log_metric.assert_called_once_with("promoted", 1.0)
-        names = [c.args[1] for c in mock_log_preds.call_args_list]
-        assert names == [CHALLENGER_PREDICTIONS, CHAMPION_PREDICTIONS]
+        run = tracker.run
+        assert run_id == run.run_id and run.run_name == "promote-xgboost"
+        assert run.tags["kind"] == "promotion" and run.tags["decision"] == "promote"
+        assert run.params["challenger_version"] == "2"
+        assert run.params["champion_version"] == "1"
+        assert run.metrics["dm_pvalue"] == 0.04 and run.metrics["mae_champion"] == 10.0
+        assert run.metrics["promoted"] == 1.0
+        assert sorted(run.artifacts) == sorted(
+            [CHALLENGER_PREDICTIONS, CHAMPION_PREDICTIONS]
+        )
+        pd.testing.assert_frame_equal(run.artifacts[CHALLENGER_PREDICTIONS], frames[0])
 
-    @mock.patch("src.training.promote.log_predictions_artifact")
-    @mock.patch("src.training.promote.mlflow")
-    def test_bootstrap_has_no_predictions(
-        self, mock_mlflow, mock_log_preds, sample_config
-    ):
+    def test_bootstrap_has_no_predictions(self, sample_config):
         """Negative: nothing scored -> no prediction artifacts, no None metrics."""
         decision = PromotionDecision(
             model_type="xgboost",
@@ -334,58 +318,62 @@ class TestLogPromotionRun:
             promote=True,
             reason="no champion yet (bootstrap)",
         )
-        log_promotion_run(sample_config, decision, None)
-        assert mock_mlflow.log_metrics.call_args.args[0] == {}
-        mock_log_preds.assert_not_called()
+        tracker = FakeTracker()
+        log_promotion_run(sample_config, tracker, decision, None)
+        assert tracker.run.metrics == {"promoted": 1.0}
+        assert tracker.run.artifacts == {}
 
 
 class TestMain:
-    """End-to-end command flow with a mocked registry."""
+    """End-to-end command flow with an in-memory registry."""
 
     @pytest.fixture
-    def env(self, monkeypatch, sample_config, scored):
+    def tracker(self, monkeypatch, sample_config):
         monkeypatch.setattr(promote, "load_config", lambda: sample_config)
-        client = _client(
-            challenger=_version("5", "run-new"), champion=_version("4", "run-old")
-        )
-        mlflow_mock = mock.MagicMock()
-        mlflow_mock.MlflowClient.return_value = client
-        mlflow_mock.start_run.return_value.__enter__.return_value.info.run_id = "p1"
-        monkeypatch.setattr(promote, "mlflow", mlflow_mock)
-        monkeypatch.setattr(promote, "log_predictions_artifact", mock.MagicMock())
-        return SimpleNamespace(client=client, mlflow=mlflow_mock, scored=scored)
+        return _registry()
 
-    def test_dry_run_moves_nothing(self, env):
+    @staticmethod
+    def _logged_runs(tracker: FakeTracker) -> list[str]:
+        return [r for r in tracker.runs if r not in {"run-old", "run-new"}]
+
+    def test_dry_run_moves_nothing(self, tracker, scored):
         """Negative: dry run logs no run and moves no alias."""
-        env.scored.set(challenger_err=5.0, champion_err=10.0)
-        decision = promote.main(dry_run=True)
+        scored.set(challenger_err=5.0, champion_err=10.0)
+        decision = promote.main(dry_run=True, tracker=tracker)
         assert decision.promote is True
-        env.client.set_registered_model_alias.assert_not_called()
-        env.client.set_model_version_tag.assert_not_called()
-        env.mlflow.start_run.assert_not_called()
+        assert tracker.aliases[("xgboost", "champion")] == "1"
+        assert all(not v.tags for v in tracker.versions["xgboost"])
+        assert self._logged_runs(tracker) == []
 
-    def test_promotes_and_logs(self, env):
+    def test_promotes_and_logs(self, tracker, scored):
         """Positive: a passing challenger is promoted and the run logged."""
-        env.scored.set(challenger_err=5.0, champion_err=10.0)
-        promote.main()
-        env.mlflow.start_run.assert_called_once()
-        env.client.set_registered_model_alias.assert_called_once_with(
-            name="xgboost", alias="champion", version="5"
-        )
+        scored.set(challenger_err=5.0, champion_err=10.0)
+        promote.main(tracker=tracker)
+        assert len(self._logged_runs(tracker)) == 1
+        assert tracker.aliases[("xgboost", "champion")] == "2"
 
-    def test_keep_logs_but_moves_nothing(self, env):
+    def test_keep_logs_but_moves_nothing(self, tracker, scored):
         """Negative: a failing challenger is logged, the champion stays."""
-        env.scored.set(challenger_err=12.0, champion_err=10.0)
-        decision = promote.main(model_type="xgboost")
+        scored.set(challenger_err=12.0, champion_err=10.0)
+        decision = promote.main(model_type="xgboost", tracker=tracker)
         assert decision.promote is False
-        env.mlflow.start_run.assert_called_once()
-        env.client.set_registered_model_alias.assert_not_called()
+        assert len(self._logged_runs(tracker)) == 1
+        assert tracker.aliases[("xgboost", "champion")] == "1"
 
-    def test_already_champion_logs_nothing(self, env, monkeypatch):
+    def test_already_champion_logs_nothing(self, monkeypatch, sample_config, scored):
         """Negative: re-running after a promotion leaves no run behind."""
-        version = _version("5", "run-new")
-        client = _client(challenger=version, champion=version)
-        env.mlflow.MlflowClient.return_value = client
+        monkeypatch.setattr(promote, "load_config", lambda: sample_config)
+        tracker = _registry(same=True)
+        promote.main(tracker=tracker)
+        assert self._logged_runs(tracker) == []
+        assert tracker.aliases[("xgboost", "champion")] == "1"
+
+    def test_default_tracker_is_the_configured_server(
+        self, monkeypatch, sample_config, scored
+    ):
+        """Positive: without a tracker the configured MLflow server is used."""
+        monkeypatch.setattr(promote, "load_config", lambda: sample_config)
+        built = mock.MagicMock(return_value=_registry(same=True))
+        monkeypatch.setattr(promote, "MlflowTracker", built)
         promote.main()
-        env.mlflow.start_run.assert_not_called()
-        client.set_registered_model_alias.assert_not_called()
+        built.assert_called_once_with(sample_config.mlflow)

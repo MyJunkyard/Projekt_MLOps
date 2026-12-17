@@ -171,15 +171,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     previous = os.environ.get(CONFIG_ENV_VAR)
     try:
-        import mlflow
-
         from src.common.selection import open_superset
         from src.modeling.baselines import target_lookup
+        from src.tracking.client import connect
 
         os.environ[CONFIG_ENV_VAR] = str(args.config)
         cfg = load_config()
-        mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
-        client = mlflow.MlflowClient()
+        client = connect(cfg.mlflow)
         experiment = client.get_experiment_by_name(cfg.mlflow.experiment_name)
         if experiment is None:
             raise ValueError(

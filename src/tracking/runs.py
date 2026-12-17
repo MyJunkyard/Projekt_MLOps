@@ -20,6 +20,7 @@ from src.common.splits import resolve_split_for_frame, split_from_params
 from src.common.superset import selection_summary
 from src.config.models import DataConfig, PipelineConfig
 from src.tracking.artifacts import LOGGED_CONFIG, predictions_artifact
+from src.tracking.client import connect
 from src.tracking.errors import alias_version, is_not_found, unavailable
 from src.tracking.schema_artifact import (
     SchemaConnectionError,
@@ -93,7 +94,7 @@ def load_model_from_registry(
     Returns:
         The loaded estimator.
     """
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
+    connect(cfg.mlflow)
     if run_id is not None:
         model_uri = f"runs:/{run_id}/model"
     else:
@@ -272,10 +273,10 @@ def get_model_run_id(
     Raises:
         TrackingUnavailableError: When the registry could not be asked.
     """
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
+    client = connect(cfg.mlflow)
     name = model_type or cfg.serving.default_model_type
     alias = alias or cfg.mlflow.champion_alias
-    version = alias_version(mlflow.MlflowClient(), name, alias)
+    version = alias_version(client, name, alias)
     if version is None:
         logger.warning("Model %s has no '%s' alias", name, alias)
         return None
@@ -308,7 +309,7 @@ def log_evaluation_results(
         run_id: Optional MLflow run ID to attach the results to; ``None``
             resolves the champion run via the alias.
     """
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
+    connect(cfg.mlflow)
     if run_id is None:
         run_id = get_model_run_id(cfg)
 
@@ -369,13 +370,13 @@ def resolve_run_columns(
             (the superset was rebuilt without a needed feature block, or the
             scored model was trained against a different superset).
     """
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
     available = set(schema.feature_names())
     run_schema: FeatureSchema | None = None
     if run_id is None:
         run_id = get_model_run_id(cfg)
 
     if run_id is not None:
+        connect(cfg.mlflow)
         try:
             run_schema = read_feature_schema(run_id, artifact_root=None)
             if run_schema is not None:
@@ -509,7 +510,7 @@ def log_to_run(
         metrics: Metric values by name.
         tags: Tag values by name.
     """
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
+    connect(cfg.mlflow)
     with mlflow.start_run(run_id=run_id):
         for metric, number in (metrics or {}).items():
             mlflow.log_metric(metric, number)

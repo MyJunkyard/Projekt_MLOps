@@ -76,8 +76,9 @@ from src.modeling.sequence import (
     requires_context,
 )
 from src.monitoring.main import monitor
+from src.tracking.client import MlflowTracker, Tracker
 from src.tracking.runs import log_evaluation_results
-from src.tracking.training_runs import log_to_mlflow
+from src.tracking.training_runs import RunRecord, log_training_run
 from src.training.ensemble import DirectEnsemble
 from src.training.fitting import FitResult, SequenceInputs, fit_model
 from src.training.loader import load_model, load_superset_features
@@ -153,14 +154,14 @@ def _run_name(cfg: PipelineConfig) -> str:
     return name
 
 
-def _model_tags(model: Any, output_horizon: int | None = None) -> dict[str, str] | None:
+def _model_tags(model: Any, output_horizon: int | None = None) -> dict[str, str]:
     """Model-version tags serving uses to refuse what it cannot serve yet."""
     tags: dict[str, str] = {}
     if requires_context(model):
         tags["requires_context"] = "true"
     if output_horizon is not None and output_horizon > 1:
         tags["output_horizon"] = str(output_horizon)
-    return tags or None
+    return tags
 
 
 def _attach_val_analysis(
@@ -300,7 +301,7 @@ def _refuse_sequence_model(model: Any, cfg: PipelineConfig) -> None:
 
 
 def _run_single_step(
-    cfg: PipelineConfig, loaded: Any, naive_period: int
+    cfg: PipelineConfig, loaded: Any, naive_period: int, tracker: Tracker
 ) -> TrainOutcome:
     """Fit one model over every target period and score it on the val split."""
     if isinstance(loaded, HorizonBundle):
@@ -352,23 +353,26 @@ def _run_single_step(
     )
 
     logger.info("Logging %s to MLflow", cfg.model.model_type)
-    primary_run_id = log_to_mlflow(
-        model,
-        metrics,
+    primary_run_id = log_training_run(
+        tracker,
         cfg,
-        registered_model_name=str(cfg.model.model_type),
-        feature_names=feature_names,
-        feature_schema=subset_schema,
-        run_name=_run_name(cfg),
-        promote_to_production=True,
-        row_counts=row_counts,
-        best_iteration=fit.best_iteration,
-        best_score=fit.best_score,
-        naive_period_resolved=naive_period,
-        predictions=predictions_val,
-        learning_curve=fit.learning_curve,
-        training_history=fit.training_history,
-        model_tags=_model_tags(model),
+        RunRecord(
+            model=model,
+            metrics=metrics,
+            registered_model_name=str(cfg.model.model_type),
+            run_name=_run_name(cfg),
+            candidate=True,
+            feature_names=feature_names,
+            feature_schema=subset_schema,
+            row_counts=row_counts,
+            best_iteration=fit.best_iteration,
+            best_score=fit.best_score,
+            naive_period_resolved=naive_period,
+            predictions=predictions_val,
+            learning_curve=fit.learning_curve,
+            training_history=fit.training_history,
+            model_tags=_model_tags(model),
+        ),
     )
 
     _attach_val_analysis(
@@ -415,6 +419,7 @@ def _single_step_predictions(
 
 def _finish_multi_step(
     cfg: PipelineConfig,
+    tracker: Tracker,
     bundle: HorizonBundle,
     model: Any,
     Y_pred_val: np.ndarray,
@@ -457,25 +462,29 @@ def _finish_multi_step(
     )
 
     predictions_val = long_predictions(val, bundle.layout, Y_pred_val)
-    primary_run_id = log_to_mlflow(
-        model,
-        metrics,
+    primary_run_id = log_training_run(
+        tracker,
         cfg,
-        registered_model_name=str(cfg.model.model_type),
-        feature_names=feature_names,
-        feature_schema=schema,
-        run_name=_run_name(cfg),
-        promote_to_production=True,
-        row_counts=bundle.row_counts,
-        best_iteration=fit.best_iteration,
-        best_score=fit.best_score,
-        naive_period_resolved=naive_period,
-        predictions=predictions_val,
-        learning_curve=learning_curve if learning_curve is not None
-        else fit.learning_curve,
-        training_history=fit.training_history,
-        model_tags=_model_tags(
-            model, output_horizon=bundle.horizon if multi_output else None
+        RunRecord(
+            model=model,
+            metrics=metrics,
+            registered_model_name=str(cfg.model.model_type),
+            run_name=_run_name(cfg),
+            candidate=True,
+            feature_names=feature_names,
+            feature_schema=schema,
+            row_counts=bundle.row_counts,
+            best_iteration=fit.best_iteration,
+            best_score=fit.best_score,
+            naive_period_resolved=naive_period,
+            predictions=predictions_val,
+            learning_curve=learning_curve
+            if learning_curve is not None
+            else fit.learning_curve,
+            training_history=fit.training_history,
+            model_tags=_model_tags(
+                model, output_horizon=bundle.horizon if multi_output else None
+            ),
         ),
     )
 
@@ -511,7 +520,9 @@ def _finish_multi_step(
     )
 
 
-def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOutcome:
+def _run_direct(
+    cfg: PipelineConfig, loaded: Any, naive_period: int, tracker: Tracker
+) -> TrainOutcome:
     """One model per step h (fit on ``y_h``), wrapped in a DirectEnsemble.
 
     With ``model.target_transform`` every step model is fitted on the
@@ -553,6 +564,7 @@ def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     }
     return _finish_multi_step(
         cfg,
+        tracker,
         bundle,
         ensemble,
         ensemble.predict_steps(bundle.parts[1].X_steps),
@@ -565,7 +577,9 @@ def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     )
 
 
-def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOutcome:
+def _run_shared(
+    cfg: PipelineConfig, loaded: Any, naive_period: int, tracker: Tracker
+) -> TrainOutcome:
     """One model on the stacked ``(origin, step)`` dataset (``horizon_step``)."""
     bundle = _require_bundle(loaded, "shared")
     train, val = bundle.parts[0], bundle.parts[1]
@@ -592,6 +606,7 @@ def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     Y_pred = unstack_shared(model.predict(X_va), len(val), bundle.horizon)
     return _finish_multi_step(
         cfg,
+        tracker,
         bundle,
         model,
         Y_pred,
@@ -603,7 +618,9 @@ def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     )
 
 
-def _run_native(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOutcome:
+def _run_native(
+    cfg: PipelineConfig, loaded: Any, naive_period: int, tracker: Tracker
+) -> TrainOutcome:
     """A natively multi-horizon sequence model decodes all H steps itself.
 
     Every origin becomes one sample: the superset rows before it (encoder)
@@ -646,6 +663,7 @@ def _run_native(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     )
     return _finish_multi_step(
         cfg,
+        tracker,
         bundle,
         model,
         model.predict(val),
@@ -656,7 +674,9 @@ def _run_native(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     )
 
 
-_STRATEGY_RUNNERS: dict[str, Callable[[PipelineConfig, Any, int], TrainOutcome]] = {
+_STRATEGY_RUNNERS: dict[
+    str, Callable[[PipelineConfig, Any, int, Tracker], TrainOutcome]
+] = {
     "single_step": _run_single_step,
     "direct": _run_direct,
     "shared": _run_shared,
@@ -670,7 +690,7 @@ _STRATEGY_RUNNERS: dict[str, Callable[[PipelineConfig, Any, int], TrainOutcome]]
 
 
 def _train_baselines(
-    cfg: PipelineConfig, inputs: BaselineInputs, naive_period: int
+    cfg: PipelineConfig, tracker: Tracker, inputs: BaselineInputs, naive_period: int
 ) -> dict[str, dict[str, float]]:
     """Forecast, score and log both baselines (registered, never promoted).
 
@@ -709,16 +729,19 @@ def _train_baselines(
         )
         for name, value in metrics.items():
             logger.debug("%s baseline validation %s: %.4f", label, name, value)
-        log_to_mlflow(
-            baseline_model,
-            metrics,
+        log_training_run(
+            tracker,
             cfg,
-            registered_model_name=registered,
-            run_name=run_name,
-            row_counts=inputs.row_counts,
-            is_baseline=True,
-            naive_period_resolved=naive_period,
-            predictions=inputs.predictions(Y_pred),
+            RunRecord(
+                model=baseline_model,
+                metrics=metrics,
+                registered_model_name=registered,
+                run_name=run_name,
+                is_baseline=True,
+                row_counts=inputs.row_counts,
+                naive_period_resolved=naive_period,
+                predictions=inputs.predictions(Y_pred),
+            ),
         )
         results[label] = metrics
     return results
@@ -761,9 +784,10 @@ def main() -> str:
             f"{sorted(_STRATEGY_RUNNERS)}"
         )
     logger.info("Loading features from the superset (strategy=%s)", strategy)
-    outcome = runner(cfg, load_superset_features(cfg), naive_period)
+    tracker = MlflowTracker(cfg.mlflow)
+    outcome = runner(cfg, load_superset_features(cfg), naive_period, tracker)
 
-    baselines = _train_baselines(cfg, outcome.baseline, naive_period)
+    baselines = _train_baselines(cfg, tracker, outcome.baseline, naive_period)
     _attach_val_diagnostics(cfg, outcome)
     _monitor_after_train(cfg, outcome.run_id)
 

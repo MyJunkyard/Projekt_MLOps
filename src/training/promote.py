@@ -29,7 +29,6 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
-import mlflow
 import numpy as np
 import pandas as pd
 
@@ -43,7 +42,7 @@ from src.modeling.comparison import (
     PairedComparison,
     compare_frames,
 )
-from src.tracking.errors import alias_version
+from src.tracking.client import MlflowTracker, ModelVersionInfo, Tracker
 from src.tracking.runs import get_run_split
 from src.tracking.tags import KIND_TAG, PROMOTED_TAG, STAGE
 from src.tracking.training_runs import log_predictions_artifact
@@ -135,20 +134,7 @@ def gate(
     )
 
 
-def _version_by_alias(
-    client: mlflow.MlflowClient, model_type: str, alias: str
-) -> Any | None:
-    """The model version holding ``alias``, or ``None`` when it does not exist.
-
-    Raises:
-        TrackingUnavailableError: When the registry could not be asked — an
-            outage must not look like "no champion" (that would promote the
-            challenger without the gate).
-    """
-    return alias_version(client, model_type, alias)
-
-
-def _is_baseline(model_type: str, version: Any) -> bool:
+def _is_baseline(model_type: str, version: ModelVersionInfo) -> bool:
     """Whether a registered version is a baseline (never a candidate)."""
     tags = dict(getattr(version, "tags", None) or {})
     return model_type.startswith(_BASELINE_PREFIX) or tags.get("is_baseline") == "true"
@@ -204,13 +190,13 @@ def score_on_window(
 
 
 def decide(
-    cfg: PipelineConfig, client: mlflow.MlflowClient, model_type: str
+    cfg: PipelineConfig, tracker: Tracker, model_type: str
 ) -> tuple[PromotionDecision, tuple[pd.DataFrame, pd.DataFrame] | None]:
     """Resolve the aliases, score both models and apply the gate.
 
     Args:
         cfg: The validated config.
-        client: MLflow client.
+        tracker: The registry holding both aliases.
         model_type: Registered-model name.
 
     Returns:
@@ -220,9 +206,12 @@ def decide(
 
     Raises:
         ValueError: For a baseline model type or when no challenger exists.
+        TrackingUnavailableError: When the registry could not be asked — an
+            outage must not look like "no champion" (that would promote the
+            challenger without the gate).
     """
     mlflow_cfg = cfg.mlflow
-    challenger = _version_by_alias(client, model_type, mlflow_cfg.challenger_alias)
+    challenger = tracker.version_by_alias(model_type, mlflow_cfg.challenger_alias)
     if challenger is None:
         logger.error(
             "no '%s' alias on model %s", mlflow_cfg.challenger_alias, model_type
@@ -235,7 +224,7 @@ def decide(
         logger.error("baseline model %s cannot be promoted", model_type)
         raise ValueError(f"Baselines are never promoted ({model_type!r}).")
 
-    champion = _version_by_alias(client, model_type, mlflow_cfg.champion_alias)
+    champion = tracker.version_by_alias(model_type, mlflow_cfg.champion_alias)
     base = PromotionDecision(
         model_type=model_type,
         challenger_version=str(challenger.version),
@@ -276,6 +265,7 @@ def decide(
 
 def log_promotion_run(
     cfg: PipelineConfig,
+    tracker: Tracker,
     decision: PromotionDecision,
     predictions: tuple[pd.DataFrame, pd.DataFrame] | None,
 ) -> str:
@@ -283,15 +273,15 @@ def log_promotion_run(
 
     Args:
         cfg: The validated config.
+        tracker: Where the run is logged.
         decision: The promotion decision.
         predictions: Both prediction sets, when the models were scored.
 
     Returns:
         The promotion run id.
     """
-    mlflow.set_experiment(cfg.mlflow.experiment_name)
-    with mlflow.start_run(run_name=f"promote-{decision.model_type}") as run:
-        mlflow.set_tags(
+    with tracker.start_run(run_name=f"promote-{decision.model_type}") as run_id:
+        tracker.set_tags(
             {
                 KIND_TAG: PROMOTION_KIND,
                 "stage": STAGE,
@@ -300,7 +290,7 @@ def log_promotion_run(
                 "reason": decision.reason,
             }
         )
-        mlflow.log_params(
+        tracker.log_params(
             {
                 "challenger_version": decision.challenger_version,
                 "challenger_run_id": decision.challenger_run_id,
@@ -318,37 +308,34 @@ def log_promotion_run(
             "dm_pvalue": decision.dm_p_value,
             "n_pairs": decision.n_pairs,
         }
-        mlflow.log_metrics({k: float(v) for k, v in metrics.items() if v is not None})
-        mlflow.log_metric("promoted", 1.0 if decision.promote else 0.0)
+        logged = {k: float(v) for k, v in metrics.items() if v is not None}
+        logged["promoted"] = 1.0 if decision.promote else 0.0
+        tracker.log_metrics(logged)
         if predictions is not None:
-            log_predictions_artifact(predictions[0], CHALLENGER_PREDICTIONS)
-            log_predictions_artifact(predictions[1], CHAMPION_PREDICTIONS)
-        return str(run.info.run_id)
+            log_predictions_artifact(tracker, predictions[0], CHALLENGER_PREDICTIONS)
+            log_predictions_artifact(tracker, predictions[1], CHAMPION_PREDICTIONS)
+    return run_id
 
 
 def apply_promotion(
-    cfg: PipelineConfig, client: mlflow.MlflowClient, decision: PromotionDecision
+    cfg: PipelineConfig, tracker: Tracker, decision: PromotionDecision
 ) -> None:
     """Move the champion alias to the challenger and tag both versions.
 
     Args:
         cfg: The validated config.
-        client: MLflow client.
+        tracker: The registry holding the aliases.
         decision: A decision with ``promote=True``.
     """
     name = decision.model_type
     now = datetime.now(UTC).isoformat(timespec="seconds")
-    client.set_registered_model_alias(
-        name=name, alias=cfg.mlflow.champion_alias, version=decision.challenger_version
-    )
     version = decision.challenger_version
-    client.set_model_version_tag(name, version, PROMOTED_TAG, "true")
-    client.set_model_version_tag(name, version, PROMOTED_AT_TAG, now)
-    client.set_tag(decision.challenger_run_id, PROMOTED_TAG, "true")
+    tracker.set_alias(name, cfg.mlflow.champion_alias, version)
+    tracker.set_version_tag(name, version, PROMOTED_TAG, "true")
+    tracker.set_version_tag(name, version, PROMOTED_AT_TAG, now)
+    tracker.set_run_tag(decision.challenger_run_id, PROMOTED_TAG, "true")
     if decision.champion_version is not None:
-        client.set_model_version_tag(
-            name, decision.champion_version, RETIRED_AT_TAG, now
-        )
+        tracker.set_version_tag(name, decision.champion_version, RETIRED_AT_TAG, now)
     logger.info(
         "Model %s version %s set as '%s' alias (was %s)",
         name,
@@ -367,13 +354,18 @@ def _summary(decision: PromotionDecision) -> str:
     )
 
 
-def main(model_type: str | None = None, dry_run: bool = False) -> PromotionDecision:
+def main(
+    model_type: str | None = None,
+    dry_run: bool = False,
+    tracker: Tracker | None = None,
+) -> PromotionDecision:
     """Run the promotion check for one registered model.
 
     Args:
         model_type: Registered-model name (default
             ``serving.default_model_type``).
         dry_run: Only report the decision: no promotion run, no alias move.
+        tracker: Tracking server (default: the configured MLflow server).
 
     Returns:
         The decision.
@@ -384,10 +376,9 @@ def main(model_type: str | None = None, dry_run: bool = False) -> PromotionDecis
     setup_logging(cfg.logging)
     logger.info("Stage: promote")
     model_type = model_type or cfg.serving.default_model_type
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
-    client = mlflow.MlflowClient()
+    tracker = tracker or MlflowTracker(cfg.mlflow)
 
-    decision, predictions = decide(cfg, client, model_type)
+    decision, predictions = decide(cfg, tracker, model_type)
     logger.info("%s", _summary(decision))
     if dry_run:
         logger.info("dry run: no promotion run logged, aliases unchanged")
@@ -395,10 +386,10 @@ def main(model_type: str | None = None, dry_run: bool = False) -> PromotionDecis
     if decision.challenger_version == decision.champion_version:
         return decision  # nothing was compared; re-runs leave no runs behind
 
-    run_id = log_promotion_run(cfg, decision, predictions)
+    run_id = log_promotion_run(cfg, tracker, decision, predictions)
     logger.info("promotion run %s logged", run_id)
     if decision.promote:
-        apply_promotion(cfg, client, decision)
+        apply_promotion(cfg, tracker, decision)
     logger.info("Promote complete")
     return decision
 

@@ -27,14 +27,13 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-import mlflow
-
 from src.common.columns import HORIZON_STEP_COL
 from src.common.errors import ConfigError
 from src.common.schema import FeatureSchema
 from src.config.models import PipelineConfig
 from src.features.lookback import encoder_context_hours
 from src.modeling.sequence import requires_context
+from src.tracking.client import connect
 from src.tracking.errors import alias_version
 from src.tracking.runs import (
     get_run_temporal,
@@ -156,13 +155,13 @@ def load_served_model(
         ModelDependencyError: If the model needs an extra that is not
             installed (``models`` or ``deep``).
     """
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
+    client = connect(cfg.mlflow)
     name = model_type or cfg.serving.default_model_type
     version: str | None = None
     tags: dict[str, str] = {}
     if run_id is None:
         alias = cfg.mlflow.champion_alias
-        info = alias_version(mlflow.MlflowClient(), name, alias)
+        info = alias_version(client, name, alias)
         if info is None:
             raise ValueError(f"model {name} has no {alias!r} alias")
         version, run_id, tags = (

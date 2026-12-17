@@ -433,8 +433,12 @@ class TestAppFactory:
                 raise answer
             return answer
 
-        with TestClient(create_app(serving_cfg, loader=flaky)) as client:
+        with (
+            mock.patch("src.serving.app.connect") as connect,
+            TestClient(create_app(serving_cfg, loader=flaky)) as client,
+        ):
             body = client.get("/health").json()
+        connect.assert_called_once_with(serving_cfg.mlflow)
         assert calls == [DEFAULT, DEFAULT]
         assert body["models"][DEFAULT]["version"] == "5"
 

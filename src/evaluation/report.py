@@ -33,6 +33,7 @@ import mlflow
 from src.config import load_config
 from src.config.models import DMMode, PipelineConfig
 from src.modeling import comparison
+from src.tracking.client import connect
 from src.tracking.runs import log_to_run, read_predictions
 
 MODULE_LOGGER_NAME = "src.evaluation.report"
@@ -271,8 +272,7 @@ def build_report(
             dm_mode=dm_mode,
         )
 
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
-    client = mlflow.MlflowClient()
+    client = connect(cfg.mlflow)
     experiment = client.get_experiment_by_name(cfg.mlflow.experiment_name)
     if experiment is None:
         return (
@@ -370,8 +370,7 @@ def build_dm_report(
             f"{ref_id} — cannot compare a run to itself."
         )
 
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
-    client = mlflow.MlflowClient()
+    client = connect(cfg.mlflow)
     experiment = client.get_experiment_by_name(cfg.mlflow.experiment_name)
     if experiment is None:
         return (

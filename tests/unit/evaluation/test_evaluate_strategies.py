@@ -136,9 +136,10 @@ class TestEvaluateMultiStep:
 class TestSharedRunColumns:
     """``resolve_run_columns`` for a shared run (schema has horizon_step)."""
 
+    @mock.patch("src.tracking.runs.connect")
     @mock.patch("src.tracking.runs.read_feature_schema")
     def test_horizon_step_kept_and_not_required_in_superset(
-        self, mock_read, sample_superset_frame
+        self, mock_read, mock_connect, sample_superset_frame
     ):
         """Positive: the run's columns (incl. horizon_step) come back in order.
 
@@ -153,8 +154,11 @@ class TestSharedRunColumns:
         assert cols == [*FEATURES, "horizon_step"]
         assert subset.feature_names() == FEATURES
 
+    @mock.patch("src.tracking.runs.connect")
     @mock.patch("src.tracking.runs.read_feature_schema")
-    def test_other_missing_column_still_fails(self, mock_read, sample_superset_frame):
+    def test_other_missing_column_still_fails(
+        self, mock_read, mock_connect, sample_superset_frame
+    ):
         """Negative: only horizon_step is exempt from the superset check."""
         from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
         from src.tracking.runs import resolve_run_columns

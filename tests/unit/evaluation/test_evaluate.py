@@ -328,10 +328,10 @@ class TestResidualAnalysisPlots:
 
 
 class TestGetModelRunId:
-    @mock.patch("src.tracking.runs.mlflow")
-    def test_returns_run_id_from_alias(self, mock_mlflow, sample_config):
+    @mock.patch("src.tracking.runs.connect")
+    def test_returns_run_id_from_alias(self, mock_connect, sample_config):
         """Positive: resolves the training run ID from the champion alias."""
-        mock_client = mock_mlflow.MlflowClient.return_value
+        mock_client = mock_connect.return_value
         mock_client.get_model_version_by_alias.return_value.run_id = "train-run-1"
 
         run_id = get_model_run_id(sample_config)
@@ -342,10 +342,10 @@ class TestGetModelRunId:
             sample_config.mlflow.champion_alias,
         )
 
-    @mock.patch("src.tracking.runs.mlflow")
-    def test_other_alias(self, mock_mlflow, sample_config):
+    @mock.patch("src.tracking.runs.connect")
+    def test_other_alias(self, mock_connect, sample_config):
         """Positive: an explicit alias replaces mlflow.champion_alias."""
-        mock_client = mock_mlflow.MlflowClient.return_value
+        mock_client = mock_connect.return_value
         mock_client.get_model_version_by_alias.return_value.run_id = "chal-1"
 
         assert get_model_run_id(sample_config, "lstm", alias="challenger") == "chal-1"
@@ -353,24 +353,24 @@ class TestGetModelRunId:
             "lstm", "challenger"
         )
 
-    @mock.patch("src.tracking.runs.mlflow")
+    @mock.patch("src.tracking.runs.connect")
     def test_returns_none_when_the_alias_does_not_exist(
-        self, mock_mlflow, sample_config
+        self, mock_connect, sample_config
     ):
         """Positive: no champion yet is None (callers apply their fallback)."""
-        client = mock_mlflow.MlflowClient.return_value
+        client = mock_connect.return_value
         client.get_model_version_by_alias.side_effect = MlflowException(
             "Registered model alias champion not found.",
             error_code=INVALID_PARAMETER_VALUE,
         )
         assert get_model_run_id(sample_config) is None
 
-    @mock.patch("src.tracking.runs.mlflow")
+    @mock.patch("src.tracking.runs.connect")
     def test_raises_when_the_registry_is_unreachable(
-        self, mock_mlflow, sample_config
+        self, mock_connect, sample_config
     ):
         """Negative: an outage is never read as "no champion"."""
-        client = mock_mlflow.MlflowClient.return_value
+        client = mock_connect.return_value
         client.get_model_version_by_alias.side_effect = MlflowException(
             "API request to http://mlflow:5000 failed"
         )
@@ -477,12 +477,16 @@ class TestEvaluateChallenger:
 class TestLogEvaluationResults:
     @mock.patch("src.tracking.runs.get_model_run_id", return_value="train-run-1")
     @mock.patch("src.tracking.runs.mlflow")
-    def test_logs_to_training_run(self, mock_mlflow, mock_run_id, sample_config):
+    @mock.patch("src.tracking.runs.connect")
+    def test_logs_to_training_run(
+        self, mock_connect, mock_mlflow, mock_run_id, sample_config
+    ):
         """Positive: metrics and artifacts go to the training run."""
         log_evaluation_results(
             sample_config, {"rmse": 1.0}, ["plot.png", "breakdown.csv"]
         )
 
+        mock_connect.assert_called_once_with(sample_config.mlflow)
         mock_mlflow.start_run.assert_called_once_with(run_id="train-run-1")
         mock_mlflow.log_metric.assert_any_call("rmse", 1.0)
         logged = [call[0][0] for call in mock_mlflow.log_artifact.call_args_list]
@@ -490,7 +494,10 @@ class TestLogEvaluationResults:
 
     @mock.patch("src.tracking.runs.get_model_run_id", return_value=None)
     @mock.patch("src.tracking.runs.mlflow")
-    def test_falls_back_to_named_run(self, mock_mlflow, mock_run_id, sample_config):
+    @mock.patch("src.tracking.runs.connect")
+    def test_falls_back_to_named_run(
+        self, mock_connect, mock_mlflow, mock_run_id, sample_config
+    ):
         """Negative: unresolved training run falls back to a named run."""
         log_evaluation_results(sample_config, {"rmse": 1.0}, [])
 
@@ -500,7 +507,10 @@ class TestLogEvaluationResults:
 
     @mock.patch("src.tracking.runs.get_model_run_id", return_value="train-run-1")
     @mock.patch("src.tracking.runs.mlflow")
-    def test_empty_artifacts_ok(self, mock_mlflow, mock_run_id, sample_config):
+    @mock.patch("src.tracking.runs.connect")
+    def test_empty_artifacts_ok(
+        self, mock_connect, mock_mlflow, mock_run_id, sample_config
+    ):
         """Positive: empty artifact list logs metrics only."""
         log_evaluation_results(sample_config, {"rmse": 1.0, "mae": 0.5}, [])
 
