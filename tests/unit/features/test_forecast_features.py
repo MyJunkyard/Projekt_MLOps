@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from src.common.families import availability_of
+from src.common.forecast_inputs import ForecastInputs
 from src.config.models import PipelineConfig
 from src.features.build import build_features
 from src.features.forecast import (
@@ -20,7 +21,6 @@ from src.features.forecast import (
     trailing_mean,
 )
 from src.features.lookback import MARGIN_HOURS, required_history_hours
-from src.ingestion.forecasts import ForecastInputs
 from src.modeling.bundle import build_horizon_bundle
 from src.modeling.sequence import build_sequence_samples
 

@@ -33,10 +33,10 @@ import pandas as pd
 
 from src.common.clock import SLOTS_PER_DAY
 from src.common.columns import DELIVERY_DATE_COL, SLOT_COL, TIMESTAMP_COL
+from src.common.forecast_inputs import ForecastInputs
+from src.common.weather_names import LOCATION_COORDS
 from src.config.models import LOAD_COLUMN, FeaturesConfig
 from src.features.resample import period_frame
-from src.ingestion.forecasts import ForecastInputs
-from src.ingestion.weather.locations import LOCATION_COORDS
 
 #: Prefix of a forecast raw series in ``derived_from`` (kept apart from the
 #: observed series of the same name).

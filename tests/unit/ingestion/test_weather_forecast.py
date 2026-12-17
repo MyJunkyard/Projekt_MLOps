@@ -6,8 +6,8 @@ import pandas as pd
 import pytest
 import requests
 
+from src.common.weather_names import LOCATION_COORDS
 from src.ingestion.weather.forecast import FORECAST_URL, download_weather_forecast
-from src.ingestion.weather.locations import LOCATION_COORDS
 
 VARIABLES = ["temperature_2m", "wind_speed_100m"]
 

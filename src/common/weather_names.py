@@ -1,4 +1,7 @@
-"""ingestion/weather/naming.py — Weather feature column naming contract.
+"""common/weather_names.py — weather locations and the weather column names.
+
+``LOCATION_COORDS`` is the single location → coordinates registry, shared by
+the Open-Meteo clients, the synthetic generator and the forecast features.
 
 Weather columns are always named ``{location}__{variable}`` (e.g.
 ``warsaw__temperature_2m``):
@@ -18,13 +21,40 @@ columns are not used).
 
 import pandas as pd
 
+LOCATION_COORDS: dict[str, tuple[float, float]] = {
+    "warsaw": (52.23, 21.01),
+    "krakow": (50.06, 19.94),
+    "gdansk": (54.35, 18.65),
+    "wroclaw": (51.11, 17.11),
+}
+
+
+def validate_location(location: str) -> tuple[float, float]:
+    """Resolve a location name to its coordinates.
+
+    Args:
+        location: Location key (must be in ``LOCATION_COORDS``).
+
+    Returns:
+        The ``(latitude, longitude)`` pair.
+
+    Raises:
+        ValueError: If the location is unknown (lists the valid set).
+    """
+    if location not in LOCATION_COORDS:
+        raise ValueError(
+            f"Unknown weather location {location!r}; valid locations: "
+            f"{sorted(LOCATION_COORDS)}"
+        )
+    return LOCATION_COORDS[location]
+
 
 def weather_feature_name(variable: str, location: str) -> str:
     """Return the pipeline-wide weather column name.
 
     Args:
         variable: Open-Meteo variable name (e.g. ``temperature_2m``).
-        location: Location key from ``weather.locations.LOCATION_COORDS``.
+        location: Location key from :data:`LOCATION_COORDS`.
 
     Returns:
         ``"{location}__{variable}"`` (e.g. ``warsaw__temperature_2m``).

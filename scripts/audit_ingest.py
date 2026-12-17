@@ -44,6 +44,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from src.common.weather_names import validate_location  # noqa: E402
 from src.config import load_config  # noqa: E402
 from src.config.models import PipelineConfig  # noqa: E402
 from src.ingestion.entsoe import (  # noqa: E402
@@ -52,7 +53,6 @@ from src.ingestion.entsoe import (  # noqa: E402
     require_api_key,
 )
 from src.ingestion.forecasts.previous_runs import PREVIOUS_RUNS_URL  # noqa: E402
-from src.ingestion.weather.locations import validate_location  # noqa: E402
 from src.ingestion.weather.openmeteo import (  # noqa: E402
     ARCHIVE_URL,
     get_json_with_retries,

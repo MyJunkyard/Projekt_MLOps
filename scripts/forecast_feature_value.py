@@ -121,6 +121,7 @@ from src.common.clock import (  # noqa: E402
 )
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema  # noqa: E402
 from src.common.selection import open_superset, resolve_selection  # noqa: E402
+from src.common.weather_names import LOCATION_COORDS  # noqa: E402
 from src.config.loader import load_config  # noqa: E402
 from src.config.models import PipelineConfig  # noqa: E402
 from src.features.forecast import (  # noqa: E402
@@ -131,7 +132,6 @@ from src.features.forecast import (  # noqa: E402
 )
 from src.features.raw import load_raw_data  # noqa: E402
 from src.ingestion.weather.cache import load_weather_cache  # noqa: E402
-from src.ingestion.weather.locations import LOCATION_COORDS  # noqa: E402
 from src.ingestion.weather.openmeteo import (  # noqa: E402
     get_json_with_retries,
     parse_hourly_response,

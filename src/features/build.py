@@ -40,7 +40,9 @@ from src.common.columns import (
     SLOT_COL,
     TIMESTAMP_COL,
 )
+from src.common.forecast_inputs import ForecastInputs
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
+from src.common.weather_names import weather_feature_name
 from src.config.models import (
     LOAD_COLUMN,
     RES_SHARE_COLUMN,
@@ -69,8 +71,6 @@ from src.features.calendar import (
 from src.features.forecast import forecast_blocks
 from src.features.naming import make_rolling_name
 from src.features.resample import period_frame
-from src.ingestion.forecasts import ForecastInputs
-from src.ingestion.weather import weather_feature_name
 
 MODULE_LOGGER_NAME = "src.features.build"
 logger = logging.getLogger(MODULE_LOGGER_NAME)

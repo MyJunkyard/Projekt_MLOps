@@ -1,6 +1,6 @@
 """Unit tests for the weather ingestion package.
 
-Covers the naming contract (``weather.naming``), the Open-Meteo client
+Covers the naming contract (``common.weather_names``), the Open-Meteo client
 with retries (``weather.openmeteo``, network fully mocked), the synthetic
 generator (``weather.synthetic``), cache orchestration and the
 source-consistency policy (``weather.cache``), and the UTC-safe merge
@@ -15,17 +15,15 @@ import pandas as pd
 import pytest
 import requests
 
-from src.config.models import WeatherConfig
-from src.ingestion.manifest import SOURCE_SYNTHETIC, ensure_consistent_sources
-from src.ingestion.weather import (
+from src.common.weather_names import (
     LOCATION_COORDS,
-    ingest_weather,
-    load_weather_cache,
-    merge_weather,
     parse_weather_feature_name,
     select_weather_columns,
     weather_feature_name,
 )
+from src.config.models import WeatherConfig
+from src.ingestion.manifest import SOURCE_SYNTHETIC, ensure_consistent_sources
+from src.ingestion.weather import ingest_weather, load_weather_cache, merge_weather
 from src.ingestion.weather.openmeteo import OpenMeteoError, download_weather
 from src.ingestion.weather.synthetic import generate_synthetic_weather
 
@@ -133,7 +131,7 @@ class TestNaming:
 
 class TestLocations:
     def test_unknown_location_raises_listing_valid(self):
-        from src.ingestion.weather.locations import validate_location
+        from src.common.weather_names import validate_location
 
         with pytest.raises(ValueError, match="krakow"):
             validate_location("nowhere")

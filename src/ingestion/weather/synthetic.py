@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 
 from src.common.columns import TIMESTAMP_COL
-from src.ingestion.weather.locations import validate_location
+from src.common.weather_names import validate_location
 
 # Stable module name (not `__name__` — under `python -m` it is `"__main__"`
 # and would bypass the configured src logger).

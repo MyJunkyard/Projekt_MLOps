@@ -11,10 +11,7 @@ import numpy as np
 import pandas as pd
 
 from src.common.columns import TIMESTAMP_COL
-from src.ingestion.weather.naming import (
-    select_weather_columns,
-    weather_feature_name,
-)
+from src.common.weather_names import select_weather_columns, weather_feature_name
 
 # Stable module name (not `__name__` — under `python -m` it is `"__main__"`
 # and would bypass the configured src logger).

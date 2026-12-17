@@ -22,6 +22,7 @@ import pandas as pd
 
 from src.common.columns import TIMESTAMP_COL
 from src.common.errors import ExternalServiceError, SyntheticDataRefusedError
+from src.common.weather_names import validate_location
 from src.config.models import WeatherConfig
 from src.ingestion.cache import (
     DEFAULT_REFRESH,
@@ -31,7 +32,6 @@ from src.ingestion.cache import (
     log_plan,
 )
 from src.ingestion.manifest import SOURCE_SYNTHETIC
-from src.ingestion.weather.locations import validate_location
 from src.ingestion.weather.openmeteo import (
     SOURCE_OPEN_METEO,
     OpenMeteoError,
@@ -189,7 +189,7 @@ def load_weather_cache(
 
     Args:
         raw_dir: Project raw-data directory.
-        location: Location key from ``weather.locations.LOCATION_COORDS``.
+        location: Location key from ``common.weather_names.LOCATION_COORDS``.
         start: Required range start (inclusive).
         end: Required range end (inclusive).
         variables: Required variable columns.

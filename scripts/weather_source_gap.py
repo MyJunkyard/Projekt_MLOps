@@ -36,8 +36,8 @@ import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
 import requests  # noqa: E402
 
+from src.common.weather_names import validate_location  # noqa: E402
 from src.config.loader import load_config  # noqa: E402
-from src.ingestion.weather.locations import validate_location  # noqa: E402
 from src.ingestion.weather.openmeteo import (  # noqa: E402
     REQUEST_TIMEOUT_SECONDS,
     download_weather,

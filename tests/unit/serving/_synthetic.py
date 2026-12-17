@@ -13,10 +13,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.common.forecast_inputs import ForecastInputs
 from src.common.schema import FeatureSchema
 from src.config.models import PipelineConfig
 from src.features.build import build_features
-from src.ingestion.forecasts import ForecastInputs
 from src.ingestion.forecasts.cache import (
     _LOAD_KEY,
     load_forecast_cache,

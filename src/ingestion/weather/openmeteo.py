@@ -16,7 +16,7 @@ import requests
 from src.common.columns import TIMESTAMP_COL
 from src.common.errors import ExternalServiceError
 from src.common.retry import retry_call
-from src.ingestion.weather.locations import validate_location
+from src.common.weather_names import validate_location
 
 # Stable module name (not `__name__` — under `python -m` it is `"__main__"`
 # and would bypass the configured src logger).
@@ -101,7 +101,7 @@ def download_weather(
     backoff) before giving up.
 
     Args:
-        location: Location key from ``weather.locations.LOCATION_COORDS``.
+        location: Location key from ``common.weather_names.LOCATION_COORDS``.
         variables: Open-Meteo hourly variable names.
         start: Range start (inclusive; truncated to a date by the API).
         end: Range end (inclusive; truncated to a date by the API).

@@ -53,6 +53,7 @@ import pandas as pd
 
 from src.common.clock import ONE_DAY, ONE_HOUR, day_start_utc, delivery_dates, market_tz
 from src.common.columns import TIMESTAMP_COL
+from src.common.weather_names import weather_feature_name
 from src.config.models import LOAD_COLUMN, PipelineConfig, flow_column
 from src.features.lookback import required_history_hours, weather_history_hours
 from src.ingestion.cross_border import download_flow_direction
@@ -78,7 +79,6 @@ from src.ingestion.weather.forecast import (
     SOURCE_OPEN_METEO_FORECAST,
     download_weather_forecast,
 )
-from src.ingestion.weather.naming import weather_feature_name
 from src.store.io import FETCH_LOG_COLUMNS, InformationStore
 from src.store.model import KIND_ACTUAL, KIND_FORECAST, as_utc, to_records
 

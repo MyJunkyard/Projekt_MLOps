@@ -21,9 +21,9 @@ from pathlib import Path
 import pandas as pd
 
 from src.common.columns import TIMESTAMP_COL
+from src.common.forecast_inputs import ForecastInputs
 from src.config.models import LOAD_COLUMN, PipelineConfig
 from src.ingestion.cache import DEFAULT_REFRESH, CsvCache, RefreshPolicy, log_plan
-from src.ingestion.forecasts import ForecastInputs
 from src.ingestion.forecasts.load_forecast import download_load_forecast_history
 from src.ingestion.forecasts.previous_runs import (
     SOURCE_PREVIOUS_RUNS,

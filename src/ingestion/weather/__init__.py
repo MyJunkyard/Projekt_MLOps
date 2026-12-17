@@ -2,8 +2,9 @@
 
 Submodules (role-based, mirroring the project's package structure):
 
-- ``locations`` — the location → coordinates registry (shared contract).
-- ``naming`` — the ``{location}__{variable}`` column naming contract.
+- the location → coordinates registry and the ``{location}__{variable}``
+  column naming are shared contracts in ``src.common.weather_names``
+  (re-exported here).
 - ``openmeteo`` — the *real data* client (archive API, retries).
 - ``synthetic`` — the synthetic substitute generator (tests / explicit
   offline opt-in only; kept strictly separate from real acquisition).
@@ -29,17 +30,15 @@ Policies (see ``docs/stage3_ws3_design_decisions.md``):
   archive snapshots only.
 """
 
-from src.ingestion.weather.cache import ingest_weather, load_weather_cache
-from src.ingestion.weather.locations import (
+from src.common.weather_names import (
     LOCATION_COORDS,
-    validate_location,
-)
-from src.ingestion.weather.merge import merge_weather
-from src.ingestion.weather.naming import (
     parse_weather_feature_name,
     select_weather_columns,
+    validate_location,
     weather_feature_name,
 )
+from src.ingestion.weather.cache import ingest_weather, load_weather_cache
+from src.ingestion.weather.merge import merge_weather
 from src.ingestion.weather.openmeteo import (
     ARCHIVE_URL,
     SOURCE_OPEN_METEO,

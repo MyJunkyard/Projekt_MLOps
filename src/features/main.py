@@ -24,6 +24,7 @@ import pandas as pd
 from src.common.atomic import write_parquet_atomic
 from src.common.clock import market_tz
 from src.common.columns import TIMESTAMP_COL
+from src.common.forecast_inputs import ForecastInputs
 from src.common.logsetup import setup_logging
 from src.common.paths import raw_prices_csv
 from src.common.schema import FeatureSchema
@@ -38,7 +39,6 @@ from src.config import load_config
 from src.config.models import DataConfig, PipelineConfig
 from src.features.build import build_features, drop_nan_rows
 from src.features.raw import load_raw_data
-from src.ingestion.forecasts import ForecastInputs
 from src.ingestion.forecasts.cache import load_forecast_inputs
 from src.ingestion.weather import load_weather_cache
 

@@ -59,8 +59,10 @@ from src.common.atomic import write_parquet_atomic, write_text_atomic
 from src.common.clock import ONE_HOUR, cutoff_utc, day_start_utc, market_tz, origin_utc
 from src.common.columns import TIMESTAMP_COL
 from src.common.errors import DataUnavailableError
+from src.common.forecast_inputs import ForecastInputs
 from src.common.paths import raw_prices_csv
 from src.common.schema import FeatureSchema
+from src.common.weather_names import parse_weather_feature_name, weather_feature_name
 from src.config.models import LOAD_COLUMN, PipelineConfig
 from src.features.build import DERIVED_SERIES_SOURCES
 from src.features.forecast import (
@@ -70,16 +72,11 @@ from src.features.forecast import (
 )
 from src.features.lookback import required_history_hours
 from src.features.raw import load_raw_data
-from src.ingestion.forecasts import ForecastInputs
 from src.ingestion.forecasts.cache import load_forecast_inputs
 from src.ingestion.forecasts.previous_runs import previous_runs_source
 from src.ingestion.manifest import SOURCE_ENTSOE
 from src.ingestion.weather import load_weather_cache
 from src.ingestion.weather.forecast import SOURCE_OPEN_METEO_FORECAST
-from src.ingestion.weather.naming import (
-    parse_weather_feature_name,
-    weather_feature_name,
-)
 from src.store import KIND_ACTUAL, KIND_FORECAST, InformationStore
 from src.store.model import as_utc
 
