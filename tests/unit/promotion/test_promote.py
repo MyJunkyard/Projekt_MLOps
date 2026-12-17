@@ -1,4 +1,4 @@
-"""Unit tests for the challenger → champion promotion (training/promote.py).
+"""Unit tests for the challenger → champion promotion (promotion/main.py).
 
 The registry is an in-memory ``FakeTracker``; scoring is patched
 (``score_on_window``) to return synthetic long-format predictions, so the
@@ -14,8 +14,8 @@ import pytest
 
 from src.common.errors import TrackingUnavailableError
 from src.config.models import PromotionConfig
-from src.training import promote
-from src.training.promote import (
+from src.promotion import main as promote
+from src.promotion.main import (
     CHALLENGER_PREDICTIONS,
     CHAMPION_PREDICTIONS,
     PromotionDecision,

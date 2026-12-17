@@ -4,7 +4,7 @@ Glue between the pure :mod:`src.evaluation.diagnostics` and the pipeline:
 selects the own-day periods (``lead == 0``) of a predictions frame, builds the
 naive baselines on exactly those periods from the period-target history
 (``evaluation.drift.baseline_forecasts``), computes the diagnostics and writes
-their artifacts. Shared by ``evaluation.main`` (test), ``training.main`` (val)
+their artifacts. Shared by ``evaluation.main`` (test), ``workflows.train`` (val)
 and ``scripts/diagnose_runs.py`` (backfill from logged predictions).
 """
 

@@ -238,8 +238,8 @@ class TestOnlyPrimaryModelPromoted:
         ("strategy", "horizon"),
         [("single_step", 24), ("direct", 24), ("shared", 24)],
     )
-    @mock.patch("src.training.main.MlflowTracker")
-    @mock.patch("src.training.main.load_config")
+    @mock.patch("src.workflows.train.MlflowTracker")
+    @mock.patch("src.workflows.train.load_config")
     def test_only_primary_model_promoted(
         self,
         mock_load_config,
@@ -254,7 +254,7 @@ class TestOnlyPrimaryModelPromoted:
         The real main() runs each strategy to completion and sets the
         challenger and champion aliases once each, on the primary model.
         """
-        from src.training.main import main as train_main
+        from src.workflows.train import main as train_main
 
         tracker = FakeTracker()
         mock_tracker_cls.return_value = tracker

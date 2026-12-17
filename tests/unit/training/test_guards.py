@@ -9,6 +9,7 @@ import pytest
 from src.config.models import MlflowConfig
 from src.tracking.training_runs import log_feature_importances
 from src.training import main as train_main
+from src.workflows import train as train_workflow
 from tests.fakes.tracker import FakeTracker
 
 
@@ -57,16 +58,19 @@ class TestValAnalysisHook:
     def test_failed_attach_is_not_reported_as_attached(self, sample_config, caplog):
         """Negative: a failed attach logs a warning only."""
         result = mock.MagicMock(artifact_paths=("a.csv",))
+        sample_config.evaluation.run_analysis_after_train = True
+        outcome = mock.MagicMock(run_id="run-1")
+        outcome.val_analysis.options = {}
         with (
-            mock.patch.object(train_main, "run_analysis", return_value=result),
+            mock.patch.object(train_workflow, "run_analysis", return_value=result),
             mock.patch.object(
-                train_main, "log_evaluation_results", side_effect=RuntimeError("down")
+                train_workflow,
+                "log_evaluation_results",
+                side_effect=RuntimeError("down"),
             ),
-            caplog.at_level(logging.INFO, logger="src.training.main"),
+            caplog.at_level(logging.INFO, logger="src.workflows.train"),
         ):
-            train_main._attach_val_analysis(
-                sample_config, mock.MagicMock(), mock.MagicMock(), ["x"], "run-1"
-            )
+            train_workflow.attach_val_analysis(sample_config, outcome)
         assert "Could not attach" in caplog.text
         assert "attached to run" not in caplog.text
 

@@ -3,7 +3,7 @@
 Composes the plot family in :mod:`src.evaluation.plots` with the extended
 ``residual_breakdown`` and ``src.common.metrics`` into a single call that turns
 one fitted model + one split frame into the analysis artifact set. Two
-call-sites use it: ``evaluation.main`` (test split) and ``training.main``
+call-sites use it: ``evaluation.main`` (test split) and ``workflows.train``
 (val split, gated on ``evaluation.run_analysis_after_train``).
 
 Imports nothing from ``src.training``: it takes an already-masked split frame

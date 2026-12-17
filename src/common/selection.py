@@ -1,8 +1,8 @@
 """common/selection.py — superset access, column selection, and per-subset dropna.
 
 These functions are superset *data-access* primitives, not model fitting.
-``training.main`` calls the residual analysis in ``evaluation``, so they live
-in ``common`` to keep ``evaluation`` from importing ``training``. The artifact
+``training`` and ``evaluation`` both read the superset, so they live in
+``common`` to keep ``evaluation`` from importing ``training``. The artifact
 *contract* lives in ``common/superset.py``; this module is its read/select
 counterpart.
 

@@ -1,4 +1,4 @@
-"""training/promote.py — the challenger → champion promotion gate.
+"""promotion/main.py — the challenger → champion promotion gate.
 
 ``python -m src promote [--model-type T] [--dry-run]``:
 
@@ -47,7 +47,7 @@ from src.tracking.runs import get_run_split
 from src.tracking.tags import KIND_TAG, PROMOTED_TAG, STAGE
 from src.tracking.training_runs import log_predictions_artifact
 
-MODULE_LOGGER_NAME = "src.training.promote"
+MODULE_LOGGER_NAME = "src.promotion.main"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
 #: ``kind`` tag value of promotion runs.

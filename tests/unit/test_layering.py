@@ -31,9 +31,9 @@ LAYERS: dict[str, int] = {
     "monitoring": 5,
     "promotion": 5,
     "serving": 5,
-    "workflows": 5,
-    "cli": 6,
-    "__main__": 6,
+    "workflows": 6,
+    "cli": 7,
+    "__main__": 7,
 }
 
 #: Same- or higher-layer imports that are allowed: ``(from package, to package)``.
@@ -42,16 +42,7 @@ ALLOWED_PACKAGE_EDGES: frozenset[tuple[str, str]] = frozenset(
 )
 
 #: Imports that break the layering today: ``(importing module, imported module)``.
-KNOWN_LAYER_VIOLATIONS: frozenset[tuple[str, str]] = frozenset(
-    {
-        # TODO: Stage 5 - the promotion gate and the post-train hooks move
-        # above training (src.promotion, src.workflows).
-        ("src.training.main", "src.evaluation.analysis"),
-        ("src.training.main", "src.evaluation.diagnose"),
-        ("src.training.main", "src.monitoring.main"),
-        ("src.training.promote", "src.evaluation.main"),
-    }
-)
+KNOWN_LAYER_VIOLATIONS: frozenset[tuple[str, str]] = frozenset()
 
 #: ``_private`` names imported from another module today:
 #: ``(importing module, imported module.name)``.

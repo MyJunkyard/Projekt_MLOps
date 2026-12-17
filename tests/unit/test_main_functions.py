@@ -15,7 +15,7 @@ import pytest
 import src.evaluation.main as evaluate_mod
 import src.features.main as featurise_mod
 import src.ingestion.main as ingest_mod
-import src.training.main as train_mod
+import src.workflows.train as train_workflow
 from src.config.models import PipelineConfig
 from src.tracking import runs
 from tests.fakes.tracker import FakeTracker
@@ -116,7 +116,7 @@ class TestTrainMain:
     def tracker(self, monkeypatch) -> FakeTracker:
         """The tracker ``train.main()`` logs to (instead of the MLflow server)."""
         fake = FakeTracker()
-        monkeypatch.setattr(train_mod, "MlflowTracker", lambda mlflow_cfg: fake)
+        monkeypatch.setattr(train_workflow, "MlflowTracker", lambda mlflow_cfg: fake)
         return fake
 
     @staticmethod
@@ -174,7 +174,7 @@ class TestTrainMain:
         )
         return paths, reference
 
-    @mock.patch("src.training.main.load_config")
+    @mock.patch("src.workflows.train.load_config")
     def test_main_trains_and_logs(
         self, mock_load_config, tmp_path, sample_config, tracker
     ):
@@ -187,7 +187,7 @@ class TestTrainMain:
 
         mock_load_config.return_value = cfg
 
-        run_id = train_mod.main()
+        run_id = train_workflow.main()
 
         assert paths.parquet.exists()
         assert paths.schema.exists()
@@ -228,7 +228,7 @@ class TestTrainMain:
             (model_type, cfg.mlflow.champion_alias),
         }
 
-    @mock.patch("src.training.main.run_analysis")
+    @mock.patch("src.workflows.train.run_analysis")
     @mock.patch("src.training.main.log_training_run")
     @mock.patch("src.training.main.score_baseline")
     @mock.patch("src.training.main.compute_metrics")
@@ -236,7 +236,7 @@ class TestTrainMain:
     @mock.patch("src.training.main.load_model")
     @mock.patch("src.training.main.load_superset_features")
     @mock.patch("src.training.main.resolve_naive_period")
-    @mock.patch("src.training.main.load_config")
+    @mock.patch("src.workflows.train.load_config")
     def test_main_threads_naive_period_to_metrics_and_baselines(
         self,
         mock_load_config,
@@ -309,7 +309,7 @@ class TestTrainMain:
         )
         mock_log.return_value = "run-123"
 
-        train_mod.main()
+        train_workflow.main()
 
         # Config (temporal.resolution + evaluation.naive_period) reaches the resolver.
         mock_resolve_naive_period.assert_called_once_with(
@@ -347,9 +347,9 @@ class TestTrainMain:
             ]
             assert len(preds) == n_val
 
-    @mock.patch("src.training.main.log_evaluation_results")
-    @mock.patch("src.training.main.run_analysis")
-    @mock.patch("src.training.main.load_config")
+    @mock.patch("src.workflows.train.log_evaluation_results")
+    @mock.patch("src.workflows.train.run_analysis")
+    @mock.patch("src.workflows.train.load_config")
     def test_main_runs_val_analysis_when_flag_true(
         self,
         mock_load_config,
@@ -374,7 +374,7 @@ class TestTrainMain:
         )
         mock_run_analysis.return_value = canned
 
-        run_id = train_mod.main()
+        run_id = train_workflow.main()
 
         mock_run_analysis.assert_called_once()
         args, kwargs = mock_run_analysis.call_args
@@ -397,8 +397,8 @@ class TestTrainMain:
         assert diagnostics_call.kwargs == {"run_id": run_id}
         assert "diag_val_skill_persistence" in diagnostics_call.args[1]
 
-    @mock.patch("src.training.main.run_analysis")
-    @mock.patch("src.training.main.load_config")
+    @mock.patch("src.workflows.train.run_analysis")
+    @mock.patch("src.workflows.train.load_config")
     def test_main_skips_val_analysis_when_flag_false(
         self,
         mock_load_config,
@@ -412,16 +412,16 @@ class TestTrainMain:
         cfg.evaluation.run_analysis_after_train = False
         mock_load_config.return_value = cfg
 
-        train_mod.main()
+        train_workflow.main()
 
         mock_run_analysis.assert_not_called()
 
     @mock.patch(
-        "src.training.main.log_evaluation_results",
+        "src.workflows.train.log_evaluation_results",
         side_effect=Exception("mlflow down"),
     )
-    @mock.patch("src.training.main.run_analysis")
-    @mock.patch("src.training.main.load_config")
+    @mock.patch("src.workflows.train.run_analysis")
+    @mock.patch("src.workflows.train.load_config")
     def test_main_survives_artifact_attach_failure(
         self,
         mock_load_config,
@@ -444,7 +444,7 @@ class TestTrainMain:
             predictions=pd.DataFrame(),
         )
 
-        train_mod.main()  # must not raise
+        train_workflow.main()  # must not raise
 
         mock_run_analysis.assert_called_once()
         # Both attaches (analysis, then val diagnostics) fail and are swallowed.

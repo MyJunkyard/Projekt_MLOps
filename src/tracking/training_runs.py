@@ -251,7 +251,7 @@ def log_training_run(
     (``mlflow.challenger_alias``), and the champion alias
     (``mlflow.champion_alias``) only when ``mlflow.promote_to_production`` is
     true; otherwise ``python -m src promote`` moves the champion
-    (``training.promote``). Baselines get neither alias.
+    (``promotion.main``). Baselines get neither alias.
 
     Args:
         tracker: Where the run is logged.

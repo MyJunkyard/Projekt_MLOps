@@ -429,9 +429,11 @@ pytest -m "deep or models"   # tests needing the optional extras
 │   ├── ingestion/      # Stage 1: ENTSO-E, validation, generation, weather cache
 │   ├── modeling/       # Horizon grid, sequence samples, baselines, DM test
 │   ├── monitoring/     # Drift monitoring
+│   ├── promotion/      # Challenger → champion gate
 │   ├── serving/        # Stage 5: FastAPI app + request validation
 │   ├── tracking/       # MLflow access: run reads, run logging, registry
-│   └── training/       # Stage 3: loader, fitting, model wrappers
+│   ├── training/       # Stage 3: loader, fitting, model wrappers
+│   └── workflows/      # Commands chaining stages (train + post-train hooks)
 ├── tests/              # Test suite (mirrors src/ packages)
 │   ├── unit/           # Unit tests
 │   ├── integration/    # Integration tests
