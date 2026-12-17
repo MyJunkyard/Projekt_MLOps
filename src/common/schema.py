@@ -327,7 +327,7 @@ def schema_from_dataframe(
     ``delivery_date`` / ``slot``), the target, known meta columns, and every
     other column as a feature of the family given in ``families``. Production
     frames are declared by the feature runners in
-    ``features.main.build_features``.
+    ``features.build.build_features``.
 
     Args:
         df: The DataFrame to describe.

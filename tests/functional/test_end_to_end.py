@@ -10,7 +10,9 @@ import numpy as np
 from src.common.metrics import compute_metrics
 from src.common.splits import get_split_masks
 from src.common.superset import build_manifest, superset_paths, write_manifest
-from src.features.main import build_features, load_raw_data, save_reference_data
+from src.features.build import build_features
+from src.features.main import save_reference_data
+from src.features.raw import load_raw_data
 from src.ingestion.entsoe import generate_synthetic_data
 from src.ingestion.manifest import save_raw_data
 from src.ingestion.validation import validate_schema

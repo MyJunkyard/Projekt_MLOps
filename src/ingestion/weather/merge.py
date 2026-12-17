@@ -32,7 +32,7 @@ def _as_utc_aware(series: pd.Series) -> pd.Series:
     handling) and are localized to UTC. The output is always tz-aware UTC,
     consistent with the rest of the pipeline (``get_split_masks`` in
     ``common/splits.py`` requires tz-aware timestamps) and with the schema
-    declaration in ``features.main._base_specs``
+    declaration in ``features.build._base_specs``
     (``datetime64[ns, UTC]``).
     """
     return pd.to_datetime(series, utc=True).dt.as_unit("ns")

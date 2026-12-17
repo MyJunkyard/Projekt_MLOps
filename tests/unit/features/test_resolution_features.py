@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from src.config.models import PipelineConfig
-from src.features.main import build_features
+from src.features.build import build_features
 
 #: Market timezone of the PL bidding zone.
 TZ = "Europe/Warsaw"

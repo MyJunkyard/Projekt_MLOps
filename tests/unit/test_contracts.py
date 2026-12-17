@@ -9,7 +9,7 @@ Boundaries covered:
 
 1. ``TestIngestOutputContract`` — ``ingestion.main.main()`` output:
    ``data/raw/entsoe_prices.csv`` + ``manifest.json``.
-2. ``TestFeaturiseOutputContract`` — ``features.main.build_features()`` +
+2. ``TestFeaturiseOutputContract`` — ``features.build.build_features()`` +
    ``materialize_superset()`` output: the superset parquet, its
    ``FeatureSchema`` sidecar and manifest.
 3. ``TestTrainInputContract`` — ``training.loader.load_superset_features()``
@@ -36,7 +36,8 @@ from src.common.schema import ColumnRole, FeatureSchema
 from src.common.selection import drop_selected_nan_rows, resolve_selection
 from src.common.splits import get_split_masks
 from src.config.models import FeatureSelection, PipelineConfig
-from src.features.main import build_features, train_val_test_split
+from src.features.build import build_features
+from src.features.main import train_split
 from src.ingestion.main import main as ingest_main
 from src.training.loader import load_superset_features
 
@@ -379,7 +380,7 @@ def _write_features(tmp_path, cfg, raw, weather=None):
         out, schema, cfg, config_path=str(tmp_path / "params.yaml")
     )
     save_reference_data(
-        train_val_test_split(out, cfg.data)[0],
+        train_split(out, cfg.data),
         str(tmp_path / "reference" / "reference.parquet"),
     )
     return str(paths.parquet), paths.schema, schema

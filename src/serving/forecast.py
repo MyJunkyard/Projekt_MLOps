@@ -16,7 +16,7 @@
    ``MissingInputsError``. A sequence model also needs a snapshot window that
    reaches back over its encoder (``serving.inputs.snapshot_start``).
 3. **Features** — :func:`forecast_day` appends the (unknown) hours of ``D``
-   and rebuilds the features with ``features.main.build_features`` and the
+   and rebuilds the features with ``features.build.build_features`` and the
    **run's logged config**, then assembles the single origin ``D`` with
    ``modeling.horizon.assemble_grid``: the same code that built the training
    and evaluation data. For a sequence model the stale shift applies to the
@@ -68,7 +68,7 @@ from src.common.columns import DELIVERY_DATE_COL, SLOT_COL, TIMESTAMP_COL
 from src.common.logsetup import setup_logging
 from src.config import load_config
 from src.config.models import PipelineConfig, SplitConfig
-from src.features.main import build_features
+from src.features.build import build_features
 from src.modeling.bundle import target_publication_lag
 from src.modeling.horizon import StepLayout, assemble_grid, predict_origins, step_layout
 from src.modeling.sequence import origin_samples

@@ -38,7 +38,7 @@ def add_calendar_features(
 
     Args:
         df: DataFrame with a wall-clock time column ``time_col``.
-        holidays: Sorted naive holiday midnights from ``_get_holiday_dates``.
+        holidays: Sorted naive holiday midnights from ``holiday_dates``.
         time_col: Name of the time column.
 
     Returns:
@@ -61,7 +61,7 @@ def add_calendar_features(
     return df
 
 
-def _get_holiday_dates(
+def holiday_dates(
     df: pd.DataFrame, country: str = "Poland", time_col: str = TIMESTAMP_COL
 ) -> pd.DatetimeIndex:
     """Build a sorted DatetimeIndex of public holiday midnights (naive, local).
@@ -93,12 +93,12 @@ def _get_holiday_dates(
     cal = calendars[country]()
 
     years = _wall_clock(df, time_col).dt.year
-    holiday_dates: set = set()
+    dates: set = set()
     for year in range(years.min() - 1, years.max() + 2):
         for date, _ in cal.holidays(year):
-            holiday_dates.add(date)
+            dates.add(date)
 
-    return pd.DatetimeIndex([pd.Timestamp(d) for d in sorted(holiday_dates)])
+    return pd.DatetimeIndex([pd.Timestamp(d) for d in sorted(dates)])
 
 
 def add_holiday_features(
@@ -114,7 +114,7 @@ def add_holiday_features(
 
     Args:
         df: DataFrame with a wall-clock time column ``time_col``.
-        holidays: Sorted naive holiday midnights from ``_get_holiday_dates``.
+        holidays: Sorted naive holiday midnights from ``holiday_dates``.
         time_col: Name of the time column.
 
     Returns:
@@ -148,7 +148,7 @@ def add_holiday_proximity_features(
 
     Args:
         df: DataFrame with a wall-clock time column ``time_col``.
-        holidays: Sorted naive holiday midnights from ``_get_holiday_dates``.
+        holidays: Sorted naive holiday midnights from ``holiday_dates``.
         time_col: Name of the time column.
 
     Returns:
@@ -216,7 +216,7 @@ def add_long_weekend_feature(
 
     Args:
         df: DataFrame with a wall-clock time column ``time_col``.
-        holidays: Sorted naive holiday midnights from ``_get_holiday_dates``.
+        holidays: Sorted naive holiday midnights from ``holiday_dates``.
         time_col: Name of the time column.
 
     Returns:

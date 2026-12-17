@@ -20,7 +20,7 @@ configs require at least 24 h, so it never reaches past the origin's cutoff.
 Windows run on a complete ``(delivery_date, slot)`` grid, so missing days
 do not stretch them. Only lead 0 is served (``config.models``).
 
-Pure transformation; ``features.main.build_features`` declares the columns.
+Pure transformation; ``features.build.build_features`` declares the columns.
 """
 
 from __future__ import annotations

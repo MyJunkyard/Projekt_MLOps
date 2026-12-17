@@ -14,7 +14,7 @@ from src.common.clock import DELIVERY_DATE_COL, day_start_utc
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.config.models import PipelineConfig
 from src.features import lookback
-from src.features.main import build_features
+from src.features.build import build_features
 from src.ingestion.manifest import SOURCE_ENTSOE
 from src.ingestion.weather.forecast import SOURCE_OPEN_METEO_FORECAST
 from src.serving import inputs as inputs_module

@@ -129,7 +129,7 @@ from src.features.forecast import (  # noqa: E402
 from src.features.forecast import (  # noqa: E402
     solar_proxy,
 )
-from src.features.main import load_raw_data  # noqa: E402
+from src.features.raw import load_raw_data  # noqa: E402
 from src.ingestion.weather.cache import load_weather_cache  # noqa: E402
 from src.ingestion.weather.locations import LOCATION_COORDS  # noqa: E402
 from src.ingestion.weather.openmeteo import (  # noqa: E402

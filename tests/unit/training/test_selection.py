@@ -23,7 +23,7 @@ from src.common.superset import (
     write_manifest,
 )
 from src.config.models import FeatureSelection, PipelineConfig
-from src.features.main import build_features
+from src.features.build import build_features
 from src.training.loader import load_superset_features
 
 

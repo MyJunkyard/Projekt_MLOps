@@ -14,7 +14,8 @@ import pytest
 from src.common.schema import FeatureSchema
 from src.common.superset import superset_paths
 from src.config.models import PipelineConfig
-from src.features.main import build_features, materialize_superset
+from src.features.build import build_features
+from src.features.main import materialize_superset
 
 #: Market timezone of the PL bidding zone.
 TZ = "Europe/Warsaw"

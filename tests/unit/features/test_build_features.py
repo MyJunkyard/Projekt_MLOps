@@ -1,4 +1,4 @@
-"""Unit tests for ``features.main.build_features`` — the day-ahead information set.
+"""Unit tests for ``features.build.build_features`` — the day-ahead information set.
 
 Every row is one target period; its features must be what is known at the
 period's origin (12:00 local on the day before): prices up to 23:00 local of
@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 
 from src.config.models import FeaturesConfig
-from src.features.main import build_features
+from src.features.build import build_features
 
 TARGET = "price_eur_mwh"
 TZ = "Europe/Warsaw"
@@ -233,3 +233,71 @@ class TestExternalLeafConfig:
         assert external.load.raw_columns() == ["load_mw"]
         assert external.generation.raw_columns() == ["solar_mw", "wind_mw"]
         assert external.cross_border.raw_columns() == ["flow_cz_mw"]
+
+
+class TestColumnBlocks:
+    """Leaf runners return column blocks; ``build_features`` joins them once."""
+
+    @staticmethod
+    def _spec(name: str):
+        from src.common.schema import ColumnRole, ColumnSpec
+
+        return ColumnSpec(name=name, role=ColumnRole.FEATURE, family="target.recent")
+
+    def test_name_produced_twice_refused(self):
+        """Negative: two leaves producing one column fail loudly."""
+        from src.features.build import _extend
+
+        block = {"a": (np.zeros(2), self._spec("a"))}
+        with pytest.raises(ValueError, match="'a' is produced twice"):
+            _extend(block, {"a": (np.ones(2), self._spec("a"))})
+
+    def test_join_keeps_base_then_features_with_dtypes(self):
+        """Positive: declared base columns first, features in run order."""
+        from src.common.schema import ColumnRole, ColumnSpec
+        from src.features.build import _join
+
+        rows = pd.DataFrame({"timestamp": [1, 2], "raw_mw": [5.0, 6.0]})
+        declared = {
+            "timestamp": ColumnSpec(name="timestamp", role=ColumnRole.IDENTIFIER)
+        }
+        block = {
+            "b": (np.array([1, 2], dtype=np.int64), self._spec("b")),
+            "a": (np.array([0.5, 1.5]), self._spec("a")),
+        }
+
+        out = _join(rows, declared, block)
+
+        assert list(out.columns) == ["timestamp", "b", "a"]  # raw_mw not declared
+        assert list(declared) == ["timestamp", "b", "a"]
+        assert declared["b"].dtype == "int64" and declared["a"].dtype == "float64"
+
+    def test_join_refuses_a_base_name(self):
+        """Negative: a feature named like a base column is produced twice."""
+        from src.common.schema import ColumnRole, ColumnSpec
+        from src.features.build import _join
+
+        rows = pd.DataFrame({"timestamp": [1]})
+        declared = {
+            "timestamp": ColumnSpec(name="timestamp", role=ColumnRole.IDENTIFIER)
+        }
+        with pytest.raises(ValueError, match="produced twice"):
+            _join(rows, declared, {"timestamp": (np.zeros(1), self._spec("timestamp"))})
+
+    def test_no_fragmentation_warning(self):
+        """Positive: 120 feature columns are joined once, not inserted one by one.
+
+        Inserting more than 100 columns into a frame raises pandas'
+        "highly fragmented" ``PerformanceWarning``.
+        """
+        import warnings
+
+        features = FeaturesConfig.model_validate(
+            {"target": {"recent": {"enabled": True, "hours": list(range(120))}}}
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", pd.errors.PerformanceWarning)
+            out, _ = build_features(
+                _raw(days=12), features, TARGET, drop_na=False, tz=TZ
+            )
+        assert out.shape[1] > 120

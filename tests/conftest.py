@@ -364,7 +364,7 @@ def entsoe_sample_df() -> pd.DataFrame:
 
 
 @pytest.fixture
-def holiday_dates() -> list:
+def known_holidays_2024() -> list:
     """Known Polish public holiday dates for 2024."""
     return [
         "2024-01-01",  # New Year
@@ -499,7 +499,7 @@ def sample_superset_frame() -> tuple[pd.DataFrame, FeatureSchema]:
         ``(frame, schema)`` — the superset frame (RangeIndex) and its schema.
     """
     from src.config.models import FeaturesConfig
-    from src.features.main import build_features
+    from src.features.build import build_features
 
     rng = np.random.default_rng(7)
     n_rows = 25 * 24

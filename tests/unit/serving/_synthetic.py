@@ -15,7 +15,7 @@ import pandas as pd
 
 from src.common.schema import FeatureSchema
 from src.config.models import PipelineConfig
-from src.features.main import build_features
+from src.features.build import build_features
 from src.ingestion.forecasts import ForecastInputs
 from src.ingestion.forecasts.cache import (
     _LOAD_KEY,

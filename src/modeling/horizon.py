@@ -350,8 +350,16 @@ def stack_shared_features(X_steps: Sequence[pd.DataFrame]) -> pd.DataFrame:
         ``n * H`` rows ordered by step then origin, with an integer
         ``horizon_step`` column (1..H).
     """
+    # concat, not assign: a step frame is joined from many column blocks,
+    # and inserting into it would warn about fragmentation.
     parts = [
-        X.reset_index(drop=True).assign(**{HORIZON_STEP_COL: h})
+        pd.concat(
+            [
+                X.reset_index(drop=True),
+                pd.DataFrame({HORIZON_STEP_COL: np.full(len(X), h, dtype=np.int64)}),
+            ],
+            axis=1,
+        )
         for h, X in enumerate(X_steps, start=1)
     ]
     return pd.concat(parts, ignore_index=True)

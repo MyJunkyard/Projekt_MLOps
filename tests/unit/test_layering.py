@@ -48,9 +48,6 @@ KNOWN_LAYER_VIOLATIONS: frozenset[tuple[str, str]] = frozenset()
 #: ``(importing module, imported module.name)``.
 KNOWN_PRIVATE_IMPORTS: frozenset[tuple[str, str]] = frozenset(
     {
-        # TODO: Stage 5 - public when the feature build moves out of
-        # features.main.
-        ("src.features.main", "src.features.calendar._get_holiday_dates"),
         # TODO: Stage 5 - public when ingestion.entsoe splits into a client
         # and the ingests.
         ("src.ingestion.cross_border", "src.ingestion.entsoe._resolve_area_tz"),

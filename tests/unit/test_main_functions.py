@@ -137,11 +137,8 @@ class TestTrainMain:
             superset_paths,
             write_manifest,
         )
-        from src.features.main import (
-            build_features,
-            save_reference_data,
-            train_val_test_split,
-        )
+        from src.features.build import build_features
+        from src.features.main import save_reference_data, train_split
 
         raw = pd.DataFrame(
             {
@@ -170,7 +167,7 @@ class TestTrainMain:
         schema.save(paths.schema)
         write_manifest(paths, build_manifest(paths, cfg, raw_csv_path=None))
         save_reference_data(
-            train_val_test_split(frame.dropna(), cfg.data)[0], str(reference)
+            train_split(frame.dropna(), cfg.data), str(reference)
         )
         return paths, reference
 
@@ -491,7 +488,7 @@ class TestEvaluateMain:
     ):
         """Positive: evaluate.main() loads test features and prints metrics."""
         from src.common.superset import build_manifest, superset_paths, write_manifest
-        from src.features.main import build_features
+        from src.features.build import build_features
 
         raw_dir = tmp_path / "raw"
         raw_dir.mkdir(parents=True, exist_ok=True)

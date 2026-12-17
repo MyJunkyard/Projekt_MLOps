@@ -167,7 +167,8 @@ def mapping_differences(
 def build_superset(cfg: PipelineConfig) -> tuple[pd.DataFrame, dict[str, Any]]:
     """The superset frame and schema as featurise builds them (not written)."""
     from src.common.clock import market_tz
-    from src.features.main import build_features, load_raw_data
+    from src.features.build import build_features
+    from src.features.raw import load_raw_data
     from src.ingestion.forecasts.cache import load_forecast_inputs
     from src.ingestion.weather import load_weather_cache
 

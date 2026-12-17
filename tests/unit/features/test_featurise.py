@@ -5,23 +5,24 @@ import pandas as pd
 import pytest
 
 from src.common.schema import FeatureSchema
+from src.common.splits import get_split_masks
 from src.common.superset import read_manifest, superset_paths
 from src.config.models import FeaturesConfig
+from src.features.build import build_features
 from src.features.calendar import (
-    _get_holiday_dates,
     add_calendar_features,
     add_holiday_features,
     add_holiday_proximity_features,
     add_long_weekend_feature,
+    holiday_dates,
 )
 from src.features.derivatives import make_derivative_name, smoothed_derivative
 from src.features.main import (
-    build_features,
-    load_raw_data,
     materialize_superset,
     save_reference_data,
-    train_val_test_split,
+    train_split,
 )
+from src.features.raw import load_raw_data
 
 #: Market timezone of the PL bidding zone.
 TZ = "Europe/Warsaw"
@@ -41,7 +42,7 @@ class TestLoadRawData:
 
 class TestAddCalendarFeatures:
     def test_adds_expected_columns(self, sample_df):
-        holidays = _get_holiday_dates(sample_df)
+        holidays = holiday_dates(sample_df)
         df = add_calendar_features(sample_df.copy(), holidays)
         expected = {
             "hour",
@@ -54,17 +55,17 @@ class TestAddCalendarFeatures:
         assert expected.issubset(set(df.columns))
 
     def test_hour_range(self, sample_df):
-        holidays = _get_holiday_dates(sample_df)
+        holidays = holiday_dates(sample_df)
         df = add_calendar_features(sample_df.copy(), holidays)
         assert df["hour"].between(0, 23).all()
 
     def test_day_of_week_range(self, sample_df):
-        holidays = _get_holiday_dates(sample_df)
+        holidays = holiday_dates(sample_df)
         df = add_calendar_features(sample_df.copy(), holidays)
         assert df["day_of_week"].between(0, 6).all()
 
     def test_month_range(self, sample_df):
-        holidays = _get_holiday_dates(sample_df)
+        holidays = holiday_dates(sample_df)
         df = add_calendar_features(sample_df.copy(), holidays)
         assert df["month"].between(1, 12).all()
 
@@ -73,14 +74,14 @@ class TestAddCalendarFeatures:
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-01-02", periods=1, freq="h", tz="UTC")}
         )
-        holidays = _get_holiday_dates(df)
+        holidays = holiday_dates(df)
         assert bool(add_calendar_features(df, holidays)["is_workday"].iloc[0])
 
     def test_is_workday_weekend(self):
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-01-06", periods=1, freq="h", tz="UTC")}
         )
-        holidays = _get_holiday_dates(df)
+        holidays = holiday_dates(df)
         assert not bool(add_calendar_features(df, holidays)["is_workday"].iloc[0])
 
     def test_missing_timestamp_raises(self):
@@ -93,7 +94,7 @@ class TestAddCalendarFeatures:
 class TestGetHolidayDates:
     def test_sorted_and_deduplicated(self, sample_df):
         """Positive: calendar is sorted and contains no duplicate dates."""
-        holidays = _get_holiday_dates(sample_df)
+        holidays = holiday_dates(sample_df)
         assert holidays.is_monotonic_increasing
         assert len(holidays) == len(holidays.unique())
 
@@ -102,29 +103,29 @@ class TestGetHolidayDates:
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-06-01", periods=2, freq="h", tz="UTC")}
         )
-        holidays = _get_holiday_dates(df)
+        holidays = holiday_dates(df)
         assert set(holidays.year.unique()) == {2023, 2024, 2025}
 
-    def test_contains_known_2024_holidays(self, holiday_dates):
+    def test_contains_known_2024_holidays(self, known_holidays_2024):
         """Positive: all known 2024 Polish holidays are in the (naive) calendar."""
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-06-01", periods=1, freq="h", tz="UTC")}
         )
-        holidays = _get_holiday_dates(df)
-        for date_str in holiday_dates:
+        holidays = holiday_dates(df)
+        for date_str in known_holidays_2024:
             assert pd.Timestamp(date_str) in holidays
 
     def test_wall_clock_of_a_local_column(self):
         """Positive: a naive local column is read as is (local 1 May 00:30)."""
         df = pd.DataFrame({"local": pd.to_datetime(["2024-05-01 00:30"])})
-        holidays = _get_holiday_dates(df, time_col="local")
+        holidays = holiday_dates(df, time_col="local")
         out = add_holiday_features(df, holidays, time_col="local")
         assert bool(out["is_holiday"].iloc[0])
 
     def test_unsupported_country_raises(self, sample_df):
         """Negative: unknown country raises a clear ValueError."""
         with pytest.raises(ValueError, match="Unsupported"):
-            _get_holiday_dates(sample_df, country="Atlantis")
+            holiday_dates(sample_df, country="Atlantis")
 
 
 class TestAddHolidayFeatures:
@@ -133,7 +134,7 @@ class TestAddHolidayFeatures:
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-04-01", periods=1, freq="h", tz="UTC")}
         )
-        result = add_holiday_features(df, _get_holiday_dates(df))
+        result = add_holiday_features(df, holiday_dates(df))
         assert bool(result["is_holiday"].iloc[0])
 
     def test_christmas_day_is_holiday(self):
@@ -141,7 +142,7 @@ class TestAddHolidayFeatures:
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-12-25", periods=1, freq="h", tz="UTC")}
         )
-        result = add_holiday_features(df, _get_holiday_dates(df))
+        result = add_holiday_features(df, holiday_dates(df))
         assert bool(result["is_holiday"].iloc[0])
 
     def test_regular_day_not_holiday(self):
@@ -149,7 +150,7 @@ class TestAddHolidayFeatures:
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-07-15", periods=1, freq="h", tz="UTC")}
         )
-        result = add_holiday_features(df, _get_holiday_dates(df))
+        result = add_holiday_features(df, holiday_dates(df))
         assert not bool(result["is_holiday"].iloc[0])
 
     @pytest.mark.parametrize(
@@ -172,7 +173,7 @@ class TestAddHolidayFeatures:
         df = pd.DataFrame(
             {"timestamp": pd.date_range(date_str, periods=1, freq="h", tz="UTC")}
         )
-        result = add_holiday_features(df, _get_holiday_dates(df))
+        result = add_holiday_features(df, holiday_dates(df))
         assert bool(result["is_holiday"].iloc[0])
 
 
@@ -183,7 +184,7 @@ class TestAddHolidayProximityFeatures:
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-04-30", periods=1, freq="h", tz="UTC")}
         )
-        result = add_holiday_proximity_features(df, _get_holiday_dates(df))
+        result = add_holiday_proximity_features(df, holiday_dates(df))
         assert result["days_to_next_holiday"].iloc[0] == 1
 
     def test_days_since_last_holiday(self):
@@ -192,7 +193,7 @@ class TestAddHolidayProximityFeatures:
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-01-02", periods=1, freq="h", tz="UTC")}
         )
-        result = add_holiday_proximity_features(df, _get_holiday_dates(df))
+        result = add_holiday_proximity_features(df, holiday_dates(df))
         assert result["days_since_last_holiday"].iloc[0] == 1
 
     def test_on_holiday_days_to_next_is_zero(self):
@@ -200,7 +201,7 @@ class TestAddHolidayProximityFeatures:
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-05-01", periods=1, freq="h", tz="UTC")}
         )
-        result = add_holiday_proximity_features(df, _get_holiday_dates(df))
+        result = add_holiday_proximity_features(df, holiday_dates(df))
         assert result["days_to_next_holiday"].iloc[0] == 0
 
     def test_on_holiday_days_since_last_is_zero(self):
@@ -208,7 +209,7 @@ class TestAddHolidayProximityFeatures:
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-05-01", periods=1, freq="h", tz="UTC")}
         )
-        result = add_holiday_proximity_features(df, _get_holiday_dates(df))
+        result = add_holiday_proximity_features(df, holiday_dates(df))
         assert result["days_since_last_holiday"].iloc[0] == 0
 
     def test_late_evening_before_holiday(self):
@@ -220,7 +221,7 @@ class TestAddHolidayProximityFeatures:
         df = pd.DataFrame(
             {"timestamp": [pd.Timestamp("2024-04-30 23:00", tz="UTC")]}
         )
-        result = add_holiday_proximity_features(df, _get_holiday_dates(df))
+        result = add_holiday_proximity_features(df, holiday_dates(df))
         assert result["days_to_next_holiday"].iloc[0] == 1
 
     @pytest.mark.parametrize("hour", range(24))
@@ -229,7 +230,7 @@ class TestAddHolidayProximityFeatures:
         df = pd.DataFrame(
             {"timestamp": [pd.Timestamp(f"2024-04-30 {hour:02d}:00", tz="UTC")]}
         )
-        result = add_holiday_proximity_features(df, _get_holiday_dates(df))
+        result = add_holiday_proximity_features(df, holiday_dates(df))
         assert result["days_to_next_holiday"].iloc[0] == 1
 
     @pytest.mark.parametrize("hour", range(24))
@@ -238,7 +239,7 @@ class TestAddHolidayProximityFeatures:
         df = pd.DataFrame(
             {"timestamp": [pd.Timestamp(f"2024-05-02 {hour:02d}:00", tz="UTC")]}
         )
-        result = add_holiday_proximity_features(df, _get_holiday_dates(df))
+        result = add_holiday_proximity_features(df, holiday_dates(df))
         assert result["days_since_last_holiday"].iloc[0] == 1
 
     def test_year_end_uses_next_year_calendar(self):
@@ -246,7 +247,7 @@ class TestAddHolidayProximityFeatures:
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-12-31", periods=1, freq="h", tz="UTC")}
         )
-        result = add_holiday_proximity_features(df, _get_holiday_dates(df))
+        result = add_holiday_proximity_features(df, holiday_dates(df))
         assert result["days_to_next_holiday"].iloc[0] == 1
 
     def test_unsorted_timestamps_supported(self):
@@ -260,7 +261,7 @@ class TestAddHolidayProximityFeatures:
                 ]
             }
         )
-        result = add_holiday_proximity_features(df, _get_holiday_dates(df))
+        result = add_holiday_proximity_features(df, holiday_dates(df))
         # Apr 30 → next: May 1 (1 day); last: Easter Monday Apr 1 (29 days)
         # Apr 28 → next: May 1 (3 days); last: Easter Monday Apr 1 (27 days)
         # May 2  → next: May 3 (1 day); last: Labour Day May 1 (1 day)
@@ -281,7 +282,7 @@ class TestAddHolidayProximityFeatures:
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2024-04-30", periods=2, freq="h", tz="UTC")}
         )
-        result = add_holiday_proximity_features(df, _get_holiday_dates(df))
+        result = add_holiday_proximity_features(df, holiday_dates(df))
         assert str(result["days_to_next_holiday"].dtype) == "Int64"
         assert str(result["days_since_last_holiday"].dtype) == "Int64"
 
@@ -295,7 +296,7 @@ class TestAddLongWeekendFeature:
         df = pd.DataFrame(
             {"timestamp": pd.date_range(start, end, freq="h", tz="UTC")}
         )
-        out = add_long_weekend_feature(df, _get_holiday_dates(df))
+        out = add_long_weekend_feature(df, holiday_dates(df))
         per_day = out.groupby(out["timestamp"].dt.date)["is_long_weekend"]
         assert (per_day.nunique() == 1).all()  # every hour of a day agrees
         return per_day.first().rename(index=str)
@@ -361,7 +362,7 @@ class TestAddLongWeekendFeature:
         df = pd.DataFrame(
             {"timestamp": pd.date_range("2023-06-09", periods=24, freq="h", tz="UTC")}
         )
-        holidays = _get_holiday_dates(df)
+        holidays = holiday_dates(df)
         out = add_long_weekend_feature(add_calendar_features(df, holidays), holidays)
         assert out["is_workday"].all() and out["is_long_weekend"].all()
 
@@ -517,19 +518,20 @@ class TestWeatherDerivatives:
             build_features(raw, features, "price_eur_mwh", weather=weather, tz=TZ)
 
 
-class TestTrainValTestSplit:
-    def test_splits_are_disjoint_and_cover_all(self, sample_df, sample_config):
-        train, val, test = train_val_test_split(sample_df, sample_config.data)
-        assert len(train) + len(val) + len(test) == len(sample_df)
+class TestTrainSplit:
+    def test_exactly_the_train_rows(self, sample_df, sample_config):
+        """Positive: the rows of the train mask, nothing else."""
+        train_mask, _, _ = get_split_masks(sample_df, sample_config.data)
+        train = train_split(sample_df, sample_config.data)
+        assert 0 < len(train) < len(sample_df)
+        pd.testing.assert_frame_equal(train, sample_df[train_mask])
 
     def test_split_preserves_order(self, sample_df, sample_config):
-        train, val, test = train_val_test_split(sample_df, sample_config.data)
+        train = train_split(sample_df, sample_config.data)
         assert train["timestamp"].is_monotonic_increasing
-        assert val["timestamp"].is_monotonic_increasing
-        assert test["timestamp"].is_monotonic_increasing
 
-    def test_returns_copies(self, sample_df, sample_config):
-        train, val, test = train_val_test_split(sample_df, sample_config.data)
+    def test_returns_a_copy(self, sample_df, sample_config):
+        train = train_split(sample_df, sample_config.data)
         train.loc[0, "price_eur_mwh"] = -999.0
         assert sample_df.loc[0, "price_eur_mwh"] != -999.0
 
