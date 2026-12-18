@@ -23,7 +23,7 @@ import numpy as np
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 #: Metric names this module implements. The vocabulary source of truth is
-#: the ``SupportedMetric`` Literal in ``src/config/models.py``; the
+#: the ``SupportedMetric`` Literal in ``src/config/models/vocabulary.py``; the
 #: parametrized contract test ``TestSupportedMetricContract`` pins the
 #: two together, so this set may never drift from the Literal (or from
 #: ``compute_metrics`` itself).

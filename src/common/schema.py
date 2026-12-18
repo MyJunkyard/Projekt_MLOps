@@ -19,7 +19,7 @@ Design rules:
   explicit value must agree with it), so the selection unit and the
   known-future/observed split can never drift apart per column.
 - **Strict leaf.** Imports only stdlib + pydantic (and the stdlib-only
-  family registry) — same layering as ``config/models.py``; every package
+  family registry) — same layering as ``config.models``; every package
   may depend on it.
 - **Drift guard.** :meth:`FeatureSchema.assert_matches_dataframe` pins
   the schema to the actual frame columns, so a block that adds a column

@@ -12,6 +12,7 @@ functions and under ``TYPE_CHECKING``.
 """
 
 import ast
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -188,6 +189,35 @@ class TestLayering:
         """Positive: a fixed private import is removed from the known list."""
         fixed = KNOWN_PRIVATE_IMPORTS - private_imports(REPO_ROOT)
         assert not fixed, f"delete from KNOWN_PRIVATE_IMPORTS: {sorted(fixed)}"
+
+
+class TestConfigModelsLeaf:
+    """``src.config.models`` imports only itself, the stdlib and pydantic."""
+
+    def test_models_import_nothing_else_from_src(self):
+        """Negative: the schema package never imports the rest of ``src``."""
+        root = REPO_ROOT / "src" / "config" / "models"
+        outside = sorted(
+            (_module_name(path, REPO_ROOT), imported)
+            for path in sorted(root.rglob("*.py"))
+            for imported, _ in _imports(path, REPO_ROOT)
+            if imported != "src.config.models"
+            and not imported.startswith("src.config.models.")
+        )
+        assert not outside, f"config.models imports from src: {outside}"
+
+    def test_models_import_only_stdlib_and_pydantic(self):
+        """Negative: no third-party import other than pydantic."""
+        allowed = set(sys.stdlib_module_names) | {"pydantic", "src"}
+        found = set()
+        for path in sorted((REPO_ROOT / "src" / "config" / "models").rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    found.update(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    found.add(node.module.split(".")[0])
+        assert found <= allowed, f"third-party imports: {sorted(found - allowed)}"
 
 
 class TestSourceEncoding:
