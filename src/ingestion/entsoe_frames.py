@@ -34,6 +34,8 @@ import numpy as np
 import pandas as pd
 from entsoe.mappings import PSRTYPE_MAPPINGS
 
+from src.common.columns import TIMESTAMP_COL
+
 MODULE_LOGGER_NAME = "src.ingestion.entsoe_frames"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
@@ -236,7 +238,7 @@ def complete_hour_means(series: pd.Series) -> pd.Series:
         complete |= on_grid
     means = values.groupby(hours).mean()
     out = means[complete[means.index]]
-    out.index.name = "timestamp"
+    out.index.name = TIMESTAMP_COL
     return out.rename(series.name)
 
 
@@ -255,14 +257,14 @@ def complete_hours(frame: pd.DataFrame) -> pd.DataFrame:
     columns = {column: values for column, values in columns.items() if len(values)}
     if not columns:
         empty = pd.DataFrame(columns=frame.columns, dtype=float)
-        empty.index = pd.DatetimeIndex([], tz="UTC", name="timestamp")
+        empty.index = pd.DatetimeIndex([], tz="UTC", name=TIMESTAMP_COL)
         return empty
     out = pd.DataFrame(columns).sort_index()
     if isinstance(frame.columns, pd.MultiIndex):
         out.columns = pd.MultiIndex.from_tuples(
             list(out.columns), names=frame.columns.names
         )
-    out.index.name = "timestamp"
+    out.index.name = TIMESTAMP_COL
     return out
 
 
@@ -278,8 +280,8 @@ def hourly_frame(frame: pd.DataFrame) -> pd.DataFrame:
     """
     if frame.empty:
         return frame
-    values = frame.set_index(pd.DatetimeIndex(frame["timestamp"])).drop(
-        columns="timestamp"
+    values = frame.set_index(pd.DatetimeIndex(frame[TIMESTAMP_COL])).drop(
+        columns=TIMESTAMP_COL
     )
     hourly = complete_hours(values).reindex(columns=values.columns)
     return hourly.reset_index()

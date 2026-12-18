@@ -27,22 +27,23 @@ from src.evaluation.plots import (
     residual_breakdown,
 )
 from src.evaluation.reporting import (
-    get_model_run_id,
     load_test_features,
-    log_evaluation_results,
-    log_predictions,
     log_results_table,
-    resolve_evaluate_columns,
+)
+from src.tracking.runs import (
+    get_model_run_id,
+    log_evaluation_results,
+    resolve_run_columns,
 )
 from src.training.loader import load_superset_features
 
 
 class TestLoadTestFeatures:
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value=None)
     def test_returns_x_and_y(self, mock_run_id, superset_dir, sample_config):
         """Positive: returns X_test and y_test arrays."""
         frame, schema = open_superset(sample_config)
-        feature_cols, _ = resolve_evaluate_columns(sample_config, schema)
+        feature_cols, _ = resolve_run_columns(sample_config, schema)
         X_test, y_test = load_test_features(
             frame, feature_cols, sample_config.data.target_col
         )
@@ -71,7 +72,7 @@ class TestLoadTestFeatures:
                 sample_config.data.target_col,
             )
 
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value=None)
     def test_excludes_meta_columns_via_sidecar(
         self, mock_run_id, superset_dir, sample_config, tmp_path
     ):
@@ -79,7 +80,7 @@ class TestLoadTestFeatures:
         from src.common.schema import schema_from_dataframe
 
         frame, schema = open_superset(sample_config)
-        feature_cols, _ = resolve_evaluate_columns(sample_config, schema)
+        feature_cols, _ = resolve_run_columns(sample_config, schema)
         df_clean = drop_selected_nan_rows(
             frame, feature_cols, sample_config.data.target_col
         )
@@ -101,7 +102,7 @@ class TestLoadTestFeatures:
             sidecar_dir / "features_schema.json"
         )
 
-        meta_feature_cols, _ = resolve_evaluate_columns(
+        meta_feature_cols, _ = resolve_run_columns(
             sample_config, loaded_meta_schema
         )
         X_test, y_test = load_test_features(
@@ -327,10 +328,10 @@ class TestResidualAnalysisPlots:
 
 
 class TestGetModelRunId:
-    @mock.patch("src.evaluation.reporting.mlflow")
-    def test_returns_run_id_from_alias(self, mock_mlflow, sample_config):
+    @mock.patch("src.tracking.runs.connect")
+    def test_returns_run_id_from_alias(self, mock_connect, sample_config):
         """Positive: resolves the training run ID from the champion alias."""
-        mock_client = mock_mlflow.MlflowClient.return_value
+        mock_client = mock_connect.return_value
         mock_client.get_model_version_by_alias.return_value.run_id = "train-run-1"
 
         run_id = get_model_run_id(sample_config)
@@ -341,10 +342,10 @@ class TestGetModelRunId:
             sample_config.mlflow.champion_alias,
         )
 
-    @mock.patch("src.evaluation.reporting.mlflow")
-    def test_other_alias(self, mock_mlflow, sample_config):
+    @mock.patch("src.tracking.runs.connect")
+    def test_other_alias(self, mock_connect, sample_config):
         """Positive: an explicit alias replaces mlflow.champion_alias."""
-        mock_client = mock_mlflow.MlflowClient.return_value
+        mock_client = mock_connect.return_value
         mock_client.get_model_version_by_alias.return_value.run_id = "chal-1"
 
         assert get_model_run_id(sample_config, "lstm", alias="challenger") == "chal-1"
@@ -352,24 +353,24 @@ class TestGetModelRunId:
             "lstm", "challenger"
         )
 
-    @mock.patch("src.evaluation.reporting.mlflow")
+    @mock.patch("src.tracking.runs.connect")
     def test_returns_none_when_the_alias_does_not_exist(
-        self, mock_mlflow, sample_config
+        self, mock_connect, sample_config
     ):
         """Positive: no champion yet is None (callers apply their fallback)."""
-        client = mock_mlflow.MlflowClient.return_value
+        client = mock_connect.return_value
         client.get_model_version_by_alias.side_effect = MlflowException(
             "Registered model alias champion not found.",
             error_code=INVALID_PARAMETER_VALUE,
         )
         assert get_model_run_id(sample_config) is None
 
-    @mock.patch("src.evaluation.reporting.mlflow")
+    @mock.patch("src.tracking.runs.connect")
     def test_raises_when_the_registry_is_unreachable(
-        self, mock_mlflow, sample_config
+        self, mock_connect, sample_config
     ):
         """Negative: an outage is never read as "no champion"."""
-        client = mock_mlflow.MlflowClient.return_value
+        client = mock_connect.return_value
         client.get_model_version_by_alias.side_effect = MlflowException(
             "API request to http://mlflow:5000 failed"
         )
@@ -411,7 +412,7 @@ class TestEvaluateDefaultRun:
                 evaluate_main, "open_superset", return_value=(None, None)
             ),
             mock.patch.object(evaluate_main, "get_model_run_id", return_value=None),
-            mock.patch.object(evaluate_main, "resolve_evaluate_columns") as columns,
+            mock.patch.object(evaluate_main, "resolve_run_columns") as columns,
             pytest.raises(ValueError, match="no 'champion' alias"),
         ):
             evaluate_main.main()
@@ -474,22 +475,29 @@ class TestEvaluateChallenger:
 
 
 class TestLogEvaluationResults:
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value="train-run-1")
-    @mock.patch("src.evaluation.reporting.mlflow")
-    def test_logs_to_training_run(self, mock_mlflow, mock_run_id, sample_config):
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value="train-run-1")
+    @mock.patch("src.tracking.runs.mlflow")
+    @mock.patch("src.tracking.runs.connect")
+    def test_logs_to_training_run(
+        self, mock_connect, mock_mlflow, mock_run_id, sample_config
+    ):
         """Positive: metrics and artifacts go to the training run."""
         log_evaluation_results(
             sample_config, {"rmse": 1.0}, ["plot.png", "breakdown.csv"]
         )
 
+        mock_connect.assert_called_once_with(sample_config.mlflow)
         mock_mlflow.start_run.assert_called_once_with(run_id="train-run-1")
         mock_mlflow.log_metric.assert_any_call("rmse", 1.0)
         logged = [call[0][0] for call in mock_mlflow.log_artifact.call_args_list]
         assert logged == ["plot.png", "breakdown.csv"]
 
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
-    @mock.patch("src.evaluation.reporting.mlflow")
-    def test_falls_back_to_named_run(self, mock_mlflow, mock_run_id, sample_config):
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value=None)
+    @mock.patch("src.tracking.runs.mlflow")
+    @mock.patch("src.tracking.runs.connect")
+    def test_falls_back_to_named_run(
+        self, mock_connect, mock_mlflow, mock_run_id, sample_config
+    ):
         """Negative: unresolved training run falls back to a named run."""
         log_evaluation_results(sample_config, {"rmse": 1.0}, [])
 
@@ -497,103 +505,15 @@ class TestLogEvaluationResults:
         mock_mlflow.log_metric.assert_any_call("rmse", 1.0)
         mock_mlflow.log_artifact.assert_not_called()
 
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value="train-run-1")
-    @mock.patch("src.evaluation.reporting.mlflow")
-    def test_empty_artifacts_ok(self, mock_mlflow, mock_run_id, sample_config):
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value="train-run-1")
+    @mock.patch("src.tracking.runs.mlflow")
+    @mock.patch("src.tracking.runs.connect")
+    def test_empty_artifacts_ok(
+        self, mock_connect, mock_mlflow, mock_run_id, sample_config
+    ):
         """Positive: empty artifact list logs metrics only."""
         log_evaluation_results(sample_config, {"rmse": 1.0, "mae": 0.5}, [])
 
         mock_mlflow.start_run.assert_called_once_with(run_id="train-run-1")
         assert mock_mlflow.log_metric.call_count == 2
         mock_mlflow.log_artifact.assert_not_called()
-
-
-class TestLogPredictions:
-    """``log_predictions`` writes a temp parquet and returns its path."""
-
-    @mock.patch("src.evaluation.reporting.mlflow")
-    def test_writes_temp_parquet_and_returns_path(self, mock_mlflow, tmp_path):
-        """Positive: writes a parquet to a temp file and returns its path."""
-        import os
-
-        predictions = pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=3, freq="h", tz="UTC"),
-                "y_true": [40.0, 50.0, 60.0],
-                "y_pred": [41.0, 49.0, 61.0],
-            }
-        )
-
-        path = log_predictions(predictions, artifact_name="predictions_test.parquet")
-
-        # The file existed at return time (logged by caller, not here).
-        assert os.path.exists(path)
-        assert path.endswith(".parquet")
-        assert "predictions_test" in os.path.basename(path)
-
-        # mlflow.log_artifact is NOT called by log_predictions itself;
-        # the caller hands the path to log_evaluation_results.
-        mock_mlflow.log_artifact.assert_not_called()
-
-        # Clean up the temp file.
-        os.unlink(path)
-        assert not os.path.exists(path)
-
-    @mock.patch("src.evaluation.reporting.mlflow")
-    def test_default_artifact_name(self, mock_mlflow, tmp_path):
-        """Positive: default artifact name is predictions_test.parquet."""
-        import os
-
-        predictions = pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=2, freq="h"),
-                "y_true": [1.0, 2.0],
-                "y_pred": [1.1, 2.1],
-            }
-        )
-
-        path = log_predictions(predictions)
-
-        assert "predictions_test" in os.path.basename(path)
-        os.unlink(path)
-
-    @mock.patch("src.evaluation.reporting.mlflow")
-    def test_log_predictions_roundtrip(self, mock_mlflow, tmp_path):
-        """Positive: the temp parquet can be read back with the same data."""
-        import os
-
-        predictions = pd.DataFrame(
-            {
-                "timestamp": pd.date_range("2024-01-01", periods=3, freq="h"),
-                "y_true": [10.0, 20.0, 30.0],
-                "y_pred": [11.0, 19.0, 31.0],
-            }
-        )
-
-        path = log_predictions(predictions, artifact_name="preds.parquet")
-        try:
-            loaded = pd.read_parquet(path)
-            pd.testing.assert_frame_equal(loaded, predictions)
-        finally:
-            os.unlink(path)
-
-
-class TestLogPredictionsName:
-    """``reporting.log_predictions`` writes the exact artifact basename."""
-
-    def test_exact_basename(self):
-        """Positive: the file is named predictions_test.parquet (not random)."""
-        import shutil
-        from pathlib import Path
-
-        import pandas as pd
-
-        from src.evaluation.reporting import log_predictions
-
-        frame = pd.DataFrame({"timestamp": [1], "y_true": [1.0], "y_pred": [1.0]})
-        path = Path(log_predictions(frame, artifact_name="predictions_test.parquet"))
-        try:
-            assert path.name == "predictions_test.parquet"
-            pd.testing.assert_frame_equal(pd.read_parquet(path), frame)
-        finally:
-            shutil.rmtree(path.parent, ignore_errors=True)

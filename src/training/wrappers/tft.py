@@ -1,7 +1,7 @@
 """training/wrappers/tft.py — ``TFTRegressor`` (EXP-021), a sequence model.
 
 A Temporal Fusion Transformer (``pytorch-forecasting``) behind the pipeline's
-sequence contract (``training.sequence``).
+sequence contract (``modeling.sequence``).
 
 The wrapper:
 
@@ -43,7 +43,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from src.training.sequence import SequenceSamples
+from src.modeling.sequence import SequenceSamples
 
 MODULE_LOGGER_NAME = "src.training.wrappers.tft"
 logger = logging.getLogger(MODULE_LOGGER_NAME)

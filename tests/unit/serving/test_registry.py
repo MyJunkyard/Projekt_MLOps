@@ -17,14 +17,11 @@ from mlflow.protos.databricks_pb2 import (
 
 from src.common.errors import TrackingUnavailableError
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
+from src.modeling.horizon import HORIZON_STEP_COL
 from src.serving import registry
-from src.serving.registry import (
-    ModelDependencyError,
-    RunConfigError,
-    load_run_config,
-    load_served_model,
-)
-from src.training.horizon import HORIZON_STEP_COL
+from src.serving.registry import ModelDependencyError, load_served_model
+from src.tracking import runs
+from src.tracking.runs import RunConfigError, load_run_config
 
 
 def _raw_config() -> dict:
@@ -64,7 +61,7 @@ class TestLoadRunConfig:
     def test_valid_config(self):
         """Positive: the logged YAML validates into a PipelineConfig."""
         with mock.patch.object(
-            registry.mlflow.artifacts,
+            runs.mlflow.artifacts,
             "load_text",
             return_value=yaml.safe_dump(_raw_config()),
         ):
@@ -77,7 +74,7 @@ class TestLoadRunConfig:
         raw["data"]["removed_key"] = 1
         with (
             mock.patch.object(
-                registry.mlflow.artifacts, "load_text", return_value=yaml.safe_dump(raw)
+                runs.mlflow.artifacts, "load_text", return_value=yaml.safe_dump(raw)
             ),
             pytest.raises(RunConfigError, match="retrain"),
         ):
@@ -90,7 +87,7 @@ class TestLoadRunConfig:
         )
         with (
             mock.patch.object(
-                registry.mlflow.artifacts, "load_text", side_effect=missing
+                runs.mlflow.artifacts, "load_text", side_effect=missing
             ),
             pytest.raises(RunConfigError, match="no readable"),
         ):
@@ -100,7 +97,7 @@ class TestLoadRunConfig:
         """Negative: an outage stays retryable instead of "retrain the model"."""
         with (
             mock.patch.object(
-                registry.mlflow.artifacts,
+                runs.mlflow.artifacts,
                 "load_text",
                 side_effect=MlflowException("API request failed"),
             ),
@@ -118,7 +115,7 @@ class TestLoadServedModel:
             version=5, run_id="run-5", tags={"output_horizon": "24"}
         )
         return (
-            mock.patch.object(registry.mlflow, "MlflowClient", return_value=client),
+            mock.patch.object(registry, "connect", return_value=client),
             mock.patch.object(registry, "load_run_config", return_value=sample_config),
             mock.patch.object(
                 registry, "get_run_temporal", return_value=("shared", 24)

@@ -49,6 +49,7 @@ import numpy as np
 import pandas as pd
 
 from src.common.clock import delivery_dates, market_tz
+from src.common.columns import HORIZON_STEP_COL, TIMESTAMP_COL
 from src.common.logsetup import setup_logging
 from src.common.schema import FeatureSchema
 from src.common.selection import (
@@ -60,12 +61,9 @@ from src.common.splits import get_split_masks
 from src.config import load_config
 from src.config.models import DataConfig, PipelineConfig
 from src.evaluation.drift import column_drift
-from src.evaluation.reporting import (
-    get_model_run_id,
-    get_run_split,
-    resolve_evaluate_columns,
-)
-from src.training.registry import KIND_TAG, STAGE
+from src.tracking.client import connect
+from src.tracking.runs import get_model_run_id, get_run_split, resolve_run_columns
+from src.tracking.tags import KIND_TAG, STAGE
 
 MODULE_LOGGER_NAME = "src.monitoring.main"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -76,8 +74,6 @@ MONITORING_KIND = "monitoring"
 ARTIFACT_DIR = "monitoring"
 #: Report label when no run is monitored (reference-file fallback).
 REFERENCE_LABEL = "reference"
-#: Shared-model input built at score time, never a superset column.
-_HORIZON_STEP = "horizon_step"
 
 
 @dataclass(frozen=True)
@@ -134,7 +130,7 @@ class MonitorResult:
 
 def _model_columns(columns: list[str]) -> list[str]:
     """The run's columns without the score-time ``horizon_step`` input."""
-    return [c for c in columns if c != _HORIZON_STEP]
+    return [c for c in columns if c != HORIZON_STEP_COL]
 
 
 def build_reference(
@@ -184,7 +180,7 @@ def build_current(
             f"No superset row is complete in the {len(cols)} monitored columns; "
             "re-run `make featurise`."
         )
-    days = delivery_dates(complete["timestamp"], market_tz(data.entsoe.bidding_zone))
+    days = delivery_dates(complete[TIMESTAMP_COL], market_tz(data.entsoe.bidding_zone))
     newest = np.sort(days.unique())[-window_days:]
     in_window = np.asarray(days.isin(newest))
     return complete.loc[in_window, cols].reset_index(drop=True)
@@ -315,7 +311,7 @@ def _frames(
     """Reference, current and the columns' schema for ``run_id`` (or fallback)."""
     frame, schema = open_superset(cfg)
     if run_id is not None:
-        columns, subset = resolve_evaluate_columns(cfg, schema, run_id=run_id)
+        columns, subset = resolve_run_columns(cfg, schema, run_id=run_id)
         data = get_run_split(cfg, run_id, frame)
         reference = build_reference(frame, columns, data)
     else:
@@ -483,7 +479,7 @@ def main(run_id: str | None = None, model_type: str | None = None) -> MonitorRes
     # with the same handlers and level.
     setup_logging(cfg.logging)
     logger.info("Stage: monitor")
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
+    connect(cfg.mlflow)
     result = monitor(cfg, run_id=run_id, model_type=model_type)
     logger.info("Monitor complete")
     return result

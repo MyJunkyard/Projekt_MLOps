@@ -13,10 +13,10 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.common.forecast_inputs import ForecastInputs
 from src.common.schema import FeatureSchema
 from src.config.models import PipelineConfig
-from src.features.main import build_features
-from src.ingestion.forecasts import ForecastInputs
+from src.features.build import build_features
 from src.ingestion.forecasts.cache import (
     _LOAD_KEY,
     load_forecast_cache,
@@ -26,9 +26,9 @@ from src.ingestion.forecasts.previous_runs import SOURCE_PREVIOUS_RUNS
 from src.ingestion.manifest import SOURCE_ENTSOE
 from src.ingestion.weather.cache import _weather_cache
 from src.ingestion.weather.openmeteo import SOURCE_OPEN_METEO
+from src.modeling.horizon import HORIZON_STEP_COL
 from src.serving.registry import ServedModel
 from src.training.ensemble import DirectEnsemble
-from src.training.horizon import HORIZON_STEP_COL
 
 TZ = "Europe/Warsaw"
 START = pd.Timestamp("2024-01-01 00:00", tz="UTC")

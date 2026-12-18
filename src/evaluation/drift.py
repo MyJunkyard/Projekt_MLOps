@@ -36,10 +36,10 @@ import numpy.typing as npt
 import pandas as pd
 from scipy import stats
 
-from src.common.clock import DELIVERY_DATE_COL, SLOT_COL
+from src.common.columns import DELIVERY_DATE_COL, SLOT_COL, Y_PRED_COL, Y_TRUE_COL
 from src.common.schema import ColumnRole, FeatureSchema
-from src.training.baselines import PersistenceModel, SeasonalNaiveModel
-from src.training.comparison import newey_west_lags
+from src.modeling.baselines import PersistenceModel, SeasonalNaiveModel
+from src.modeling.comparison import newey_west_lags
 
 MODULE_LOGGER_NAME = "src.evaluation.drift"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -109,7 +109,7 @@ def baseline_forecasts(
         keys: ``delivery_date``, ``slot`` and optionally ``lead`` (0 when
             absent) of the target periods.
         history: The period target by ``(delivery_date, slot)``
-            (``training.baselines.target_lookup``).
+            (``modeling.baselines.target_lookup``).
         resolution: Temporal resolution.
         season_length: Seasonal-naive season in origin periods.
         publication_lag_hours: ``training.loader.target_publication_lag``.
@@ -165,18 +165,19 @@ def error_frame(
     for label, df in predictions.items():
         indexed = df.set_index([DELIVERY_DATE_COL, SLOT_COL])
         indexed = indexed[~indexed.index.duplicated(keep="last")]
-        columns[label] = (indexed["y_pred"] - indexed["y_true"]).abs()
+        columns[label] = (indexed[Y_PRED_COL] - indexed[Y_TRUE_COL]).abs()
         if y_true is None:
-            y_true = indexed["y_true"]
+            y_true = indexed[Y_TRUE_COL]
             if SPLIT_COL in indexed:
                 split = indexed[SPLIT_COL]
     frame = pd.DataFrame(columns).dropna()
     if y_true is None:  # unreachable: predictions is non-empty
         raise ValueError("error_frame needs at least one run")
-    frame.insert(0, "y_true", y_true.reindex(frame.index))
+    frame.insert(0, Y_TRUE_COL, y_true.reindex(frame.index))
     if baselines is not None:
         for name in baselines.columns:
-            frame[name] = (baselines[name].reindex(frame.index) - frame["y_true"]).abs()
+            baseline = baselines[name].reindex(frame.index)
+            frame[name] = (baseline - frame[Y_TRUE_COL]).abs()
         frame = frame.dropna()
     if split is not None:
         frame[SPLIT_COL] = split.reindex(frame.index)
@@ -189,7 +190,7 @@ def error_frame(
 
 
 def _error_columns(errors: pd.DataFrame) -> list[str]:
-    return [c for c in errors.columns if c not in ("y_true", SPLIT_COL)]
+    return [c for c in errors.columns if c not in (Y_TRUE_COL, SPLIT_COL)]
 
 
 def _dates(errors: pd.DataFrame) -> pd.DatetimeIndex:

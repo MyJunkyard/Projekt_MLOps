@@ -1,7 +1,7 @@
 """training/wrappers/ — model wrappers (LSTM, TFT, CatBoost categoricals).
 
 The sequence wrappers (``LSTMRegressor``, ``TFTRegressor``) implement the
-``training.sequence.SequenceForecaster`` contract (``fit`` with timestamps /
+``modeling.sequence.SequenceForecaster`` contract (``fit`` with timestamps /
 feature availability / val split, ``predict`` with history) and expose
 ``training_history_`` for the loss-curve artifact.
 ``CatBoostCategoricalRegressor`` is a tabular model that takes its

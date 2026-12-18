@@ -19,7 +19,7 @@ from src.ingestion.cross_border import (
     generate_synthetic_flows,
     ingest_cross_border_flows,
 )
-from src.ingestion.entsoe import InvalidBiddingZoneError, MissingApiKeyError
+from src.ingestion.entsoe_client import InvalidBiddingZoneError, MissingApiKeyError
 from src.ingestion.validation import validate_entsoe_data
 
 START = pd.Timestamp("2024-01-01", tz="UTC")
@@ -58,7 +58,7 @@ def _client(flows):
 
 class TestDownloadCrossBorderFlows:
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.cross_border.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_net_import_is_in_minus_out(self, client_class):
         """Positive: flow = (CZ->PL) - (PL->CZ), signed, UTC timestamps."""
         client_class.return_value = _client(
@@ -73,7 +73,7 @@ class TestDownloadCrossBorderFlows:
         assert str(df["timestamp"].dt.tz) == "UTC"
 
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.cross_border.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_one_column_per_neighbour(self, client_class):
         """Positive: every neighbour gets its own flow column."""
         client_class.return_value = _client(
@@ -89,7 +89,7 @@ class TestDownloadCrossBorderFlows:
         assert (df["flow_lt_mw"] == -5.0).all()
 
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.cross_border.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_quarter_hour_data_averaged_to_hours(self, client_class):
         """Positive: 15-minute flows become hourly means before netting."""
         client_class.return_value = _client(
@@ -107,7 +107,7 @@ class TestDownloadCrossBorderFlows:
         assert df["flow_cz_mw"].tolist() == [150.0, 150.0]
 
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.cross_border.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_last_hour_is_complete(self, client_class):
         """Regression: the window end is inclusive — the last hour is kept.
 
@@ -129,7 +129,7 @@ class TestDownloadCrossBorderFlows:
         assert kwargs["end"].tz_convert("UTC") == END + pd.Timedelta(hours=1)
 
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.cross_border.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_year_chunks_concatenated_and_deduplicated(self, client_class):
         """Positive: a two-year window issues one query per year per direction."""
         overlap = _series([1.0] * 48, start="2023-12-31")
@@ -146,7 +146,7 @@ class TestDownloadCrossBorderFlows:
         assert df["timestamp"].is_monotonic_increasing
 
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.cross_border.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_one_sided_hours_are_gaps(self, client_class):
         """Positive: an hour missing in one direction is NaN, not a guess."""
         client_class.return_value = _client(
@@ -159,7 +159,7 @@ class TestDownloadCrossBorderFlows:
         assert df["flow_cz_mw"].isna().sum() == 12
 
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.cross_border.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_zone_without_any_data_raises(self, client_class):
         """Negative: a neighbour with no data would be all-NaN — fail early."""
         empty = NoMatchingDataError()
@@ -170,7 +170,7 @@ class TestDownloadCrossBorderFlows:
             download_cross_border_flows(_entsoe_cfg(), ["SE_4"], START, END)
 
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.cross_border.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_query_failure_propagates(self, client_class):
         """Negative: a query error is a ValueError, never a missing key."""
         client_class.return_value = _client(
@@ -327,7 +327,7 @@ class TestApiKeyNeverLeaks:
         )
 
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.cross_border.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_flow_http_error_redacted_and_unchained(self, client_class, caplog):
         """Negative: message, log and traceback chain carry no token."""
         client_class.return_value = _client(
@@ -341,7 +341,7 @@ class TestApiKeyNeverLeaks:
         assert self.SECRET not in caplog.text
 
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_price_http_error_redacted(self, client_class):
         """Negative: the price download redacts the token too."""
         from src.ingestion.entsoe import download_entsoe_data
@@ -356,7 +356,7 @@ class TestApiKeyNeverLeaks:
 
     def test_redact_api_key(self):
         """Positive: only the token value is replaced."""
-        from src.ingestion.entsoe import redact_api_key
+        from src.ingestion.entsoe_client import redact_api_key
 
         text = f"api?a=1&securityToken={self.SECRET}&b=2"
         assert redact_api_key(text) == "api?a=1&securityToken=***&b=2"

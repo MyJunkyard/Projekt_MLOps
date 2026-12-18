@@ -23,7 +23,7 @@ from src.common.superset import (
     write_manifest,
 )
 from src.config.models import FeatureSelection, PipelineConfig
-from src.features.main import build_features
+from src.features.build import build_features
 from src.training.loader import load_superset_features
 
 
@@ -61,7 +61,8 @@ def _materialise_into(cfg, df, directory):
     cfg.data.superset_dir = str(directory) + "/"
     paths = superset_paths(cfg)
     built, schema = build_features(
-        df, cfg.features, cfg.data.target_col, weather=None, drop_na=False
+        df, cfg.features, cfg.data.target_col, weather=None, drop_na=False,
+        tz="Europe/Warsaw",
     )
     built.to_parquet(paths.parquet, index=False)
     schema.save(paths.schema)

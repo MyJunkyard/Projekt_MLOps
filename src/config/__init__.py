@@ -7,7 +7,7 @@ Public API:
 - ``PipelineConfig`` and the section models (``DataConfig``,
   ``ModelConfig``, ...) — the validated configuration shape.
 
-``models.py`` is a strict leaf (imports nothing from ``src``); every
+The ``models`` package is a strict leaf (imports nothing from ``src``); every
 other package may import from here without cycle risk.
 """
 

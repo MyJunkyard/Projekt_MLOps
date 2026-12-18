@@ -13,11 +13,12 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.modeling.bundle import build_horizon_bundle
+from src.modeling.sequence import build_sequence_samples
+from src.serving.coverage import Coverage
 from src.serving.forecast import forecast_day
-from src.serving.inputs import Coverage, build_archive_snapshot
+from src.serving.inputs import build_archive_snapshot
 from src.serving.registry import ServedModel
-from src.training.loader import build_horizon_bundle
-from src.training.sequence import build_sequence_samples
 from tests.unit.serving._synthetic import D, full_features, served_model
 
 pytestmark = pytest.mark.deep

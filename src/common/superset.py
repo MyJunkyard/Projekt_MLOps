@@ -24,7 +24,7 @@ superset contains (target, resolution, the whole feature tree and
 ``FEATURE_SEMANTICS_VERSION``). It
 deliberately excludes ``features.select``: editing an experiment selection
 must not invalidate the cache. The full ``params.yaml`` hash is recorded as
-provenance (``training.registry`` logs it to MLflow alongside the run).
+provenance (``tracking.training_runs`` logs it to MLflow alongside the run).
 
 Strict leaf like ``common/schema.py``: stdlib + pydantic only, so any package
 may import it without a layering question.

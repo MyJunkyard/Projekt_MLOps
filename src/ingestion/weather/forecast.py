@@ -17,8 +17,9 @@ from collections.abc import Sequence
 
 import pandas as pd
 
+from src.common.columns import TIMESTAMP_COL
+from src.common.weather_names import validate_location
 from src.config.models import MAX_WEATHER_FORECAST_DAYS, MAX_WEATHER_PAST_DAYS
-from src.ingestion.weather.locations import validate_location
 from src.ingestion.weather.openmeteo import (
     get_json_with_retries,
     parse_hourly_response,
@@ -43,7 +44,7 @@ def download_weather_forecast(
     """Download one forecast-API vintage for one location.
 
     Args:
-        location: Location key from ``weather.locations.LOCATION_COORDS``.
+        location: Location key from ``common.weather_names.LOCATION_COORDS``.
         variables: Open-Meteo hourly variable names.
         past_days: Whole days before today to include (1..70; older values
             come back null).
@@ -86,7 +87,7 @@ def download_weather_forecast(
         "Forecast-API vintage for %s: %d hours (%s .. %s)",
         location,
         len(frame),
-        frame["timestamp"].min() if len(frame) else None,
-        frame["timestamp"].max() if len(frame) else None,
+        frame[TIMESTAMP_COL].min() if len(frame) else None,
+        frame[TIMESTAMP_COL].max() if len(frame) else None,
     )
     return frame

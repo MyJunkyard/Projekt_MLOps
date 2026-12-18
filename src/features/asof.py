@@ -27,7 +27,8 @@ from collections.abc import Sequence
 import numpy as np
 import pandas as pd
 
-from src.common.clock import DAYS_PER_PERIOD, DELIVERY_DATE_COL, fresh_lag
+from src.common.clock import DAYS_PER_PERIOD, ONE_HOUR, fresh_lag
+from src.common.columns import DELIVERY_DATE_COL, SLOT_COL, TIMESTAMP_COL
 from src.config.models import SeasonalConfig
 from src.features.derivatives import make_derivative_name, smoothed_derivative
 from src.features.naming import (
@@ -42,8 +43,6 @@ from src.features.naming import (
 
 #: Column holding the first delivery date of a row's period (the period key).
 PERIOD_DATE_COL = DELIVERY_DATE_COL
-
-_ONE_HOUR = pd.Timedelta(hours=1)
 
 #: ``{column: (values, alignment)}`` produced by the builders below.
 FeatureColumns = dict[str, tuple[np.ndarray, str]]
@@ -62,7 +61,7 @@ def hourly_series(frame: pd.DataFrame, column: str) -> pd.Series:
     """
     series = pd.Series(
         frame[column].to_numpy(dtype=float),
-        index=pd.DatetimeIndex(frame["timestamp"]),
+        index=pd.DatetimeIndex(frame[TIMESTAMP_COL]),
     ).sort_index()
     series = series[~series.index.duplicated()]
     if series.empty:
@@ -95,7 +94,7 @@ def recent_features(
     """
     return {
         make_recent_name(source, k): (
-            sample_at(series, anchors - k * _ONE_HOUR),
+            sample_at(series, anchors - k * ONE_HOUR),
             "origin",
         )
         for k in hours
@@ -313,13 +312,13 @@ def period_lookup(
     values = pd.Series(
         rows[column].to_numpy(dtype=float),
         index=pd.MultiIndex.from_arrays(
-            [pd.DatetimeIndex(rows[PERIOD_DATE_COL]), rows["slot"].to_numpy()]
+            [pd.DatetimeIndex(rows[PERIOD_DATE_COL]), rows[SLOT_COL].to_numpy()]
         ),
     )
     keys = pd.MultiIndex.from_arrays(
         [
             pd.DatetimeIndex(rows[PERIOD_DATE_COL]) - lags * step,
-            rows["slot"].to_numpy(),
+            rows[SLOT_COL].to_numpy(),
         ]
     )
     return values.reindex(keys).to_numpy(dtype=float)
@@ -356,7 +355,7 @@ def seasonal_features(
     """
     out: FeatureColumns = {}
     if settings.fresh:
-        lags = fresh_lag(resolution, rows["slot"].to_numpy(), publication_lag_hours)
+        lags = fresh_lag(resolution, rows[SLOT_COL].to_numpy(), publication_lag_hours)
         out[make_seasonal_fresh_name(source)] = (
             period_lookup(rows, column, lags, resolution),
             "origin",

@@ -4,7 +4,7 @@ Glue between the pure :mod:`src.evaluation.diagnostics` and the pipeline:
 selects the own-day periods (``lead == 0``) of a predictions frame, builds the
 naive baselines on exactly those periods from the period-target history
 (``evaluation.drift.baseline_forecasts``), computes the diagnostics and writes
-their artifacts. Shared by ``evaluation.main`` (test), ``training.main`` (val)
+their artifacts. Shared by ``evaluation.main`` (test), ``workflows.train`` (val)
 and ``scripts/diagnose_runs.py`` (backfill from logged predictions).
 """
 
@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from src.common.clock import DELIVERY_DATE_COL, SLOT_COL
+from src.common.columns import DELIVERY_DATE_COL, SLOT_COL, Y_PRED_COL, Y_TRUE_COL
 from src.config.models import PipelineConfig
 from src.evaluation.diagnostics import (
     DiagnosticsResult,
@@ -25,7 +25,7 @@ from src.evaluation.diagnostics import (
     write_diagnostic_artifacts,
 )
 from src.evaluation.drift import baseline_forecasts
-from src.training.loader import resolve_naive_period, target_publication_lag
+from src.modeling.bundle import resolve_naive_period, target_publication_lag
 
 MODULE_LOGGER_NAME = "src.evaluation.diagnose"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -65,12 +65,11 @@ def own_day_periods(predictions: pd.DataFrame) -> pd.DataFrame:
     frame = predictions
     if _LEAD_COL in frame.columns:
         frame = frame[frame[_LEAD_COL] == 0]
-    missing = [
-        c for c in (DELIVERY_DATE_COL, SLOT_COL, "y_true", "y_pred") if c not in frame
-    ]
+    required = (DELIVERY_DATE_COL, SLOT_COL, Y_TRUE_COL, Y_PRED_COL)
+    missing = [c for c in required if c not in frame]
     if missing:
         raise KeyError(f"predictions frame lacks {missing}")
-    return frame[[DELIVERY_DATE_COL, SLOT_COL, "y_true", "y_pred"]].reset_index(
+    return frame[[DELIVERY_DATE_COL, SLOT_COL, Y_TRUE_COL, Y_PRED_COL]].reset_index(
         drop=True
     )
 
@@ -91,7 +90,7 @@ def diagnose_split(
         cfg: Pipeline config (resolution, naive period, diagnostics settings).
         predictions: The split's predictions frame.
         history: Period target by ``(delivery_date, slot)``
-            (``training.baselines.target_lookup``).
+            (``modeling.baselines.target_lookup``).
         split: ``"val"`` or ``"test"``.
         output_dir: Where the artifacts are written.
 

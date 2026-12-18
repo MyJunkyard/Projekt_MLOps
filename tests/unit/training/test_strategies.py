@@ -12,8 +12,11 @@ import pandas as pd
 import pytest
 
 from src.config.models import PipelineConfig
+from src.modeling.bundle import build_horizon_bundle
 from src.training import main as train_mod
-from src.training.loader import FitOptions, build_horizon_bundle
+from src.training.loader import FitOptions
+from src.workflows import train as train_workflow
+from tests.fakes.tracker import FakeTracker
 
 FEATURES = [
     "hour",
@@ -80,7 +83,7 @@ class FakeNative:
 class TestMainNative:
     """``native``: the model decodes all H steps; pipeline scores each."""
 
-    @mock.patch("src.training.main.log_to_mlflow", return_value="run-native")
+    @mock.patch("src.training.main.log_training_run", return_value="run-native")
     @mock.patch("src.training.main.load_model")
     def test_native_runs_and_scores_every_step(
         self, mock_load_model, mock_log, sample_superset_frame
@@ -91,20 +94,23 @@ class TestMainNative:
         mock_load_model.return_value = (model, FitOptions())
         bundle = _bundle(cfg, sample_superset_frame)
 
-        outcome = train_mod._run_native(cfg, bundle, naive_period=7)
+        outcome = train_mod._run_native(
+            cfg, bundle, naive_period=7, tracker=FakeTracker()
+        )
 
         assert outcome.run_id == "run-native"
         assert len(model.train) == len(bundle.parts[0])
         assert model.train.encoder.shape[1:] == (24, len(FEATURES))
         assert model.val.decoder.shape[1] == 48
         assert {"mae_h1", "mae_h48", "mae_h_mean"} <= set(outcome.metrics)
-        kwargs = mock_log.call_args.kwargs
-        assert kwargs["model_tags"] == {
+        record = mock_log.call_args.args[2]
+        assert record.candidate is True
+        assert record.model_tags == {
             "requires_context": "true",
             "output_horizon": "48",
         }
-        assert len(kwargs["predictions"]) == 48 * len(bundle.parts[1])
-        assert kwargs["training_history"][0]["val_loss"] == 1.1
+        assert len(record.predictions) == 48 * len(bundle.parts[1])
+        assert record.training_history[0]["val_loss"] == 1.1
 
     @mock.patch("src.training.main.load_model")
     def test_native_refuses_tabular_model(
@@ -116,7 +122,9 @@ class TestMainNative:
         cfg = _cfg(strategy="native", horizon=24)
         mock_load_model.return_value = (DummyRegressor(), FitOptions())
         with pytest.raises(ValueError, match="natively multi-horizon"):
-            train_mod._run_native(cfg, _bundle(cfg, sample_superset_frame), 7)
+            train_mod._run_native(
+                cfg, _bundle(cfg, sample_superset_frame), 7, tracker=FakeTracker()
+            )
 
 
 class TestStrategyModelMismatch:
@@ -132,20 +140,22 @@ class TestStrategyModelMismatch:
         mock_load_model.return_value = (FakeSequence(), FitOptions())
         runner = train_mod._STRATEGY_RUNNERS[strategy]
         with pytest.raises(ValueError, match="'native'"):
-            runner(cfg, _bundle(cfg, sample_superset_frame), 7)
+            runner(cfg, _bundle(cfg, sample_superset_frame), 7, FakeTracker())
 
     def test_single_step_rejects_bundle(self, sample_superset_frame):
         """Negative: runner/loader shape mismatch is a clear TypeError."""
         cfg = _cfg(strategy="direct", horizon=24)
         with pytest.raises(TypeError, match="5-tuple"):
-            train_mod._run_single_step(cfg, _bundle(cfg, sample_superset_frame), 7)
+            train_mod._run_single_step(
+                cfg, _bundle(cfg, sample_superset_frame), 7, tracker=FakeTracker()
+            )
 
 
 class TestDirectAndShared:
     """Tabular multi-step runners on the realistic frame."""
 
     @pytest.mark.parametrize("strategy", ["direct", "shared"])
-    @mock.patch("src.training.main.log_to_mlflow", return_value="run-x")
+    @mock.patch("src.training.main.log_training_run", return_value="run-x")
     def test_runs_and_logs_one_primary_model(
         self, mock_log, sample_superset_frame, strategy
     ):
@@ -157,20 +167,21 @@ class TestDirectAndShared:
 
         cfg = _cfg(strategy=strategy, horizon=48)
         bundle = _bundle(cfg, sample_superset_frame)
-        outcome = train_mod._STRATEGY_RUNNERS[strategy](cfg, bundle, 7)
+        outcome = train_mod._STRATEGY_RUNNERS[strategy](
+            cfg, bundle, 7, tracker=FakeTracker()
+        )
         assert {"mae_h1", "mae_h48", "mae_h_mean"} <= set(outcome.metrics)
-        model, _, _ = mock_log.call_args.args
-        schema = mock_log.call_args.kwargs["feature_schema"]
-        tags = mock_log.call_args.kwargs["model_tags"]
+        record = mock_log.call_args.args[2]
+        model, schema, tags = record.model, record.feature_schema, record.model_tags
         if strategy == "direct":
             assert isinstance(model, DirectEnsemble) and model.horizon == 48
             assert "horizon_step" not in schema.feature_names()
             assert tags == {"output_horizon": "48"}  # multi-output: not servable
         else:
             assert "horizon_step" in schema.feature_names()
-            assert tags is None  # one value per row: servable
+            assert tags == {}  # one value per row: servable
         assert outcome.summary_metric == "mae_h_mean"
-        preds = mock_log.call_args.kwargs["predictions"]
+        preds = mock_log.call_args.args[2].predictions
         assert len(preds) == 48 * len(bundle.parts[1])
         assert set(preds["lead"]) == {0, 1}
         assert set(preds["slot"]) == set(range(24))
@@ -179,7 +190,7 @@ class TestDirectAndShared:
 class TestBaselinesMultiStep:
     """Multi-step baselines forecast every step from the origin's past."""
 
-    @mock.patch("src.training.main.log_to_mlflow", return_value="run-b")
+    @mock.patch("src.training.main.log_training_run", return_value="run-b")
     def test_baselines_log_long_predictions(self, mock_log, sample_superset_frame):
         """Positive: per-step keys; persistence = y(D-1, slot) for every lead."""
         cfg = _cfg(strategy="direct", horizon=48)
@@ -199,12 +210,13 @@ class TestBaselinesMultiStep:
             predictions=lambda Y: train_mod.long_predictions(val, layout, Y),
         )
 
-        results = train_mod._train_baselines(cfg, inputs, naive_period=7)
+        results = train_mod._train_baselines(cfg, FakeTracker(), inputs, naive_period=7)
 
         assert {"mae_h1", "mae_h48", "mae_h_mean"} <= set(results["persistence"])
-        persistence_call, seasonal_call = mock_log.call_args_list
-        assert seasonal_call.args[0].season_length == 7
-        preds = persistence_call.kwargs["predictions"]
+        persistence, seasonal = (c.args[2] for c in mock_log.call_args_list)
+        assert seasonal.model.season_length == 7
+        assert persistence.is_baseline and not persistence.candidate
+        preds = persistence.predictions
         assert len(preds) == 48 * len(val)
         history = bundle.history
         groups = [preds.iloc[i * 48 : (i + 1) * 48] for i in range(len(val))]
@@ -240,7 +252,7 @@ class TestHourlyHorizonValidation:
 class TestNativeWithRealTFT:
     """``native`` runner end-to-end with the real TFT (needs ``[deep]``)."""
 
-    @mock.patch("src.training.main.log_to_mlflow", return_value="run-tft")
+    @mock.patch("src.training.main.log_training_run", return_value="run-tft")
     @mock.patch("src.training.main.load_model")
     def test_real_tft_scores_every_step(
         self, mock_load_model, mock_log, sample_superset_frame
@@ -257,18 +269,21 @@ class TestNativeWithRealTFT:
         mock_load_model.return_value = (model, FitOptions())
 
         outcome = train_mod._run_native(
-            cfg, _bundle(cfg, sample_superset_frame), naive_period=7
+            cfg,
+            _bundle(cfg, sample_superset_frame),
+            naive_period=7,
+            tracker=FakeTracker(),
         )
 
         assert model.horizon == 24
         assert np.isfinite([outcome.metrics[f"mae_h{h}"] for h in (1, 24)]).all()
-        assert mock_log.call_args.kwargs["model_tags"]["output_horizon"] == "24"
+        assert mock_log.call_args.args[2].model_tags["output_horizon"] == "24"
 
 class TestValDiagnostics:
     """Train-time ``diag_val_*`` on the primary run."""
 
-    @mock.patch("src.training.main.log_evaluation_results")
-    @mock.patch("src.training.main.log_to_mlflow", return_value="run-v")
+    @mock.patch("src.workflows.train.log_evaluation_results")
+    @mock.patch("src.training.main.log_training_run", return_value="run-v")
     def test_attached_to_primary_run(
         self, _log, mock_eval_log, sample_superset_frame, tmp_path, monkeypatch
     ):
@@ -282,16 +297,16 @@ class TestValDiagnostics:
             }
         )
         bundle = _bundle(cfg, sample_superset_frame)
-        outcome = train_mod._run_shared(cfg, bundle, 7)
+        outcome = train_mod._run_shared(cfg, bundle, 7, tracker=FakeTracker())
         assert outcome.val_predictions is not None
-        train_mod._attach_val_diagnostics(cfg, outcome)
+        train_workflow.attach_val_diagnostics(cfg, outcome)
         metrics = mock_eval_log.call_args.args[1]
         assert "diag_val_skill_persistence" in metrics
         assert mock_eval_log.call_args.kwargs["run_id"] == "run-v"
 
-    @mock.patch("src.training.main.log_evaluation_results")
+    @mock.patch("src.workflows.train.log_evaluation_results")
     def test_gated_by_run_analysis_after_train(self, mock_eval_log):
         """Negative: analysis after train off -> no val diagnostics."""
         outcome = mock.MagicMock(val_predictions=pd.DataFrame())
-        train_mod._attach_val_diagnostics(_cfg(), outcome)
+        train_workflow.attach_val_diagnostics(_cfg(), outcome)
         mock_eval_log.assert_not_called()

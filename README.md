@@ -427,9 +427,13 @@ pytest -m "deep or models"   # tests needing the optional extras
 │   ├── evaluation/     # Stage 4: metrics, plots, reporting
 │   ├── features/       # Stage 2: calendar, lags, availability, weather merge
 │   ├── ingestion/      # Stage 1: ENTSO-E, validation, generation, weather cache
+│   ├── modeling/       # Horizon grid, sequence samples, baselines, DM test
 │   ├── monitoring/     # Drift monitoring
+│   ├── promotion/      # Challenger → champion gate
 │   ├── serving/        # Stage 5: FastAPI app + request validation
-│   └── training/       # Stage 3: loader, MLflow registry
+│   ├── tracking/       # MLflow access: run reads, run logging, registry
+│   ├── training/       # Stage 3: loader, fitting, model wrappers
+│   └── workflows/      # Commands chaining stages (train + post-train hooks)
 ├── tests/              # Test suite (mirrors src/ packages)
 │   ├── unit/           # Unit tests
 │   ├── integration/    # Integration tests
@@ -468,7 +472,7 @@ stores them in the `mlartifacts` volume. Nothing is written to a host path.
 
 **Why aren't the data manifests committed?** A manifest is *generated* by
 `make ingest` (it records `downloaded_at`, so it changes on every run) and its
-only consumer is the model it describes. `src/training/registry.py` logs
+only consumer is the model it describes. `src/tracking/training_runs.py` logs
 `manifest.json` into the model's own MLflow run as a `config/` artifact and
 tags that run with `manifest_sha256`, so any model can always be traced back to
 the exact raw-data snapshot it was trained on — without a single file in git.

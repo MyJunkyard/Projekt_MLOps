@@ -14,17 +14,17 @@
    its delay (the bounded stale shift: the features are computed at its last
    known hour, nothing is invented); anything later raises
    ``MissingInputsError``. A sequence model also needs a snapshot window that
-   reaches back over its encoder (``serving.inputs.snapshot_start``).
+   reaches back over its encoder (``serving.coverage.snapshot_start``).
 3. **Features** — :func:`forecast_day` appends the (unknown) hours of ``D``
-   and rebuilds the features with ``features.main.build_features`` and the
+   and rebuilds the features with ``features.build.build_features`` and the
    **run's logged config**, then assembles the single origin ``D`` with
-   ``training.horizon.assemble_grid``: the same code that built the training
+   ``modeling.horizon.assemble_grid``: the same code that built the training
    and evaluation data. For a sequence model the stale shift applies to the
    rows of ``D`` only; the encoder rows before ``D`` keep the nominal lags,
    since each was known at its own, earlier origin.
-4. **Model** — ``training.horizon.predict_origins`` (``shared``, ``direct``),
+4. **Model** — ``modeling.horizon.predict_origins`` (``shared``, ``direct``),
    a row-wise ``predict`` (``single_step``) or, for ``native`` sequence
-   models, one sample from ``training.sequence.origin_samples``. The encoder
+   models, one sample from ``modeling.sequence.origin_samples``. The encoder
    is checked first (:func:`check_encoder`). Target transforms are inside the
    logged model.
 5. **Market hours** — the pipeline's 24 normalised slots per day become the
@@ -55,8 +55,8 @@ import pandas as pd
 
 from src.common.atomic import write_parquet_atomic
 from src.common.clock import (
-    DELIVERY_DATE_COL,
-    SLOT_COL,
+    ONE_DAY,
+    ONE_HOUR,
     SLOTS_PER_DAY,
     day_start_utc,
     delivery_dates,
@@ -64,28 +64,27 @@ from src.common.clock import (
     origin_utc,
     slots,
 )
+from src.common.columns import DELIVERY_DATE_COL, SLOT_COL, TIMESTAMP_COL
 from src.common.logsetup import setup_logging
 from src.config import load_config
 from src.config.models import PipelineConfig, SplitConfig
-from src.features.main import build_features
-from src.serving.inputs import (
+from src.features.build import build_features
+from src.modeling.bundle import target_publication_lag
+from src.modeling.horizon import StepLayout, assemble_grid, predict_origins, step_layout
+from src.modeling.sequence import origin_samples
+from src.serving.coverage import (
     WEATHER_LEAF,
     Coverage,
-    InputSnapshot,
     MissingInputsError,
-    build_archive_snapshot,
-    build_live_snapshot,
     check_coverage,
     required_series,
-    save_snapshot,
     snapshot_start,
 )
+from src.serving.inputs import build_archive_snapshot, build_live_snapshot
 from src.serving.registry import ServedModel, load_served_model
+from src.serving.snapshots import InputSnapshot, save_snapshot
 from src.store import InformationStore
 from src.store.fetch import fetch_groups, run_fetch
-from src.training.horizon import StepLayout, assemble_grid, predict_origins, step_layout
-from src.training.loader import target_publication_lag
-from src.training.sequence import origin_samples
 
 MODULE_LOGGER_NAME = "src.serving.forecast"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -94,9 +93,6 @@ InputsKind = Literal["live", "archive"]
 
 #: Strategies the day-ahead forecast serves.
 SERVED_STRATEGIES = ("single_step", "shared", "direct", "native")
-
-_ONE_HOUR = pd.Timedelta(hours=1)
-_ONE_DAY = pd.Timedelta(days=1)
 
 #: Columns of the forecast points (and of the forecast log).
 POINT_COLUMNS = ["timestamp_utc", DELIVERY_DATE_COL, SLOT_COL, "price_eur_mwh"]
@@ -172,8 +168,8 @@ def stale_config(
 
     Args:
         run_cfg: The run's config.
-        stale_hours: ``{leaf: hours}`` (``serving.inputs.Coverage``): external
-            leaves by name, the weather as ``serving.inputs.WEATHER_LEAF``.
+        stale_hours: ``{leaf: hours}`` (``serving.coverage.Coverage``): external
+            leaves by name, the weather as ``serving.coverage.WEATHER_LEAF``.
 
     Returns:
         The adjusted config (unchanged without stale leaves).
@@ -218,20 +214,20 @@ def _with_placeholders(
 ) -> tuple[pd.DataFrame, dict[str, pd.DataFrame]]:
     """The snapshot's frames extended by the unknown hours of ``D`` … ``last_day``."""
     bounds = day_start_utc(
-        pd.DatetimeIndex([snapshot.delivery_date, last_day + _ONE_DAY]), tz
+        pd.DatetimeIndex([snapshot.delivery_date, last_day + ONE_DAY]), tz
     )
     hours = pd.date_range(
         bounds[0],
-        bounds[1] - _ONE_HOUR,
+        bounds[1] - ONE_HOUR,
         freq="h",
         tz="UTC",
         unit="ns",
-        name="timestamp",
+        name=TIMESTAMP_COL,
     )
-    blank = pd.DataFrame({"timestamp": hours})
+    blank = pd.DataFrame({TIMESTAMP_COL: hours})
 
     def extend(frame: pd.DataFrame) -> pd.DataFrame:
-        later = blank.loc[blank["timestamp"] > frame["timestamp"].max()]
+        later = blank.loc[blank[TIMESTAMP_COL] > frame[TIMESTAMP_COL].max()]
         return pd.concat([frame, later], ignore_index=True)
 
     return extend(snapshot.raw), {
@@ -329,10 +325,10 @@ def check_encoder(
     day = pd.Timestamp(delivery_date).normalize()
     length = served.encoder_length
     days = -(-length // SLOTS_PER_DAY)
-    dates = pd.date_range(day - days * _ONE_DAY, day - _ONE_DAY, freq="D")
+    dates = pd.date_range(day - days * ONE_DAY, day - ONE_DAY, freq="D")
     keys = pd.MultiIndex.from_product([dates, range(SLOTS_PER_DAY)])[-length:]
     rows = frame.set_index([DELIVERY_DATE_COL, SLOT_COL]).sort_index().reindex(keys)
-    absent = int(rows["timestamp"].isna().sum())
+    absent = int(rows[TIMESTAMP_COL].isna().sum())
     if absent:
         raise MissingInputsError(
             {
@@ -340,7 +336,7 @@ def check_encoder(
                 f"{day.date()} are not in the snapshot"
             }
         )
-    stamps = pd.DatetimeIndex(rows["timestamp"])
+    stamps = pd.DatetimeIndex(rows[TIMESTAMP_COL])
     target_col = served.run_cfg.data.target_col
     no_price = rows[target_col].isna().to_numpy()
     if no_price.any():
@@ -461,8 +457,8 @@ def to_market_hours(
     )
     frames = []
     for target in pd.DatetimeIndex(by_slot[DELIVERY_DATE_COL].unique()):
-        bounds = day_start_utc(pd.DatetimeIndex([target, target + _ONE_DAY]), tz)
-        hours = pd.date_range(bounds[0], bounds[1] - _ONE_HOUR, freq="h", tz="UTC")
+        bounds = day_start_utc(pd.DatetimeIndex([target, target + ONE_DAY]), tz)
+        hours = pd.date_range(bounds[0], bounds[1] - ONE_HOUR, freq="h", tz="UTC")
         frames.append(
             pd.DataFrame(
                 {
@@ -525,7 +521,7 @@ def forecast_day(
     tz = market_tz(run_cfg.data.entsoe.bidding_zone)
     layout = forecast_layout(served)
     day = snapshot.delivery_date
-    last_day = day + int(layout.lead.max()) * _ONE_DAY
+    last_day = day + int(layout.lead.max()) * ONE_DAY
     raw, weather = _with_placeholders(snapshot, tz, last_day)
     frame = _featurise(run_cfg, raw, weather, snapshot, tz)
     if served.strategy == "native" and run_cfg is not served.run_cfg:
@@ -745,7 +741,7 @@ def tomorrow(cfg: PipelineConfig, now: pd.Timestamp | None = None) -> pd.Timesta
     """The next delivery day in the market's local time."""
     tz = market_tz(cfg.data.entsoe.bidding_zone)
     current = pd.Timestamp.now(tz="UTC") if now is None else now
-    return delivery_dates(pd.DatetimeIndex([current]), tz)[0] + _ONE_DAY
+    return delivery_dates(pd.DatetimeIndex([current]), tz)[0] + ONE_DAY
 
 
 def main(

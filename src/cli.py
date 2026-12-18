@@ -4,12 +4,12 @@ Usage: ``python -m src <command>`` with one of:
 
 - ``ingest``    — download/validate/save raw data (src.ingestion.main)
 - ``featurise`` — engineer features and save splits (src.features.main)
-- ``train``     — train model + baselines, log to MLflow (src.training.main)
+- ``train``     — train model + baselines, log to MLflow (src.workflows.train)
 - ``evaluate``  — evaluate the champion model on the test split (or the
                   challenger via --challenger, or a specific run via
                   --run-id) (src.evaluation.main)
 - ``report``    — compare MLflow runs as a markdown table (src.evaluation.report)
-- ``promote``   — challenger → champion promotion gate (src.training.promote)
+- ``promote``   — challenger → champion promotion gate (src.promotion.main)
 - ``monitor``   — input-drift report for the champion (src.monitoring.main);
                   exits with code 2 on severe drift
 - ``store fetch`` — fetch ENTSO-E actuals, Open-Meteo forecast vintages and
@@ -45,13 +45,13 @@ from src.config.loader import CONFIG_ENV_VAR
 from src.evaluation.main import main as evaluate_main
 from src.evaluation.report import main as report_main
 from src.features.main import main as featurise_main
-from src.ingestion.entsoe import redact_api_key
+from src.ingestion.entsoe_client import redact_api_key
 from src.ingestion.main import main as ingest_main
 from src.monitoring.main import main as monitor_main
+from src.promotion.main import main as promote_main
 from src.serving.forecast import main as forecast_main
 from src.store.main import fetch_main as store_fetch_main
-from src.training.main import main as train_main
-from src.training.promote import main as promote_main
+from src.workflows.train import main as train_main
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -88,7 +88,7 @@ train: check-config
 evaluate: check-config
 	python -m src --config $(CONFIG) evaluate $(if $(RUN_ID),--run-id $(RUN_ID)) $(if $(CHALLENGER),--challenger)
 
-# Challenger -> champion gate (src/training/promote.py). MODEL_TYPE picks the
+# Challenger -> champion gate (src/promotion/main.py). MODEL_TYPE picks the
 # registered model (default serving.default_model_type); DRY_RUN=1 only
 # prints the decision.
 promote: check-config

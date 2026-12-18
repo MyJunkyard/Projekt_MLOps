@@ -19,7 +19,8 @@ from typing import Callable
 import numpy as np
 import pandas as pd
 
-from src.ingestion.weather.locations import validate_location
+from src.common.columns import TIMESTAMP_COL
+from src.common.weather_names import validate_location
 
 # Stable module name (not `__name__` — under `python -m` it is `"__main__"`
 # and would bypass the configured src logger).
@@ -116,7 +117,7 @@ def generate_synthetic_weather(
 
     Smooth sine-based values per variable with diurnal and annual cycles,
     bounded to plausible physical ranges — same discipline as the ENTSO-E
-    synthetic generator in ``ingestion.entsoe``.
+    synthetic generator in ``ingestion.synthetic``.
 
     Args:
         start: Range start (floored to the hour).
@@ -148,7 +149,7 @@ def generate_synthetic_weather(
         validate_location(location)
         rng = np.random.default_rng(seed + index)
         data: dict[str, np.ndarray | pd.DatetimeIndex] = {
-            "timestamp": timestamps
+            TIMESTAMP_COL: timestamps
         }
         for variable in variables:
             generator = SYNTHETIC_GENERATORS.get(variable)

@@ -10,10 +10,8 @@ import logging
 import numpy as np
 import pandas as pd
 
-from src.ingestion.weather.naming import (
-    select_weather_columns,
-    weather_feature_name,
-)
+from src.common.columns import TIMESTAMP_COL
+from src.common.weather_names import select_weather_columns, weather_feature_name
 
 # Stable module name (not `__name__` — under `python -m` it is `"__main__"`
 # and would bypass the configured src logger).
@@ -31,7 +29,7 @@ def _as_utc_aware(series: pd.Series) -> pd.Series:
     handling) and are localized to UTC. The output is always tz-aware UTC,
     consistent with the rest of the pipeline (``get_split_masks`` in
     ``common/splits.py`` requires tz-aware timestamps) and with the schema
-    declaration in ``features.main._base_specs``
+    declaration in ``features.build._base_specs``
     (``datetime64[ns, UTC]``).
     """
     return pd.to_datetime(series, utc=True).dt.as_unit("ns")
@@ -71,10 +69,10 @@ def merge_weather(
         )
 
     weather = weather_df.copy()
-    weather["timestamp"] = _as_utc_aware(weather["timestamp"])
-    if weather["timestamp"].duplicated().any():
+    weather[TIMESTAMP_COL] = _as_utc_aware(weather[TIMESTAMP_COL])
+    if weather[TIMESTAMP_COL].duplicated().any():
         duplicates = weather.loc[
-            weather["timestamp"].duplicated(), "timestamp"
+            weather[TIMESTAMP_COL].duplicated(), TIMESTAMP_COL
         ].head(3).tolist()
         raise ValueError(
             f"Weather frame for {location!r} contains duplicate timestamps "
@@ -84,17 +82,17 @@ def merge_weather(
         columns={
             column: weather_feature_name(column, location)
             for column in weather.columns
-            if column != "timestamp"
+            if column != TIMESTAMP_COL
         }
     )
-    weather_columns = [c for c in weather.columns if c != "timestamp"]
+    weather_columns = [c for c in weather.columns if c != TIMESTAMP_COL]
 
     price = price_df.copy()
-    price["timestamp"] = _as_utc_aware(price["timestamp"])
+    price[TIMESTAMP_COL] = _as_utc_aware(price[TIMESTAMP_COL])
     # many_to_one: each price hour matches at most one weather hour — a
     # final guard against duplicated weather keys corrupting the frame.
     merged = price.merge(
-        weather, on="timestamp", how="left", validate="many_to_one"
+        weather, on=TIMESTAMP_COL, how="left", validate="many_to_one"
     )
 
     missing_mask = merged[weather_columns].isna().any(axis=1)

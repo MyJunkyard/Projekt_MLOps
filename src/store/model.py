@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import pandas as pd
 
+from src.common.columns import TIMESTAMP_COL
+
 KIND_ACTUAL = "actual"
 KIND_FORECAST = "forecast"
 KINDS = (KIND_ACTUAL, KIND_FORECAST)
@@ -74,16 +76,16 @@ def to_records(
         ValueError: If ``frame`` has no ``timestamp`` or the records break the
             contract (:func:`validate_records`).
     """
-    if "timestamp" not in frame.columns:
+    if TIMESTAMP_COL not in frame.columns:
         raise ValueError("to_records needs a 'timestamp' column")
-    long = frame.melt(id_vars="timestamp", var_name="series", value_name="value")
+    long = frame.melt(id_vars=TIMESTAMP_COL, var_name="series", value_name="value")
     long = long.dropna(subset=["value"])
     records = pd.DataFrame(
         {
             "series": long["series"].astype(str).to_numpy(),
             "kind": kind,
             "source": source,
-            "valid_time": pd.to_datetime(long["timestamp"], utc=True).to_numpy(),
+            "valid_time": pd.to_datetime(long[TIMESTAMP_COL], utc=True).to_numpy(),
             "knowledge_time": as_utc(knowledge_time),
             "issue_time": pd.NaT if issue_time is None else as_utc(issue_time),
             "value": long["value"].astype(float).to_numpy(),

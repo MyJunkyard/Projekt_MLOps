@@ -24,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 from src.common.clock import delivery_dates, market_tz
+from src.common.columns import TIMESTAMP_COL
 from src.config.models import DataConfig
 
 MODULE_LOGGER_NAME = "src.common.splits"
@@ -113,7 +114,7 @@ def get_split_masks(
         arrays, each of shape (n_samples,) and mutually exclusive. They cover
         every row of ``df`` except rows on or after ``data.test_end``.
     """
-    ids = split_ids(df["timestamp"], data)
+    ids = split_ids(df[TIMESTAMP_COL], data)
     return ids == TRAIN, ids == VAL, ids == TEST
 
 
@@ -135,7 +136,7 @@ def last_complete_date(frame: pd.DataFrame, target_col: str, tz: str) -> date:
     Raises:
         ValueError: If no delivery date is complete.
     """
-    dates = delivery_dates(frame["timestamp"], tz)
+    dates = delivery_dates(frame[TIMESTAMP_COL], tz)
     complete = frame[target_col].notna().groupby(np.asarray(dates)).all()
     complete_dates = complete.index[complete.to_numpy()]
     if len(complete_dates) == 0:
@@ -216,7 +217,7 @@ def resolve_split_for_frame(data: DataConfig, frame: pd.DataFrame) -> DataConfig
         return data
     tz = market_tz(data.entsoe.bidding_zone)
     data_end = last_complete_date(frame, data.target_col, tz)
-    data_start = pd.Timestamp(delivery_dates(frame["timestamp"], tz).min()).date()
+    data_start = pd.Timestamp(delivery_dates(frame[TIMESTAMP_COL], tz).min()).date()
     return resolve_split(data, data_end, data_start)
 
 

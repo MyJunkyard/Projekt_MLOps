@@ -959,6 +959,25 @@ class TestServingModelAlias:
             PipelineConfig.model_validate(raw)
 
 
+class TestDataDateCol:
+    """``data.date_col`` is deprecated; the timestamp column is fixed."""
+
+    def test_logged_configs_with_the_key_still_validate(self):
+        """Positive: a run's logged config with ``date_col: timestamp`` is accepted."""
+        raw = _minimal_raw()
+        raw["data"]["date_col"] = "timestamp"
+        cfg = PipelineConfig.model_validate(raw)
+        assert not hasattr(cfg.data, "date_col")
+        assert "date_col" not in cfg.model_dump()["data"]
+
+    def test_another_column_name_is_rejected(self):
+        """Negative: the timestamp column cannot be renamed."""
+        raw = _minimal_raw()
+        raw["data"]["date_col"] = "ts"
+        with pytest.raises(ValidationError, match="data.date_col"):
+            PipelineConfig.model_validate(raw)
+
+
 class TestMonitoringConfig:
     """``monitoring`` — the drift check."""
 

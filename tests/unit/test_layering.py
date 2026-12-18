@@ -12,6 +12,7 @@ functions and under ``TYPE_CHECKING``.
 """
 
 import ast
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -31,9 +32,9 @@ LAYERS: dict[str, int] = {
     "monitoring": 5,
     "promotion": 5,
     "serving": 5,
-    "workflows": 5,
-    "cli": 6,
-    "__main__": 6,
+    "workflows": 6,
+    "cli": 7,
+    "__main__": 7,
 }
 
 #: Same- or higher-layer imports that are allowed: ``(from package, to package)``.
@@ -42,44 +43,11 @@ ALLOWED_PACKAGE_EDGES: frozenset[tuple[str, str]] = frozenset(
 )
 
 #: Imports that break the layering today: ``(importing module, imported module)``.
-KNOWN_LAYER_VIOLATIONS: frozenset[tuple[str, str]] = frozenset(
-    {
-        # TODO: Stage 5 - the forecasting primitives evaluation shares with
-        # training (horizon grid, sequence samples, naive baselines, DM
-        # comparison, horizon bundle) move to src.modeling.
-        ("src.evaluation.diagnose", "src.training.loader"),
-        ("src.evaluation.drift", "src.training.baselines"),
-        ("src.evaluation.drift", "src.training.comparison"),
-        ("src.evaluation.main", "src.training.baselines"),
-        ("src.evaluation.main", "src.training.horizon"),
-        ("src.evaluation.main", "src.training.loader"),
-        ("src.evaluation.main", "src.training.sequence"),
-        ("src.evaluation.report", "src.training.comparison"),
-        # TODO: Stage 5 - MLflow run access moves to src.tracking.
-        ("src.training.main", "src.evaluation.reporting"),
-        ("src.training.promote", "src.evaluation.reporting"),
-        # TODO: Stage 5 - the promotion gate and the post-train hooks move
-        # above training (src.promotion, src.workflows).
-        ("src.training.main", "src.evaluation.analysis"),
-        ("src.training.main", "src.evaluation.diagnose"),
-        ("src.training.main", "src.monitoring.main"),
-        ("src.training.promote", "src.evaluation.main"),
-    }
-)
+KNOWN_LAYER_VIOLATIONS: frozenset[tuple[str, str]] = frozenset()
 
 #: ``_private`` names imported from another module today:
 #: ``(importing module, imported module.name)``.
-KNOWN_PRIVATE_IMPORTS: frozenset[tuple[str, str]] = frozenset(
-    {
-        # TODO: Stage 5 - public when the feature build moves out of
-        # features.main.
-        ("src.features.main", "src.features.calendar._get_holiday_dates"),
-        # TODO: Stage 5 - public when ingestion.entsoe splits into a client
-        # and the ingests.
-        ("src.ingestion.cross_border", "src.ingestion.entsoe._resolve_area_tz"),
-        ("src.ingestion.cross_border", "src.ingestion.entsoe._resolve_bidding_zone"),
-    }
-)
+KNOWN_PRIVATE_IMPORTS: frozenset[tuple[str, str]] = frozenset()
 
 #: Byte-order mark that some editors put at the start of a UTF-8 file.
 _BOM = b"\xef\xbb\xbf"
@@ -221,6 +189,35 @@ class TestLayering:
         """Positive: a fixed private import is removed from the known list."""
         fixed = KNOWN_PRIVATE_IMPORTS - private_imports(REPO_ROOT)
         assert not fixed, f"delete from KNOWN_PRIVATE_IMPORTS: {sorted(fixed)}"
+
+
+class TestConfigModelsLeaf:
+    """``src.config.models`` imports only itself, the stdlib and pydantic."""
+
+    def test_models_import_nothing_else_from_src(self):
+        """Negative: the schema package never imports the rest of ``src``."""
+        root = REPO_ROOT / "src" / "config" / "models"
+        outside = sorted(
+            (_module_name(path, REPO_ROOT), imported)
+            for path in sorted(root.rglob("*.py"))
+            for imported, _ in _imports(path, REPO_ROOT)
+            if imported != "src.config.models"
+            and not imported.startswith("src.config.models.")
+        )
+        assert not outside, f"config.models imports from src: {outside}"
+
+    def test_models_import_only_stdlib_and_pydantic(self):
+        """Negative: no third-party import other than pydantic."""
+        allowed = set(sys.stdlib_module_names) | {"pydantic", "src"}
+        found = set()
+        for path in sorted((REPO_ROOT / "src" / "config" / "models").rglob("*.py")):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    found.update(alias.name.split(".")[0] for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    found.add(node.module.split(".")[0])
+        assert found <= allowed, f"third-party imports: {sorted(found - allowed)}"
 
 
 class TestSourceEncoding:

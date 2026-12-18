@@ -1,9 +1,11 @@
 """Unit tests for the main() CLI entry points of each pipeline module.
 
 These exercise the orchestration functions by mocking load_config and
-external services, so no real config or MLflow server is needed.
+external services, so no real config or MLflow server is needed (training
+logs to an in-memory ``FakeTracker``).
 """
 
+import json
 from unittest import mock
 
 import numpy as np
@@ -13,9 +15,10 @@ import pytest
 import src.evaluation.main as evaluate_mod
 import src.features.main as featurise_mod
 import src.ingestion.main as ingest_mod
-import src.training.main as train_mod
+import src.workflows.train as train_workflow
 from src.config.models import PipelineConfig
-from src.evaluation import reporting
+from src.tracking import runs
+from tests.fakes.tracker import FakeTracker
 
 
 class TestIngestMain:
@@ -109,6 +112,13 @@ class TestFeaturiseMain:
 
 
 class TestTrainMain:
+    @pytest.fixture(autouse=True)
+    def tracker(self, monkeypatch) -> FakeTracker:
+        """The tracker ``train.main()`` logs to (instead of the MLflow server)."""
+        fake = FakeTracker()
+        monkeypatch.setattr(train_workflow, "MlflowTracker", lambda mlflow_cfg: fake)
+        return fake
+
     @staticmethod
     def _materialise_superset(tmp_path, cfg):
         """Build the superset + reference that ``train.main()`` reads.
@@ -127,11 +137,8 @@ class TestTrainMain:
             superset_paths,
             write_manifest,
         )
-        from src.features.main import (
-            build_features,
-            save_reference_data,
-            train_val_test_split,
-        )
+        from src.features.build import build_features
+        from src.features.main import save_reference_data, train_split
 
         raw = pd.DataFrame(
             {
@@ -152,21 +159,21 @@ class TestTrainMain:
         # Featurise materialises the superset (parquet + schema + manifest)
         # plus the reference dataset.
         frame, schema = build_features(
-            raw, cfg.features, cfg.data.target_col, weather=None, drop_na=False
+            raw, cfg.features, cfg.data.target_col, weather=None, drop_na=False,
+            tz="Europe/Warsaw",
         )
         paths = superset_paths(cfg)
         frame.to_parquet(paths.parquet, index=False)
         schema.save(paths.schema)
         write_manifest(paths, build_manifest(paths, cfg, raw_csv_path=None))
         save_reference_data(
-            train_val_test_split(frame.dropna(), cfg.data)[0], str(reference)
+            train_split(frame.dropna(), cfg.data), str(reference)
         )
         return paths, reference
 
-    @mock.patch("src.training.main.log_to_mlflow")
-    @mock.patch("src.training.main.load_config")
+    @mock.patch("src.workflows.train.load_config")
     def test_main_trains_and_logs(
-        self, mock_load_config, mock_log, tmp_path, sample_config
+        self, mock_load_config, tmp_path, sample_config, tracker
     ):
         """Positive: train.main() loads features, trains, and logs to MLflow."""
         cfg = sample_config
@@ -176,9 +183,8 @@ class TestTrainMain:
         cfg.evaluation.run_analysis_after_train = False
 
         mock_load_config.return_value = cfg
-        mock_log.return_value = "run-123"
 
-        train_mod.main()
+        run_id = train_workflow.main()
 
         assert paths.parquet.exists()
         assert paths.schema.exists()
@@ -191,28 +197,43 @@ class TestTrainMain:
         assert "price_eur_mwh_recent_0h" in features.columns
 
         # Three runs — primary model + persistence + seasonal naive.
-        assert mock_log.call_count == 3
+        assert len(tracker.runs) == 3
         # Every run logs the primary metric (only primary_metric is
         # guaranteed in the list).
-        for call in mock_log.call_args_list:
-            assert cfg.evaluation.primary_metric in call.args[1]
+        for run in tracker.runs.values():
+            assert cfg.evaluation.primary_metric in run.metrics
         # Run name is derived from model_type + strategy.
-        run_names = [call[1].get("run_name") for call in mock_log.call_args_list]
-        assert run_names == [
+        assert [run.run_name for run in tracker.runs.values()] == [
             f"{cfg.model.model_type}-single_step",
             "baseline-persistence",
             "baseline-seasonal-naive",
         ]
+        # The primary run is returned and its version becomes the challenger;
+        # the baselines are registered without aliases.
+        primary = tracker.runs[run_id]
+        assert primary.run_name == f"{cfg.model.model_type}-single_step"
+        model_type = str(cfg.model.model_type)
+        challenger = tracker.version_by_alias(model_type, cfg.mlflow.challenger_alias)
+        assert challenger is not None and challenger.run_id == run_id
+        assert set(tracker.versions) == {
+            model_type,
+            "baseline_persistence",
+            "baseline_seasonal_naive",
+        }
+        assert set(tracker.aliases) <= {
+            (model_type, cfg.mlflow.challenger_alias),
+            (model_type, cfg.mlflow.champion_alias),
+        }
 
-    @mock.patch("src.training.main.run_analysis")
-    @mock.patch("src.training.main.log_to_mlflow")
+    @mock.patch("src.workflows.train.run_analysis")
+    @mock.patch("src.training.main.log_training_run")
     @mock.patch("src.training.main.score_baseline")
     @mock.patch("src.training.main.compute_metrics")
     @mock.patch("src.training.main.get_split_masks")
     @mock.patch("src.training.main.load_model")
     @mock.patch("src.training.main.load_superset_features")
     @mock.patch("src.training.main.resolve_naive_period")
-    @mock.patch("src.training.main.load_config")
+    @mock.patch("src.workflows.train.load_config")
     def test_main_threads_naive_period_to_metrics_and_baselines(
         self,
         mock_load_config,
@@ -285,7 +306,7 @@ class TestTrainMain:
         )
         mock_log.return_value = "run-123"
 
-        train_mod.main()
+        train_workflow.main()
 
         # Config (temporal.resolution + evaluation.naive_period) reaches the resolver.
         mock_resolve_naive_period.assert_called_once_with(
@@ -309,12 +330,11 @@ class TestTrainMain:
             assert len(call.args[1]) == n_val  # the val target periods
 
         # Baseline runs log their val predictions (DM reference candidates).
-        baseline_logs = [
-            c for c in mock_log.call_args_list if c.kwargs.get("is_baseline")
-        ]
+        records = [c.args[2] for c in mock_log.call_args_list]
+        baseline_logs = [record for record in records if record.is_baseline]
         assert len(baseline_logs) == 2
-        for call in baseline_logs:
-            preds = call.kwargs["predictions"]
+        for record in baseline_logs:
+            preds = record.predictions
             assert list(preds.columns) == [
                 "timestamp",
                 "delivery_date",
@@ -324,18 +344,17 @@ class TestTrainMain:
             ]
             assert len(preds) == n_val
 
-    @mock.patch("src.training.main.log_evaluation_results")
-    @mock.patch("src.training.main.run_analysis")
-    @mock.patch("src.training.main.log_to_mlflow")
-    @mock.patch("src.training.main.load_config")
+    @mock.patch("src.workflows.train.log_evaluation_results")
+    @mock.patch("src.workflows.train.run_analysis")
+    @mock.patch("src.workflows.train.load_config")
     def test_main_runs_val_analysis_when_flag_true(
         self,
         mock_load_config,
-        mock_log,
         mock_run_analysis,
         mock_log_eval_results,
         tmp_path,
         sample_config,
+        tracker,
     ):
         """Positive: flag true → val split analysed, artifacts on the primary run."""
         from src.evaluation.analysis import AnalysisResult
@@ -345,7 +364,6 @@ class TestTrainMain:
         cfg.evaluation.run_analysis_after_train = True
         cfg.evaluation.generate_plots = False  # hermetic (mocked anyway)
         mock_load_config.return_value = cfg
-        mock_log.return_value = "run-123"
         canned = AnalysisResult(
             metrics={"rmse": 1.0},
             artifact_paths=("val_residual_breakdown.csv",),
@@ -353,34 +371,34 @@ class TestTrainMain:
         )
         mock_run_analysis.return_value = canned
 
-        train_mod.main()
+        run_id = train_workflow.main()
 
         mock_run_analysis.assert_called_once()
         args, kwargs = mock_run_analysis.call_args
         # The fitted primary model, the val split of the SAME clean frame
         # train just fitted on, and the model's own feature columns.
-        assert args[1] is mock_log.call_args_list[0][0][0]
+        primary = tracker.runs[run_id]
+        assert args[1] is primary.model
         assert isinstance(args[2], pd.DataFrame) and len(args[2]) == 24
         assert args[3] == "val"  # split prefix drives the artifact names
-        assert args[4] == mock_log.call_args_list[0][1]["feature_names"]
+        logged = json.loads(primary.artifacts["config/features_schema.json"])
+        assert set(args[4]) == set(logged["columns"])
         # The row lag of the season (1 day pinned by the fixture helper).
         assert kwargs == {"naive_period": 24}
         # Artifacts-only attach (empty metrics) to the PRIMARY run id, then
         # the val diagnostics (diag_val_*) onto the same run.
         analysis_call, diagnostics_call = mock_log_eval_results.call_args_list
         assert analysis_call == mock.call(
-            cfg, {}, list(canned.artifact_paths), run_id="run-123"
+            cfg, {}, list(canned.artifact_paths), run_id=run_id
         )
-        assert diagnostics_call.kwargs == {"run_id": "run-123"}
+        assert diagnostics_call.kwargs == {"run_id": run_id}
         assert "diag_val_skill_persistence" in diagnostics_call.args[1]
 
-    @mock.patch("src.training.main.run_analysis")
-    @mock.patch("src.training.main.log_to_mlflow")
-    @mock.patch("src.training.main.load_config")
+    @mock.patch("src.workflows.train.run_analysis")
+    @mock.patch("src.workflows.train.load_config")
     def test_main_skips_val_analysis_when_flag_false(
         self,
         mock_load_config,
-        mock_log,
         mock_run_analysis,
         tmp_path,
         sample_config,
@@ -390,23 +408,20 @@ class TestTrainMain:
         self._materialise_superset(tmp_path, cfg)
         cfg.evaluation.run_analysis_after_train = False
         mock_load_config.return_value = cfg
-        mock_log.return_value = "run-123"
 
-        train_mod.main()
+        train_workflow.main()
 
         mock_run_analysis.assert_not_called()
 
     @mock.patch(
-        "src.training.main.log_evaluation_results",
+        "src.workflows.train.log_evaluation_results",
         side_effect=Exception("mlflow down"),
     )
-    @mock.patch("src.training.main.run_analysis")
-    @mock.patch("src.training.main.log_to_mlflow")
-    @mock.patch("src.training.main.load_config")
+    @mock.patch("src.workflows.train.run_analysis")
+    @mock.patch("src.workflows.train.load_config")
     def test_main_survives_artifact_attach_failure(
         self,
         mock_load_config,
-        mock_log,
         mock_run_analysis,
         mock_log_eval_results,
         tmp_path,
@@ -420,14 +435,13 @@ class TestTrainMain:
         cfg.evaluation.run_analysis_after_train = True
         cfg.evaluation.generate_plots = False
         mock_load_config.return_value = cfg
-        mock_log.return_value = "run-123"
         mock_run_analysis.return_value = AnalysisResult(
             metrics={"rmse": 1.0},
             artifact_paths=("val_residual_breakdown.csv",),
             predictions=pd.DataFrame(),
         )
 
-        train_mod.main()  # must not raise
+        train_workflow.main()  # must not raise
 
         mock_run_analysis.assert_called_once()
         # Both attaches (analysis, then val diagnostics) fail and are swallowed.
@@ -436,7 +450,7 @@ class TestTrainMain:
 
 def _config_columns(cfg, schema, run_id=None):
     """The champion run's logged columns: here the config's selection."""
-    return reporting.resolve_evaluate_columns(cfg, schema, run_id=None)
+    return runs.resolve_run_columns(cfg, schema, run_id=None)
 
 
 def _config_temporal(cfg, run_id):
@@ -446,19 +460,19 @@ def _config_temporal(cfg, run_id):
 
 def _config_split(cfg, run_id, frame):
     """The champion run's split: here the config's."""
-    return reporting.get_run_split(cfg, None, frame)
+    return runs.get_run_split(cfg, None, frame)
 
 
 class TestEvaluateMain:
     # The champion resolves to "run-1"; its logged columns, strategy and split
     # are stood in by the config's (no live MlflowClient call). Inside
-    # resolve_evaluate_columns, src.evaluation.reporting.get_model_run_id is
+    # resolve_run_columns, src.tracking.runs.get_model_run_id is
     # patched to None so the columns come from features.select.
     @mock.patch("src.evaluation.main.get_model_run_id", return_value="run-1")
-    @mock.patch("src.evaluation.main.resolve_evaluate_columns", new=_config_columns)
+    @mock.patch("src.evaluation.main.resolve_run_columns", new=_config_columns)
     @mock.patch("src.evaluation.main.get_run_temporal", new=_config_temporal)
     @mock.patch("src.evaluation.main.get_run_split", new=_config_split)
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value=None)
     @mock.patch("src.evaluation.main.log_evaluation_results")
     @mock.patch("src.evaluation.main.load_model_from_registry")
     @mock.patch("src.evaluation.main.load_config")
@@ -474,7 +488,7 @@ class TestEvaluateMain:
     ):
         """Positive: evaluate.main() loads test features and prints metrics."""
         from src.common.superset import build_manifest, superset_paths, write_manifest
-        from src.features.main import build_features
+        from src.features.build import build_features
 
         raw_dir = tmp_path / "raw"
         raw_dir.mkdir(parents=True, exist_ok=True)
@@ -501,7 +515,12 @@ class TestEvaluateMain:
         # Featurise materialises the superset. A 96-row frame keeps a
         # non-empty 24-row test split after the warm-up NaN drop.
         frame, schema = build_features(
-            sample_df_96, cfg.features, cfg.data.target_col, weather=None, drop_na=False
+            sample_df_96,
+            cfg.features,
+            cfg.data.target_col,
+            weather=None,
+            drop_na=False,
+            tz="Europe/Warsaw",
         )
         paths = superset_paths(cfg)
         frame.to_parquet(paths.parquet, index=False)
@@ -519,11 +538,10 @@ class TestEvaluateMain:
         mock_log_results.assert_called_once()
 
     @mock.patch("src.evaluation.main.get_model_run_id", return_value="run-1")
-    @mock.patch("src.evaluation.main.resolve_evaluate_columns", new=_config_columns)
+    @mock.patch("src.evaluation.main.resolve_run_columns", new=_config_columns)
     @mock.patch("src.evaluation.main.get_run_temporal", new=_config_temporal)
     @mock.patch("src.evaluation.main.get_run_split", new=_config_split)
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
-    @mock.patch("src.evaluation.main.log_predictions")
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value=None)
     @mock.patch("src.evaluation.main.log_evaluation_results")
     @mock.patch("src.evaluation.main.load_model_from_registry")
     @mock.patch("src.evaluation.main.load_config")
@@ -532,7 +550,6 @@ class TestEvaluateMain:
         mock_load_config,
         mock_load_model,
         mock_log_results,
-        mock_log_predictions,
         mock_reporting_run_id,
         mock_main_run_id,
         superset_dir,
@@ -555,14 +572,6 @@ class TestEvaluateMain:
         mock_load_config.return_value = cfg
         mock_model = mock.MagicMock()
         mock_load_model.return_value = mock_model
-        # main() removes the prediction file's parent dir after logging, so
-        # the mocked path must live in a throwaway dir — never a shared one
-        # like /tmp.
-        pred_dir = tmp_path / "predictions_tmp"
-        pred_dir.mkdir()
-        pred_path = str(pred_dir / "predictions_test.parquet")
-        mock_log_predictions.return_value = pred_path
-
         canned = AnalysisResult(
             metrics={"rmse": 1.0, "mae": 0.5},
             artifact_paths=("test_residual_breakdown.csv",),
@@ -579,20 +588,20 @@ class TestEvaluateMain:
         assert args[3] == "test"  # split prefix drives the artifact names
         assert isinstance(args[4], list) and args[4]  # resolved feature cols
         assert kwargs == {"output_dir": Path("reports"), "naive_period": 168}
-        mock_log_results.assert_called_once_with(
-            cfg,
-            canned.metrics,
-            list(canned.artifact_paths) + [pred_path],
-            run_id="run-1",
-        )
-        assert not pred_dir.exists()  # temp prediction dir cleaned up
+        mock_log_results.assert_called_once()
+        log_args, log_kwargs = mock_log_results.call_args
+        assert log_args[:2] == (cfg, canned.metrics)
+        assert log_args[2][:-1] == list(canned.artifact_paths)
+        pred_path = Path(log_args[2][-1])
+        assert pred_path.name == "predictions_test.parquet"
+        assert log_kwargs == {"run_id": "run-1"}
+        assert not pred_path.parent.exists()  # temp prediction dir cleaned up
 
     @mock.patch("src.evaluation.main.get_model_run_id", return_value="run-1")
-    @mock.patch("src.evaluation.main.resolve_evaluate_columns", new=_config_columns)
+    @mock.patch("src.evaluation.main.resolve_run_columns", new=_config_columns)
     @mock.patch("src.evaluation.main.get_run_temporal", new=_config_temporal)
     @mock.patch("src.evaluation.main.get_run_split", new=_config_split)
-    @mock.patch("src.evaluation.reporting.get_model_run_id", return_value=None)
-    @mock.patch("src.evaluation.main.log_predictions")
+    @mock.patch("src.tracking.runs.get_model_run_id", return_value=None)
     @mock.patch(
         "src.evaluation.main.log_evaluation_results",
         side_effect=RuntimeError("mlflow down"),
@@ -604,7 +613,6 @@ class TestEvaluateMain:
         mock_load_config,
         mock_load_model,
         mock_log_results,
-        mock_log_predictions,
         mock_reporting_run_id,
         mock_main_run_id,
         superset_dir,
@@ -612,13 +620,12 @@ class TestEvaluateMain:
         tmp_path,
     ):
         """Negative: nothing logged -> the command fails (and cleans up)."""
+        from pathlib import Path
+
         from src.evaluation.analysis import AnalysisResult
 
         sample_config.evaluation.generate_plots = False
         mock_load_config.return_value = sample_config
-        pred_dir = tmp_path / "predictions_tmp"
-        pred_dir.mkdir()
-        mock_log_predictions.return_value = str(pred_dir / "predictions_test.parquet")
         canned = AnalysisResult(
             metrics={"mae": 0.5}, artifact_paths=(), predictions=pd.DataFrame()
         )
@@ -627,7 +634,9 @@ class TestEvaluateMain:
             pytest.raises(RuntimeError, match="mlflow down"),
         ):
             evaluate_mod.main()
-        assert not pred_dir.exists()
+        pred_path = Path(mock_log_results.call_args.args[2][-1])
+        assert pred_path.name == "predictions_test.parquet"
+        assert not pred_path.parent.exists()
 
 
 class TestCliDispatch:

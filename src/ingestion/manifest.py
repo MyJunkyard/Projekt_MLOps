@@ -9,7 +9,9 @@ from pathlib import Path
 import pandas as pd
 
 from src.common.atomic import write_csv_atomic, write_text_atomic
+from src.common.columns import TIMESTAMP_COL
 from src.common.errors import SyntheticDataRefusedError
+from src.common.paths import raw_manifest
 
 MODULE_LOGGER_NAME = "src.ingestion.manifest"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
@@ -63,8 +65,8 @@ def write_manifest(
     manifest = {
         "downloaded_at": datetime.now(timezone.utc).isoformat(),
         "date_range": [
-            df["timestamp"].min().isoformat(),
-            df["timestamp"].max().isoformat(),
+            df[TIMESTAMP_COL].min().isoformat(),
+            df[TIMESTAMP_COL].max().isoformat(),
         ],
         "row_count": len(df),
         "sha256": sha256_hash,
@@ -88,7 +90,7 @@ def write_manifest(
         manifest["fill_method"] = imputation_stats.get("fill_method", "ffill")
         manifest["freq"] = imputation_stats.get("freq", "h")
 
-    manifest_path = path_obj / "manifest.json"
+    manifest_path = raw_manifest(path_obj)
     write_text_atomic(json.dumps(manifest, indent=2), manifest_path)
 
     logger.info("Manifest written to %s", manifest_path)
@@ -152,8 +154,8 @@ def save_raw_data(df: pd.DataFrame, path: str) -> str:
     logger.info("Saved %s rows", f"{len(df):,}")
     logger.info(
         "Data range: %s to %s",
-        df["timestamp"].min(),
-        df["timestamp"].max(),
+        df[TIMESTAMP_COL].min(),
+        df[TIMESTAMP_COL].max(),
     )
     logger.info("SHA256: %s", sha256_hash)
     return sha256_hash

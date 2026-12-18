@@ -23,8 +23,10 @@ from src.common import retry
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.serving.app import ModelCache, create_app
 from src.serving.forecast import forecast_snapshot, read_forecast_log
-from src.serving.inputs import build_archive_snapshot, load_snapshot, save_snapshot
-from src.serving.registry import ModelDependencyError, RunConfigError, ServedModel
+from src.serving.inputs import build_archive_snapshot
+from src.serving.registry import ModelDependencyError, ServedModel
+from src.serving.snapshots import load_snapshot, save_snapshot
+from src.tracking.runs import RunConfigError
 from tests.unit.serving._synthetic import D, served_model, serving_config
 
 DEFAULT = "xgboost"
@@ -432,8 +434,12 @@ class TestAppFactory:
                 raise answer
             return answer
 
-        with TestClient(create_app(serving_cfg, loader=flaky)) as client:
+        with (
+            mock.patch("src.serving.app.connect") as connect,
+            TestClient(create_app(serving_cfg, loader=flaky)) as client,
+        ):
             body = client.get("/health").json()
+        connect.assert_called_once_with(serving_cfg.mlflow)
         assert calls == [DEFAULT, DEFAULT]
         assert body["models"][DEFAULT]["version"] == "5"
 

@@ -8,20 +8,21 @@ from unittest import mock
 
 import pandas as pd
 
+from src.features.build import build_features
 from src.features.calendar import (
-    _get_holiday_dates,
     add_holiday_features,
     add_holiday_proximity_features,
+    holiday_dates,
 )
-from src.features.main import (
-    build_features,
-    load_raw_data,
-    save_reference_data,
-    train_val_test_split,
-)
-from src.ingestion.entsoe import download_entsoe_data, generate_synthetic_data
+from src.features.main import save_reference_data, train_split
+from src.features.raw import load_raw_data
+from src.ingestion.entsoe import download_entsoe_data
 from src.ingestion.manifest import save_raw_data
+from src.ingestion.synthetic import generate_synthetic_data
 from src.ingestion.validation import validate_schema
+
+#: Market timezone of the PL bidding zone.
+TZ = "Europe/Warsaw"
 
 
 class TestIngestToFeaturise:
@@ -37,10 +38,11 @@ class TestIngestToFeaturise:
         # --- Featurise stage ---
         loaded = load_raw_data(str(raw_path))
         features, _ = build_features(
-            loaded, sample_config.features, sample_config.data.target_col
+            loaded, sample_config.features, sample_config.data.target_col,
+            tz=TZ,
         )
 
-        train, val, test = train_val_test_split(features, sample_config.data)
+        train = train_split(features, sample_config.data)
 
         reference = tmp_path / "reference" / "reference.parquet"
         save_reference_data(train, str(reference))
@@ -50,7 +52,7 @@ class TestIngestToFeaturise:
         # reference split; no concatenated features.parquet is written.
         assert reference.exists()
 
-        assert len(features) == len(train) + len(val) + len(test)
+        assert 0 < len(train) <= len(features)
         assert "hour" in features.columns
         assert "price_eur_mwh_recent_0h" in features.columns
         assert features["price_eur_mwh"].notna().all()
@@ -66,7 +68,8 @@ class TestIngestToFeaturise:
 
         loaded = load_raw_data(str(raw_path))
         features, _ = build_features(
-            loaded, sample_config.features, sample_config.data.target_col
+            loaded, sample_config.features, sample_config.data.target_col,
+            tz=TZ,
         )
         first_day = features["delivery_date"].min()
         assert first_day > loaded["timestamp"].min().tz_localize(None).normalize()
@@ -75,7 +78,7 @@ class TestIngestToFeaturise:
 
 class TestEntsoeToFeaturise:
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_full_entsoe_featurise_flow(
         self, mock_client_class, tmp_path, sample_config_stage2
     ):
@@ -106,9 +109,9 @@ class TestEntsoeToFeaturise:
         save_raw_data(df, str(raw_path))
 
         loaded = load_raw_data(str(raw_path))
-        features, _ = build_features(loaded, cfg.features, cfg.data.target_col)
+        features, _ = build_features(loaded, cfg.features, cfg.data.target_col, tz=TZ)
 
-        train, val, test = train_val_test_split(features, cfg.data)
+        train = train_split(features, cfg.data)
 
         reference = tmp_path / "reference" / "reference.parquet"
         save_reference_data(train, str(reference))
@@ -132,7 +135,7 @@ class TestEntsoeToFeaturise:
         save_raw_data(df, str(raw_path))
 
         loaded = load_raw_data(str(raw_path))
-        holidays = _get_holiday_dates(loaded)
+        holidays = holiday_dates(loaded)
         loaded = add_holiday_features(loaded, holidays)
         loaded = add_holiday_proximity_features(loaded, holidays)
 

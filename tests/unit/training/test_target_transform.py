@@ -8,9 +8,9 @@ import pytest
 
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.config.models import PipelineConfig
+from src.modeling.bundle import build_horizon_bundle
+from src.modeling.sequence import SequenceSamples
 from src.training import main as train_mod
-from src.training.loader import build_horizon_bundle
-from src.training.sequence import SequenceSamples
 from src.training.target_transform import (
     PriceScaler,
     SequenceTargetTransformedModel,
@@ -19,6 +19,7 @@ from src.training.target_transform import (
     classify_price_columns,
     scale_column_names,
 )
+from tests.fakes.tracker import FakeTracker
 
 MEDIAN, MAD = scale_column_names("price_eur_mwh", 24)
 
@@ -211,36 +212,42 @@ def _bundle_with_scale(sample_superset_frame, cfg):
 
 
 class TestRunsWithTransform:
-    @mock.patch("src.training.main.log_to_mlflow", return_value="run-t")
+    @mock.patch("src.training.main.log_training_run", return_value="run-t")
     def test_shared_trains_and_logs_wrapped_model(
         self, mock_log, sample_superset_frame
     ):
         """Positive: fits on normalised data, logs the wrapper, scores in EUR."""
         cfg = _cfg()
         outcome = train_mod._run_shared(
-            cfg, _bundle_with_scale(sample_superset_frame, cfg), 7
+            cfg,
+            _bundle_with_scale(sample_superset_frame, cfg),
+            7,
+            tracker=FakeTracker(),
         )
-        model = mock_log.call_args.args[0]
+        model = mock_log.call_args.args[2].model
         assert isinstance(model, TargetTransformedModel)
-        preds = mock_log.call_args.kwargs["predictions"]
+        preds = mock_log.call_args.args[2].predictions
         assert np.isfinite(preds["y_pred"]).all()
         # Raw EUR scale, not asinh units.
         assert 40.0 < preds["y_pred"].mean() < 120.0
         assert outcome.metrics["mae_h_mean"] < 30.0
 
-    @mock.patch("src.training.main.log_to_mlflow", return_value="run-d")
+    @mock.patch("src.training.main.log_training_run", return_value="run-d")
     def test_direct_wraps_every_step_model(self, mock_log, sample_superset_frame):
         """Positive: each DirectEnsemble member predicts raw prices."""
         from src.training.ensemble import DirectEnsemble
 
         cfg = _cfg(strategy="direct")
         outcome = train_mod._run_direct(
-            cfg, _bundle_with_scale(sample_superset_frame, cfg), 7
+            cfg,
+            _bundle_with_scale(sample_superset_frame, cfg),
+            7,
+            tracker=FakeTracker(),
         )
-        model = mock_log.call_args.args[0]
+        model = mock_log.call_args.args[2].model
         assert isinstance(model, DirectEnsemble) and model.horizon == 24
         assert all(isinstance(m, TargetTransformedModel) for m in model.models)
-        preds = mock_log.call_args.kwargs["predictions"]
+        preds = mock_log.call_args.args[2].predictions
         assert 40.0 < preds["y_pred"].mean() < 120.0
         assert outcome.metrics["mae_h_mean"] < 30.0
 
@@ -477,7 +484,7 @@ class TestSequenceTargetTransformedModel:
 
     def test_capabilities_and_delegation(self):
         """Positive: probes, encoder length, history and importances pass through."""
-        from src.training.sequence import is_native_horizon, requires_context
+        from src.modeling.sequence import is_native_horizon, requires_context
 
         model = SequenceTargetTransformedModel(_MemorySequence(), _seq_scaler())
         assert requires_context(model) and is_native_horizon(model)
@@ -514,7 +521,7 @@ class _LastPriceSequence:
 
 
 class TestNativeWithTransform:
-    @mock.patch("src.training.main.log_to_mlflow", return_value="run-n")
+    @mock.patch("src.training.main.log_training_run", return_value="run-n")
     @mock.patch("src.training.main.load_model")
     def test_native_wraps_and_scores_in_eur(
         self, mock_load_model, mock_log, sample_superset_frame
@@ -526,19 +533,22 @@ class TestNativeWithTransform:
         inner = _LastPriceSequence()
         mock_load_model.return_value = (inner, FitOptions())
         outcome = train_mod._run_native(
-            cfg, _bundle_with_scale(sample_superset_frame, cfg), 7
+            cfg,
+            _bundle_with_scale(sample_superset_frame, cfg),
+            7,
+            tracker=FakeTracker(),
         )
-        model = mock_log.call_args.args[0]
+        model = mock_log.call_args.args[2].model
         assert isinstance(model, SequenceTargetTransformedModel)
         assert model.model is inner
         # The inner model saw asinh units, not EUR/MWh.
         assert np.nanmax(np.abs(inner.train.y)) < 10.0
-        preds = mock_log.call_args.kwargs["predictions"]
+        preds = mock_log.call_args.args[2].predictions
         assert 40.0 < preds["y_pred"].mean() < 120.0
-        assert mock_log.call_args.kwargs["model_tags"]["requires_context"] == "true"
+        assert mock_log.call_args.args[2].model_tags["requires_context"] == "true"
         assert outcome.metrics["mae_h_mean"] < 60.0
 
-    @mock.patch("src.training.main.log_to_mlflow", return_value="run-n")
+    @mock.patch("src.training.main.log_training_run", return_value="run-n")
     @mock.patch("src.training.main.load_model")
     def test_native_without_transform_is_unwrapped(
         self, mock_load_model, mock_log, sample_superset_frame
@@ -549,8 +559,13 @@ class TestNativeWithTransform:
         cfg = _cfg(transform=False, strategy="native")
         inner = _LastPriceSequence()
         mock_load_model.return_value = (inner, FitOptions())
-        train_mod._run_native(cfg, _bundle_with_scale(sample_superset_frame, cfg), 7)
-        assert mock_log.call_args.args[0] is inner
+        train_mod._run_native(
+            cfg,
+            _bundle_with_scale(sample_superset_frame, cfg),
+            7,
+            tracker=FakeTracker(),
+        )
+        assert mock_log.call_args.args[2].model is inner
 
 
 def _real_sequence_model(kind):
@@ -578,7 +593,7 @@ class TestNativeWithRealWrappers:
     """The real LSTM/TFT wrappers on normalised samples (needs ``[deep]``)."""
 
     @pytest.mark.parametrize("kind", ["lstm", "tft"])
-    @mock.patch("src.training.main.log_to_mlflow", return_value="run-r")
+    @mock.patch("src.training.main.log_training_run", return_value="run-r")
     @mock.patch("src.training.main.load_model")
     def test_fits_and_predicts_raw_prices(
         self, mock_load_model, mock_log, kind, sample_superset_frame
@@ -591,11 +606,14 @@ class TestNativeWithRealWrappers:
         cfg = _cfg(strategy="native")
         mock_load_model.return_value = (_real_sequence_model(kind), FitOptions())
         outcome = train_mod._run_native(
-            cfg, _bundle_with_scale(sample_superset_frame, cfg), 7
+            cfg,
+            _bundle_with_scale(sample_superset_frame, cfg),
+            7,
+            tracker=FakeTracker(),
         )
-        model = mock_log.call_args.args[0]
+        model = mock_log.call_args.args[2].model
         assert isinstance(model, SequenceTargetTransformedModel)
-        preds = mock_log.call_args.kwargs["predictions"]["y_pred"]
+        preds = mock_log.call_args.args[2].predictions["y_pred"]
         assert np.isfinite(preds).all() and 0.0 < preds.mean() < 200.0
         assert np.isfinite(outcome.metrics["mae_h_mean"])
         assert isinstance(

@@ -22,7 +22,7 @@ import pytest
 from entsoe import EntsoePandasClient
 
 from src.config.models import EntsoeConfig, PipelineConfig
-from src.ingestion import cross_border, entsoe
+from src.ingestion import cross_border, entsoe, entsoe_client
 from src.ingestion.entsoe_frames import (
     CONSUMPTION,
     complete_hour_means,
@@ -146,8 +146,7 @@ def replay(case: str):
         return client
 
     patches = [
-        mock.patch.object(entsoe, "EntsoeClient", factory),
-        mock.patch.object(cross_border, "EntsoeClient", factory),
+        mock.patch.object(entsoe_client, "EntsoeClient", factory),
         mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}),
     ]
     return patches

@@ -15,7 +15,7 @@ from src.common.clock import delivery_dates, market_tz
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema
 from src.features.asof import relative_features
 from src.monitoring import main as mon
-from src.training import main as train_main
+from src.workflows import train as train_workflow
 
 TARGET = "price_eur_mwh"
 FEATURES = ["a", "b", "c", "d"]
@@ -283,7 +283,7 @@ def patched(cfg):
         mock.patch.object(mon, "open_superset", return_value=(frame, schema)),
         mock.patch.object(
             mon,
-            "resolve_evaluate_columns",
+            "resolve_run_columns",
             return_value=(FEATURES + ["horizon_step"], schema.subset(FEATURES)),
         ),
         mock.patch.object(mon, "get_run_split", return_value=cfg.data),
@@ -379,12 +379,12 @@ class TestMain:
         with (
             mock.patch.object(mon, "load_config", return_value=cfg),
             mock.patch.object(mon, "setup_logging"),
-            mock.patch.object(mon, "mlflow") as mlflow,
+            mock.patch.object(mon, "connect") as connect,
             mock.patch.object(mon, "monitor") as monitor,
         ):
             result = mon.main(model_type="lightgbm")
 
-        mlflow.set_tracking_uri.assert_called_once_with(cfg.mlflow.tracking_uri)
+        connect.assert_called_once_with(cfg.mlflow)
         monitor.assert_called_once_with(cfg, run_id=None, model_type="lightgbm")
         assert result is monitor.return_value
 
@@ -404,22 +404,24 @@ class TestMonitorAfterTrain:
 
     def test_off_by_default(self, cfg):
         """Negative: run_after_train false → no monitoring."""
-        with mock.patch.object(train_main, "monitor") as monitor:
-            train_main._monitor_after_train(self._cfg(cfg, False), "r1")
+        with mock.patch.object(train_workflow, "monitor") as monitor:
+            train_workflow.monitor_after_train(self._cfg(cfg, False), "r1")
         monitor.assert_not_called()
 
     def test_on_logs_to_the_trained_run(self, cfg, caplog):
         """Positive: on → monitor the trained run; a failure only warns."""
-        with mock.patch.object(train_main, "monitor") as monitor:
+        with mock.patch.object(train_workflow, "monitor") as monitor:
             monitor.return_value = mock.Mock(
                 failed=True, oor_family="target.seasonal", oor_share_max=0.3
             )
-            train_main._monitor_after_train(self._cfg(cfg, True), "r1")
+            train_workflow.monitor_after_train(self._cfg(cfg, True), "r1")
         monitor.assert_called_once_with(mock.ANY, run_id="r1", log_to_run=True)
         assert "target.seasonal is 30% out of range" in caplog.text
 
     def test_error_never_fails_training(self, cfg, caplog):
         """Edge: a monitoring exception is logged, not raised."""
-        with mock.patch.object(train_main, "monitor", side_effect=RuntimeError("boom")):
-            train_main._monitor_after_train(self._cfg(cfg, True), "r1")
+        with mock.patch.object(
+            train_workflow, "monitor", side_effect=RuntimeError("boom")
+        ):
+            train_workflow.monitor_after_train(self._cfg(cfg, True), "r1")
         assert "boom" in caplog.text

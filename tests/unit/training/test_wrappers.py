@@ -15,8 +15,8 @@ import numpy as np
 import pytest
 
 from src.config.models import PipelineConfig
-from src.training.loader import build_horizon_bundle
-from src.training.sequence import SequenceSamples, build_sequence_samples
+from src.modeling.bundle import build_horizon_bundle
+from src.modeling.sequence import SequenceSamples, build_sequence_samples
 
 FEATURES = [
     "hour",

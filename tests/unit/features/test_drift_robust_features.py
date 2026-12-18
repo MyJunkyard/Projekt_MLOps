@@ -17,7 +17,7 @@ from src.features.asof import (
     relative_features,
     robust_scale_features,
 )
-from src.features.main import build_features, residual_frame
+from src.features.build import build_features, residual_frame
 
 TZ = "Europe/Warsaw"
 

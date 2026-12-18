@@ -12,6 +12,7 @@ import logging
 
 import pandas as pd
 
+from src.common.columns import TIMESTAMP_COL
 from src.config.models import LOAD_COLUMN, EntsoeConfig
 from src.ingestion.entsoe import download_load_forecast
 from src.ingestion.entsoe_frames import complete_hour_means
@@ -28,7 +29,7 @@ def download_load_forecast_history(
     """The day-ahead load forecast over ``[start, end]``, hourly.
 
     Downloaded per calendar year; transient ENTSO-E errors are retried by the
-    chunk query (``entsoe.query_in_year_chunks``), not here. Hours are
+    chunk query (``entsoe_client.query_in_year_chunks``), not here. Hours are
     complete-hour means (``entsoe_frames.complete_hour_means``, judged per
     hour, so the switch from hourly to quarter-hourly values in 2024 keeps both
     parts), the rule the information store applies to the live vintages.
@@ -57,7 +58,9 @@ def download_load_forecast_history(
     hourly = complete_hour_means(raw[LOAD_COLUMN])
     frame = pd.DataFrame(
         {
-            "timestamp": pd.DatetimeIndex(hourly.index).tz_convert("UTC").as_unit("ns"),
+            TIMESTAMP_COL: pd.DatetimeIndex(hourly.index)
+            .tz_convert("UTC")
+            .as_unit("ns"),
             LOAD_COLUMN: hourly.to_numpy(dtype=float),
         }
     )

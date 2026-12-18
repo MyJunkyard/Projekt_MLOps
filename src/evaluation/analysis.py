@@ -3,7 +3,7 @@
 Composes the plot family in :mod:`src.evaluation.plots` with the extended
 ``residual_breakdown`` and ``src.common.metrics`` into a single call that turns
 one fitted model + one split frame into the analysis artifact set. Two
-call-sites use it: ``evaluation.main`` (test split) and ``training.main``
+call-sites use it: ``evaluation.main`` (test split) and ``workflows.train``
 (val split, gated on ``evaluation.run_analysis_after_train``).
 
 Imports nothing from ``src.training``: it takes an already-masked split frame
@@ -22,6 +22,7 @@ matplotlib.use("Agg")  # headless backend (no display needed)
 import numpy as np
 import pandas as pd
 
+from src.common.columns import TIMESTAMP_COL, Y_PRED_COL, Y_TRUE_COL
 from src.common.metrics import compute_metrics
 from src.config.models import PipelineConfig
 from src.evaluation.plots import (
@@ -143,12 +144,11 @@ def run_analysis(
 
     # Predictions frame built unconditionally (before the plots gate)
     # so the hermetic config still yields the frame. timestamp comes from df.
-    date_col = cfg.data.date_col
     predictions = pd.DataFrame(
         {
-            "timestamp": np.asarray(df[date_col]),
-            "y_true": y_true,
-            "y_pred": y_pred,
+            TIMESTAMP_COL: np.asarray(df[TIMESTAMP_COL]),
+            Y_TRUE_COL: y_true,
+            Y_PRED_COL: y_pred,
         }
     )
 
@@ -164,12 +164,11 @@ def run_analysis(
     out = Path(output_dir)
     out.mkdir(parents=True, exist_ok=True)
     paths: list[str] = []
-    date_col = cfg.data.date_col
 
     logger.info("Generating %s-split residual plots", split)
     ts: pd.Series | None = None
-    if date_col in df.columns:
-        ts = pd.to_datetime(df[date_col])
+    if TIMESTAMP_COL in df.columns:
+        ts = pd.to_datetime(df[TIMESTAMP_COL])
         residuals = y_true - y_pred
         paths.append(
             plot_residuals_over_time(
@@ -181,7 +180,7 @@ def run_analysis(
         # index-based plots; only the time-axis ones are skipped.
         logger.warning(
             "Column %r missing from the %s-split frame; skipping time plots",
-            date_col,
+            TIMESTAMP_COL,
             split,
         )
 
@@ -237,7 +236,7 @@ def run_analysis(
         logger.warning(
             "Column %r missing from the %s-split frame; cannot emit the "
             "sample-week window for %s",
-            date_col,
+            TIMESTAMP_COL,
             split,
             sample_week,
         )

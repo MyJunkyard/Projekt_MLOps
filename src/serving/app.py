@@ -45,7 +45,6 @@ import threading
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
-import mlflow
 import pandas as pd
 from fastapi import FastAPI, HTTPException
 
@@ -53,19 +52,14 @@ from src.common.logsetup import setup_logging
 from src.common.retry import retry_call
 from src.config import load_config
 from src.config.models import PipelineConfig
+from src.serving.coverage import MissingInputsError
 from src.serving.forecast import (
     UnservableModelError,
     check_servable,
     forecast_snapshot,
     tomorrow,
 )
-from src.serving.inputs import InputSnapshot, MissingInputsError, load_snapshot
-from src.serving.registry import (
-    ModelDependencyError,
-    RunConfigError,
-    ServedModel,
-    load_served_model,
-)
+from src.serving.registry import ModelDependencyError, ServedModel, load_served_model
 from src.serving.schemas import (
     ForecastInputs,
     ForecastPoint,
@@ -74,7 +68,10 @@ from src.serving.schemas import (
     PredictRequest,
     PredictResponse,
 )
+from src.serving.snapshots import InputSnapshot, load_snapshot
 from src.serving.validation import PredictionInputError, validate_feature_rows
+from src.tracking.client import connect
+from src.tracking.runs import RunConfigError
 
 # Stable module name (not `__name__` — the FastAPI/uvicorn runner sets it to
 # `"__main__"` or another name, which would bypass the configured src logger).
@@ -254,7 +251,7 @@ def create_app(
             cfg.serving.default_model_type,
         )
         # load_config applied $MLFLOW_TRACKING_URI (docker-compose) already.
-        mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
+        connect(cfg.mlflow)
         models.load(cfg.serving.default_model_type, STARTUP_LOAD_ATTEMPTS)
         yield
         logger.info("Shutting down API")

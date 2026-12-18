@@ -229,6 +229,30 @@ def _no_project_log_pollution(tmp_path, monkeypatch):
 
 
 
+@pytest.fixture(autouse=True)
+def _no_tracking_server(monkeypatch):
+    """Fail a test that points MLflow at a tracking server.
+
+    The config default (``http://localhost:5000``) is the developer's live
+    server; a test that reaches it reads or writes real runs. Tests log to
+    ``tests.fakes.tracker.FakeTracker``, patch ``connect`` / ``mlflow`` in the
+    module under test, or use a ``file:`` store under ``tmp_path``.
+    """
+    import mlflow
+
+    real_set_tracking_uri = mlflow.set_tracking_uri
+
+    def guarded(uri, *args, **kwargs):
+        if str(uri).startswith(("http://", "https://")):
+            raise AssertionError(
+                f"test pointed MLflow at the tracking server {uri} — use "
+                "FakeTracker or patch src.tracking.client.connect"
+            )
+        return real_set_tracking_uri(uri, *args, **kwargs)
+
+    monkeypatch.setattr(mlflow, "set_tracking_uri", guarded)
+
+
 @pytest.fixture
 def sample_config() -> PipelineConfig:
     """Minimal valid PipelineConfig; model defaults fill every other key."""
@@ -340,7 +364,7 @@ def entsoe_sample_df() -> pd.DataFrame:
 
 
 @pytest.fixture
-def holiday_dates() -> list:
+def known_holidays_2024() -> list:
     """Known Polish public holiday dates for 2024."""
     return [
         "2024-01-01",  # New Year
@@ -475,7 +499,7 @@ def sample_superset_frame() -> tuple[pd.DataFrame, FeatureSchema]:
         ``(frame, schema)`` — the superset frame (RangeIndex) and its schema.
     """
     from src.config.models import FeaturesConfig
-    from src.features.main import build_features
+    from src.features.build import build_features
 
     rng = np.random.default_rng(7)
     n_rows = 25 * 24
@@ -520,7 +544,8 @@ def sample_superset_frame() -> tuple[pd.DataFrame, FeatureSchema]:
         }
     )
     frame, schema = build_features(
-        raw, features, "price_eur_mwh", weather=weather, drop_na=False
+        raw, features, "price_eur_mwh", weather=weather, drop_na=False,
+        tz="Europe/Warsaw",
     )
     # Deliberate gap: 3 consecutive hours of delivery day 2024-01-05 missing
     # (inside the 7-day warm-up of the weekly feature).

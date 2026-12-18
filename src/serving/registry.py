@@ -4,7 +4,7 @@
 by default) to its training run and loads, from that run:
 
 - the model itself, in the sklearn flavour every model is logged with
-  (``evaluation.reporting.load_model_from_registry``), so ``DirectEnsemble``
+  (``tracking.runs.load_model_from_registry``), so ``DirectEnsemble``
   and the target-transform wrappers keep their own methods;
 - the run's **logged config** (``config/params.yaml``): the feature tree,
   target and zone the features must be rebuilt with — never the server's
@@ -27,30 +27,23 @@ import threading
 from dataclasses import dataclass, field
 from typing import Any
 
-import mlflow
-import yaml
-from pydantic import ValidationError
-
+from src.common.columns import HORIZON_STEP_COL
 from src.common.errors import ConfigError
-from src.common.mlflow_errors import alias_version, is_not_found, unavailable
 from src.common.schema import FeatureSchema
-from src.common.schema_artifact import read_feature_schema
 from src.config.models import PipelineConfig
-from src.evaluation.reporting import (
-    LOGGED_CONFIG,
+from src.features.lookback import encoder_context_hours
+from src.modeling.sequence import requires_context
+from src.tracking.client import connect
+from src.tracking.errors import alias_version
+from src.tracking.runs import (
     get_run_temporal,
     load_model_from_registry,
+    load_run_config,
 )
-from src.features.lookback import encoder_context_hours
-from src.training.horizon import HORIZON_STEP_COL
-from src.training.sequence import requires_context
+from src.tracking.schema_artifact import read_feature_schema
 
 MODULE_LOGGER_NAME = "src.serving.registry"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
-
-
-class RunConfigError(RuntimeError):
-    """A run's logged config is missing or no longer validates."""
 
 
 class ModelDependencyError(ConfigError, RuntimeError):
@@ -140,37 +133,6 @@ class ServedModel:
         return encoder_context_hours(self.encoder_length)
 
 
-def load_run_config(run_id: str) -> PipelineConfig:
-    """The config a run was trained with.
-
-    Args:
-        run_id: The training run.
-
-    Returns:
-        The validated logged config.
-
-    Raises:
-        RunConfigError: If the artifact is missing or no longer validates
-            against the current config schema (retrain the model).
-        TrackingUnavailableError: If MLflow could not be asked.
-    """
-    try:
-        text = mlflow.artifacts.load_text(f"runs:/{run_id}/{LOGGED_CONFIG}")
-    except Exception as exc:  # noqa: BLE001 - classified: absent vs unavailable
-        if is_not_found(exc):
-            raise RunConfigError(
-                f"run {run_id} has no readable {LOGGED_CONFIG}: {exc}"
-            ) from exc
-        raise unavailable(exc, f"for the config of run {run_id}") from exc
-    try:
-        return PipelineConfig.model_validate(yaml.safe_load(text) or {})
-    except ValidationError as exc:
-        raise RunConfigError(
-            f"the logged config of run {run_id} does not validate against the "
-            f"current config schema — retrain the model: {exc}"
-        ) from exc
-
-
 def load_served_model(
     cfg: PipelineConfig,
     model_type: str | None = None,
@@ -193,13 +155,13 @@ def load_served_model(
         ModelDependencyError: If the model needs an extra that is not
             installed (``models`` or ``deep``).
     """
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
+    client = connect(cfg.mlflow)
     name = model_type or cfg.serving.default_model_type
     version: str | None = None
     tags: dict[str, str] = {}
     if run_id is None:
         alias = cfg.mlflow.champion_alias
-        info = alias_version(mlflow.MlflowClient(), name, alias)
+        info = alias_version(client, name, alias)
         if info is None:
             raise ValueError(f"model {name} has no {alias!r} alias")
         version, run_id, tags = (

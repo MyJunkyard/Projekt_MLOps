@@ -21,13 +21,8 @@ from __future__ import annotations
 
 import pandas as pd
 
-from src.common.clock import (
-    DELIVERY_DATE_COL,
-    SLOT_COL,
-    day_start_utc,
-    delivery_week,
-    slot_frame,
-)
+from src.common.clock import day_start_utc, delivery_week, slot_frame
+from src.common.columns import DELIVERY_DATE_COL, SLOT_COL, TIMESTAMP_COL
 
 RESOLUTIONS: tuple[str, ...] = ("hourly", "daily", "weekly")
 
@@ -73,7 +68,7 @@ def period_frame(
     value_cols = [
         c
         for c in slots.columns
-        if c not in ("timestamp", DELIVERY_DATE_COL, SLOT_COL)
+        if c not in (TIMESTAMP_COL, DELIVERY_DATE_COL, SLOT_COL)
     ]
     bool_cols = [c for c in value_cols if pd.api.types.is_bool_dtype(slots[c])]
     num_cols = [c for c in value_cols if c not in bool_cols]
@@ -94,6 +89,6 @@ def period_frame(
         out = out[complete]
     out.index.name = DELIVERY_DATE_COL
     out = out.reset_index()
-    out.insert(0, "timestamp", day_start_utc(out[DELIVERY_DATE_COL], tz))
+    out.insert(0, TIMESTAMP_COL, day_start_utc(out[DELIVERY_DATE_COL], tz))
     out.insert(2, SLOT_COL, 0)
     return out.sort_values(DELIVERY_DATE_COL).reset_index(drop=True)

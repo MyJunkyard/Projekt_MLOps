@@ -12,7 +12,7 @@ For each config, in order: refuse ``*.BLOCKED.yaml`` (experiments waiting on
 an unimplemented workstream), point the pipeline at the config through
 ``$ENERGY_FORECAST_CONFIG`` (``params.yaml`` is never touched), validate it,
 optionally re-materialise the feature superset (``--featurise``; needed once
-per resolution / feature-block change), train (``training.main`` returns the
+per resolution / feature-block change), train (``workflows.train`` returns the
 primary run id) and optionally score that run on the test split
 (``--evaluate``). Results are traceable in MLflow through the configs'
 ``mlflow.run_tags`` (``exp_id``, ``series``, ``arm``): ``make report
@@ -44,7 +44,7 @@ def _stage_mains() -> tuple[Callable[[], None], Callable[[], str], Callable[...,
     """Import the stage entry points lazily (heavy imports, test patching)."""
     from src.evaluation.main import main as evaluate_main
     from src.features.main import main as featurise_main
-    from src.training.main import main as train_main
+    from src.workflows.train import main as train_main
 
     return featurise_main, train_main, evaluate_main
 

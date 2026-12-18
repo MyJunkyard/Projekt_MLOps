@@ -18,6 +18,8 @@ from typing import Any
 
 import pandas as pd
 
+from src.common.columns import TIMESTAMP_COL
+
 MODULE_LOGGER_NAME = "src.serving.validation"
 logger = logging.getLogger(MODULE_LOGGER_NAME)
 
@@ -93,7 +95,7 @@ def validate_feature_rows(
             )
         keys = set(row)
         if expected is not None:
-            feature_keys = keys - {"timestamp"}
+            feature_keys = keys - {TIMESTAMP_COL}
             missing = sorted(expected_set - feature_keys)
             extra = sorted(feature_keys - expected_set)
             if missing or extra:
@@ -107,7 +109,7 @@ def validate_feature_rows(
                     f"schema ({'; '.join(details)})"
                 )
         for name, value in row.items():
-            if name == "timestamp":
+            if name == TIMESTAMP_COL:
                 _validate_timestamp(value, row_index)
                 continue
             if not _is_finite_number(value):

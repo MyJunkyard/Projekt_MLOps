@@ -10,8 +10,7 @@ its own zone (the tz is dropped, not converted).
 import numpy as np
 import pandas as pd
 
-#: Default name of the time column the calendar functions read.
-DEFAULT_TIME_COL = "timestamp"
+from src.common.columns import TIMESTAMP_COL
 
 
 def _wall_clock(df: pd.DataFrame, time_col: str) -> pd.Series:
@@ -25,7 +24,7 @@ def _wall_clock(df: pd.DataFrame, time_col: str) -> pd.Series:
 def add_calendar_features(
     df: pd.DataFrame,
     holidays: pd.DatetimeIndex,
-    time_col: str = DEFAULT_TIME_COL,
+    time_col: str = TIMESTAMP_COL,
 ) -> pd.DataFrame:
     """Add calendar-based features from timestamp column.
 
@@ -39,7 +38,7 @@ def add_calendar_features(
 
     Args:
         df: DataFrame with a wall-clock time column ``time_col``.
-        holidays: Sorted naive holiday midnights from ``_get_holiday_dates``.
+        holidays: Sorted naive holiday midnights from ``holiday_dates``.
         time_col: Name of the time column.
 
     Returns:
@@ -62,8 +61,8 @@ def add_calendar_features(
     return df
 
 
-def _get_holiday_dates(
-    df: pd.DataFrame, country: str = "Poland", time_col: str = DEFAULT_TIME_COL
+def holiday_dates(
+    df: pd.DataFrame, country: str = "Poland", time_col: str = TIMESTAMP_COL
 ) -> pd.DatetimeIndex:
     """Build a sorted DatetimeIndex of public holiday midnights (naive, local).
 
@@ -94,18 +93,18 @@ def _get_holiday_dates(
     cal = calendars[country]()
 
     years = _wall_clock(df, time_col).dt.year
-    holiday_dates: set = set()
+    dates: set = set()
     for year in range(years.min() - 1, years.max() + 2):
         for date, _ in cal.holidays(year):
-            holiday_dates.add(date)
+            dates.add(date)
 
-    return pd.DatetimeIndex([pd.Timestamp(d) for d in sorted(holiday_dates)])
+    return pd.DatetimeIndex([pd.Timestamp(d) for d in sorted(dates)])
 
 
 def add_holiday_features(
     df: pd.DataFrame,
     holidays: pd.DatetimeIndex,
-    time_col: str = DEFAULT_TIME_COL,
+    time_col: str = TIMESTAMP_COL,
 ) -> pd.DataFrame:
     """Add a public holiday flag using a precomputed holiday calendar.
 
@@ -115,7 +114,7 @@ def add_holiday_features(
 
     Args:
         df: DataFrame with a wall-clock time column ``time_col``.
-        holidays: Sorted naive holiday midnights from ``_get_holiday_dates``.
+        holidays: Sorted naive holiday midnights from ``holiday_dates``.
         time_col: Name of the time column.
 
     Returns:
@@ -131,7 +130,7 @@ def add_holiday_features(
 def add_holiday_proximity_features(
     df: pd.DataFrame,
     holidays: pd.DatetimeIndex,
-    time_col: str = DEFAULT_TIME_COL,
+    time_col: str = TIMESTAMP_COL,
 ) -> pd.DataFrame:
     """Add holiday proximity features using a precomputed holiday calendar.
 
@@ -149,7 +148,7 @@ def add_holiday_proximity_features(
 
     Args:
         df: DataFrame with a wall-clock time column ``time_col``.
-        holidays: Sorted naive holiday midnights from ``_get_holiday_dates``.
+        holidays: Sorted naive holiday midnights from ``holiday_dates``.
         time_col: Name of the time column.
 
     Returns:
@@ -198,7 +197,7 @@ LONG_WEEKEND_MIN_DAYS = 3
 def add_long_weekend_feature(
     df: pd.DataFrame,
     holidays: pd.DatetimeIndex,
-    time_col: str = DEFAULT_TIME_COL,
+    time_col: str = TIMESTAMP_COL,
 ) -> pd.DataFrame:
     """Add ``is_long_weekend``: the day sits in a run of >= 3 days off.
 
@@ -217,7 +216,7 @@ def add_long_weekend_feature(
 
     Args:
         df: DataFrame with a wall-clock time column ``time_col``.
-        holidays: Sorted naive holiday midnights from ``_get_holiday_dates``.
+        holidays: Sorted naive holiday midnights from ``holiday_dates``.
         time_col: Name of the time column.
 
     Returns:

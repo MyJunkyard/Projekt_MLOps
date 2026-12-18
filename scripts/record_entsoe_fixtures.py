@@ -32,8 +32,8 @@ import pandas as pd
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from src.config.models import EntsoeConfig  # noqa: E402
-from src.ingestion import cross_border, entsoe  # noqa: E402
-from src.ingestion.entsoe import require_api_key  # noqa: E402
+from src.ingestion import cross_border, entsoe, entsoe_client  # noqa: E402
+from src.ingestion.entsoe_client import require_api_key  # noqa: E402
 
 FIXTURE_DIR = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "entsoe"
 ENTSOE = EntsoeConfig.model_validate({"bidding_zone": "PL", "start_date": "2019-11-20"})
@@ -93,7 +93,7 @@ CASES: dict[str, Callable[[], object]] = {
 def record(case: str, call: Callable[[], object], api_key: str) -> Path:
     """Run one case against the live API and write its recordings."""
     recordings: list[dict] = []
-    real_client = entsoe.EntsoeClient
+    real_client = entsoe_client.EntsoeClient
 
     def recording_client(*args, **kwargs):
         client = real_client(*args, **kwargs)
@@ -110,10 +110,7 @@ def record(case: str, call: Callable[[], object], api_key: str) -> Path:
         client.session.get = get
         return client
 
-    with (
-        mock.patch.object(entsoe, "EntsoeClient", recording_client),
-        mock.patch.object(cross_border, "EntsoeClient", recording_client),
-    ):
+    with mock.patch.object(entsoe_client, "EntsoeClient", recording_client):
         call()
     payload = json.dumps({"case": case, "requests": recordings})
     if api_key in payload:

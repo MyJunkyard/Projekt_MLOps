@@ -17,7 +17,8 @@ from collections.abc import Sequence
 
 import pandas as pd
 
-from src.ingestion.weather.locations import validate_location
+from src.common.columns import TIMESTAMP_COL
+from src.common.weather_names import validate_location
 from src.ingestion.weather.openmeteo import (
     OpenMeteoError,
     get_json_with_retries,
@@ -110,7 +111,7 @@ def download_previous_runs(
     """Download one location's Previous Runs forecasts, year by year.
 
     Args:
-        location: Location key (``ingestion.weather.locations``).
+        location: Location key (``common.weather_names.LOCATION_COORDS``).
         variables: Hourly variables.
         model: Open-Meteo model (e.g. ``"jma_gsm"``).
         lead_days: Lead in days (the ``previous_day`` index).
@@ -145,7 +146,7 @@ def download_previous_runs(
             location,
         )
         chunks.append(parse_hourly_response(payload, location, fields))
-    frame = pd.concat(chunks, ignore_index=True).set_index("timestamp").sort_index()
+    frame = pd.concat(chunks, ignore_index=True).set_index(TIMESTAMP_COL).sort_index()
     frame = frame[~frame.index.duplicated(keep="last")]
     frame.columns = list(variables)
     logger.info(

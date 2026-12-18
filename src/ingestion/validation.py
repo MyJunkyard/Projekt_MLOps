@@ -18,6 +18,7 @@ from collections.abc import Sequence
 
 import pandas as pd
 
+from src.common.columns import IS_IMPUTED_COL, TIMESTAMP_COL
 from src.config.models import SIGNED_FLOW_PREFIX, DataConfig
 
 MODULE_LOGGER_NAME = "src.ingestion.validation"
@@ -54,7 +55,7 @@ def validate_schema(df: pd.DataFrame, target_col: str = "price_eur_mwh") -> bool
         ValueError: If any schema check fails.
     """
     # Column existence
-    if "timestamp" not in df.columns:
+    if TIMESTAMP_COL not in df.columns:
         logger.error("Schema check failed: missing column timestamp")
         raise ValueError("Missing required column: timestamp")
     if target_col not in df.columns:
@@ -62,10 +63,10 @@ def validate_schema(df: pd.DataFrame, target_col: str = "price_eur_mwh") -> bool
         raise ValueError(f"Missing required column: {target_col}")
 
     # Column types
-    if not pd.api.types.is_datetime64_any_dtype(df["timestamp"]):
+    if not pd.api.types.is_datetime64_any_dtype(df[TIMESTAMP_COL]):
         logger.error(
             "Schema check failed: timestamp dtype is %s (expected datetime)",
-            df["timestamp"].dtype,
+            df[TIMESTAMP_COL].dtype,
         )
         raise ValueError("timestamp column must be datetime type")
 
@@ -78,10 +79,10 @@ def validate_schema(df: pd.DataFrame, target_col: str = "price_eur_mwh") -> bool
         raise ValueError(f"{target_col} column must be numeric type")
 
     # Null checks
-    if df["timestamp"].isnull().any():
+    if df[TIMESTAMP_COL].isnull().any():
         logger.error(
             "Schema check failed: %d null timestamp value(s)",
-            int(df["timestamp"].isnull().sum()),
+            int(df[TIMESTAMP_COL].isnull().sum()),
         )
         raise ValueError("timestamp column contains null values")
     if df[target_col].isnull().any():
@@ -93,15 +94,15 @@ def validate_schema(df: pd.DataFrame, target_col: str = "price_eur_mwh") -> bool
         raise ValueError(f"{target_col} column contains null values")
 
     # Monotonically increasing timestamps
-    if not df["timestamp"].is_monotonic_increasing:
+    if not df[TIMESTAMP_COL].is_monotonic_increasing:
         logger.error("Schema check failed: timestamps not monotonically increasing")
         raise ValueError("timestamps are not monotonically increasing")
 
     # Duplicate timestamps
-    if df["timestamp"].duplicated().any():
+    if df[TIMESTAMP_COL].duplicated().any():
         logger.error(
             "Schema check failed: %d duplicate timestamp(s)",
-            int(df["timestamp"].duplicated().sum()),
+            int(df[TIMESTAMP_COL].duplicated().sum()),
         )
         raise ValueError("duplicate timestamps found")
 
@@ -142,7 +143,7 @@ def validate_entsoe_data(df: pd.DataFrame, data: DataConfig) -> bool:
     """
     target_col = data.target_col
     # Column existence
-    if "timestamp" not in df.columns:
+    if TIMESTAMP_COL not in df.columns:
         logger.error("ENTSO-E validation failed: missing column timestamp")
         raise ValueError("Missing required column: timestamp")
     if target_col not in df.columns:
@@ -185,25 +186,25 @@ def validate_entsoe_data(df: pd.DataFrame, data: DataConfig) -> bool:
     # automatically (see the module docstring).
 
     # Timezone check
-    if df["timestamp"].dt.tz is None:
+    if df[TIMESTAMP_COL].dt.tz is None:
         logger.error("ENTSO-E validation failed: timestamp column is tz-naive")
         raise ValueError("timestamp column must be timezone-aware (UTC)")
-    if str(df["timestamp"].dt.tz) != "UTC":
+    if str(df[TIMESTAMP_COL].dt.tz) != "UTC":
         logger.error(
             "ENTSO-E validation failed: timestamp tz is %s (expected UTC)",
-            df["timestamp"].dt.tz,
+            df[TIMESTAMP_COL].dt.tz,
         )
         raise ValueError("timestamp column must be in UTC timezone")
 
     # Duplicate timestamps
-    if df["timestamp"].duplicated().any():
+    if df[TIMESTAMP_COL].duplicated().any():
         logger.error(
             "ENTSO-E validation failed: %d duplicate timestamp(s)",
-            int(df["timestamp"].duplicated().sum()),
+            int(df[TIMESTAMP_COL].duplicated().sum()),
         )
         raise ValueError("duplicate timestamps found in ENTSO-E data")
 
-    time_diffs = df["timestamp"].sort_values().diff().dropna()
+    time_diffs = df[TIMESTAMP_COL].sort_values().diff().dropna()
     max_gap = time_diffs.max() if len(time_diffs) > 0 else pd.Timedelta(0)
     # A gap of k missing hours appears as a timestamp diff of (k+1) hours.
     # Warn on gaps that fill_gaps will NOT impute: k > max_gap_periods, i.e.
@@ -242,20 +243,20 @@ def reindex_to_grid(df: pd.DataFrame, freq: str = "h") -> pd.DataFrame:
         A DataFrame reindexed to a complete regular grid, with the same
         columns as the input. Missing periods are filled with NaN.
     """
-    df = df.sort_values("timestamp").reset_index(drop=True)
+    df = df.sort_values(TIMESTAMP_COL).reset_index(drop=True)
 
     # Build complete grid from min to max timestamp
     full_range = pd.date_range(
-        start=df["timestamp"].min(),
-        end=df["timestamp"].max(),
+        start=df[TIMESTAMP_COL].min(),
+        end=df[TIMESTAMP_COL].max(),
         freq=freq,
         tz="UTC",
     )
 
     # Reindex to fill missing periods
-    df_indexed = df.set_index("timestamp")
+    df_indexed = df.set_index(TIMESTAMP_COL)
     df_reindexed = df_indexed.reindex(full_range)
-    df_reindexed = df_reindexed.reset_index().rename(columns={"index": "timestamp"})
+    df_reindexed = df_reindexed.reset_index().rename(columns={"index": TIMESTAMP_COL})
 
     return df_reindexed
 
@@ -344,10 +345,10 @@ def fill_gaps(
             f"Supported: 'ffill', 'interpolate'."
         )
 
-    df = df.sort_values("timestamp").reset_index(drop=True)
+    df = df.sort_values(TIMESTAMP_COL).reset_index(drop=True)
     df = reindex_to_grid(df, freq=freq)
 
-    data_cols = [c for c in df.columns if c != "timestamp"]
+    data_cols = [c for c in df.columns if c != TIMESTAMP_COL]
     if not data_cols:
         logger.error("Gap fill failed: DataFrame has no data columns")
         raise ValueError("DataFrame has no data columns to fill")
@@ -412,7 +413,7 @@ def fill_gaps(
         )
 
     if add_is_imputed_flag:
-        df["is_imputed"] = imputed_mask
+        df[IS_IMPUTED_COL] = imputed_mask
 
     stats = {
         "n_imputed": n_imputed,

@@ -121,6 +121,7 @@ from src.common.clock import (  # noqa: E402
 )
 from src.common.schema import ColumnRole, ColumnSpec, FeatureSchema  # noqa: E402
 from src.common.selection import open_superset, resolve_selection  # noqa: E402
+from src.common.weather_names import LOCATION_COORDS  # noqa: E402
 from src.config.loader import load_config  # noqa: E402
 from src.config.models import PipelineConfig  # noqa: E402
 from src.features.forecast import (  # noqa: E402
@@ -129,23 +130,23 @@ from src.features.forecast import (  # noqa: E402
 from src.features.forecast import (  # noqa: E402
     solar_proxy,
 )
-from src.features.main import load_raw_data  # noqa: E402
+from src.features.raw import load_raw_data  # noqa: E402
 from src.ingestion.weather.cache import load_weather_cache  # noqa: E402
-from src.ingestion.weather.locations import LOCATION_COORDS  # noqa: E402
 from src.ingestion.weather.openmeteo import (  # noqa: E402
     get_json_with_retries,
     parse_hourly_response,
 )
-from src.training.comparison import compare_frames  # noqa: E402
-from src.training.fitting import fit_model  # noqa: E402
-from src.training.horizon import (  # noqa: E402
+from src.modeling.bundle import build_horizon_bundle  # noqa: E402
+from src.modeling.comparison import compare_frames  # noqa: E402
+from src.modeling.horizon import (  # noqa: E402
     HORIZON_STEP_COL,
     long_predictions,
     stack_shared,
     stack_shared_features,
     unstack_shared,
 )
-from src.training.loader import build_horizon_bundle, load_model  # noqa: E402
+from src.training.fitting import fit_model  # noqa: E402
+from src.training.loader import load_model  # noqa: E402
 from src.training.main import fit_inputs, wrap_transformed  # noqa: E402
 from src.training.target_transform import build_price_scaler  # noqa: E402
 

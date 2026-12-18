@@ -22,7 +22,7 @@ import pytest
 from src.common.clock import cutoff_utc, day_start_utc
 from src.common.schema import ColumnRole
 from src.config.models import FeaturesConfig, TemporalConfig
-from src.features.main import build_features
+from src.features.build import build_features
 
 TARGET = "price_eur_mwh"
 TZ = "Europe/Warsaw"
@@ -188,6 +188,7 @@ def test_target_is_not_a_linear_function_of_the_features():
         temporal=TemporalConfig(resolution="hourly"),
         weather=weather,
         drop_na=True,
+        tz=TZ,
     )
     X = out[schema.select(role=ColumnRole.FEATURE)].to_numpy(float)
     X = np.column_stack([X, np.ones(len(X))])

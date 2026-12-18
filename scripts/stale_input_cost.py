@@ -86,7 +86,7 @@ def score(config_path: Path, run_id: str | None) -> tuple[str, pd.DataFrame]:
     """Test predictions of ``run_id`` on the superset of ``config_path``."""
     from src.common.selection import open_superset
     from src.evaluation.main import score_run_predictions
-    from src.evaluation.reporting import get_model_run_id, get_run_split
+    from src.tracking.runs import get_model_run_id, get_run_split
 
     os.environ[CONFIG_ENV_VAR] = str(config_path)
     cfg = load_config(str(config_path))
@@ -105,7 +105,7 @@ def score(config_path: Path, run_id: str | None) -> tuple[str, pd.DataFrame]:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Score the run on every superset and print the cost table."""
-    from src.training.comparison import compare_frames
+    from src.modeling.comparison import compare_frames
 
     args = build_parser().parse_args(argv)
     logging.basicConfig(

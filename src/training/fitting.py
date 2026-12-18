@@ -33,8 +33,8 @@ from typing import Any
 
 import numpy as np
 
+from src.modeling.sequence import SequenceSamples, requires_context
 from src.training.loader import FitOptions
-from src.training.sequence import SequenceSamples, requires_context
 
 MODULE_LOGGER_NAME = "src.training.fitting"
 logger = logging.getLogger(MODULE_LOGGER_NAME)

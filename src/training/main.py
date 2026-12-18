@@ -1,12 +1,11 @@
-"""training/main.py — Training orchestration.
+"""training/main.py — train and register the model and its baselines.
 
-Orchestrates: load features → fit the configured model (strategy-specific)
-→ score on val → log to MLflow (primary run: challenger alias, champion
-when ``mlflow.promote_to_production``) → val-split residual
-analysis (gated on ``evaluation.run_analysis_after_train``) → baselines
-(registered, never promoted) → drift report on the primary run (gated on
-``monitoring.run_after_train``) → summary. The only place in the training
-package that knows the run order.
+:func:`run`: load features → fit the configured model (strategy-specific)
+→ score on val → log the primary run (challenger alias, champion when
+``mlflow.promote_to_production``) → baselines (registered, never promoted)
+→ summary. The val analysis, val diagnostics and drift report that follow a
+train are composed by ``workflows.train`` from the returned
+:class:`TrainOutcome`.
 
 One runner per ``temporal.strategy``:
 
@@ -20,7 +19,7 @@ One runner per ``temporal.strategy``:
   steps itself.
 
 Multi-step runs log ``{metric}_h{h}`` and ``{metric}_h_mean`` and a
-long-format ``predictions_val.parquet`` (see ``training.horizon``).
+long-format ``predictions_val.parquet`` (see ``modeling.horizon``).
 """
 
 from __future__ import annotations
@@ -33,49 +32,48 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from src.common.clock import DELIVERY_DATE_COL, SLOT_COL
-from src.common.logsetup import setup_logging
+from src.common.columns import (
+    DELIVERY_DATE_COL,
+    HORIZON_STEP_COL,
+    SLOT_COL,
+    TIMESTAMP_COL,
+    Y_PRED_COL,
+    Y_TRUE_COL,
+)
 from src.common.metrics import compute_metrics
 from src.common.schema import FeatureSchema
-from src.common.selection import resolve_superset_split
-from src.common.splits import get_split_masks
-from src.config import load_config
+from src.common.splits import get_split_masks, split_params
 from src.config.models import PipelineConfig
-from src.evaluation.analysis import run_analysis
-from src.evaluation.diagnose import diagnose_split
-from src.evaluation.reporting import log_evaluation_results
-from src.monitoring.main import monitor
-from src.training.baselines import (
+from src.modeling.baselines import (
     PersistenceModel,
     SeasonalNaiveModel,
     score_baseline,
     target_lookup,
 )
-from src.training.ensemble import DirectEnsemble
-from src.training.fitting import FitResult, SequenceInputs, fit_model
-from src.training.horizon import (
-    HORIZON_STEP_COL,
+from src.modeling.bundle import (
+    HorizonBundle,
+    lead0_view,
+    resolve_naive_period,
+    row_naive_lag,
+    target_publication_lag,
+)
+from src.modeling.horizon import (
     long_predictions,
     score_steps,
     stack_shared,
     unstack_shared,
     with_horizon_step,
 )
-from src.training.loader import (
-    HorizonBundle,
-    lead0_view,
-    load_model,
-    load_superset_features,
-    resolve_naive_period,
-    row_naive_lag,
-    target_publication_lag,
-)
-from src.training.registry import log_to_mlflow
-from src.training.sequence import (
+from src.modeling.sequence import (
     build_sequence_samples,
     is_native_horizon,
     requires_context,
 )
+from src.tracking.client import Tracker
+from src.tracking.training_runs import RunRecord, log_training_run
+from src.training.ensemble import DirectEnsemble
+from src.training.fitting import FitResult, SequenceInputs, fit_model
+from src.training.loader import load_model, load_superset_features
 from src.training.target_transform import (
     PriceScaler,
     SequenceTargetTransformedModel,
@@ -119,6 +117,25 @@ class BaselineInputs:
 
 
 @dataclass
+class ValAnalysisInputs:
+    """The primary model and its val rows, for the val residual analysis.
+
+    Attributes:
+        model: The fitted primary model (predicts raw prices).
+        frame: Val rows of the superset (for multi-step runs the origins'
+            own periods, lead 0).
+        feature_names: The model's input columns.
+        options: Keyword arguments of ``evaluation.analysis.run_analysis``
+            (``naive_period``; ``y_pred`` for multi-step runs).
+    """
+
+    model: Any
+    frame: pd.DataFrame
+    feature_names: list[str]
+    options: dict[str, Any]
+
+
+@dataclass
 class TrainOutcome:
     """Result of one strategy runner.
 
@@ -127,6 +144,7 @@ class TrainOutcome:
         metrics: The primary model's validation metrics.
         summary_metric: Metric key used in the final comparison log.
         baseline: Inputs for the baselines.
+        val_analysis: Inputs of the val residual analysis.
         val_predictions: The primary model's val predictions frame (period
             keys, ``y_true``, ``y_pred``; ``lead`` for multi-step runs), the
             input of the val diagnostics.
@@ -136,6 +154,7 @@ class TrainOutcome:
     metrics: dict[str, float]
     summary_metric: str
     baseline: BaselineInputs
+    val_analysis: ValAnalysisInputs
     val_predictions: pd.DataFrame | None = None
 
 
@@ -148,42 +167,14 @@ def _run_name(cfg: PipelineConfig) -> str:
     return name
 
 
-def _model_tags(model: Any, output_horizon: int | None = None) -> dict[str, str] | None:
+def _model_tags(model: Any, output_horizon: int | None = None) -> dict[str, str]:
     """Model-version tags serving uses to refuse what it cannot serve yet."""
     tags: dict[str, str] = {}
     if requires_context(model):
         tags["requires_context"] = "true"
     if output_horizon is not None and output_horizon > 1:
         tags["output_horizon"] = str(output_horizon)
-    return tags or None
-
-
-def _attach_val_analysis(
-    cfg: PipelineConfig,
-    model: Any,
-    df_val: pd.DataFrame,
-    feature_names: list[str],
-    primary_run_id: str,
-    **analysis_kwargs: Any,
-) -> None:
-    """Run the val-split residual analysis and attach it to the primary run.
-
-    The artifacts attach to the run carrying the champion alias, so train
-    (val) and evaluate (test) emit the same artifact family under
-    split-prefixed names. Empty metrics = artifacts only. A failed attach is
-    a WARNING, never a failed training run.
-    """
-    if not cfg.evaluation.run_analysis_after_train:
-        return
-    result = run_analysis(cfg, model, df_val, "val", feature_names, **analysis_kwargs)
-    try:
-        log_evaluation_results(
-            cfg, {}, list(result.artifact_paths), run_id=primary_run_id
-        )
-    except Exception as exc:  # noqa: BLE001 - a train-time hook never fails training
-        logger.warning("Could not attach val-split analysis artifacts: %s", exc)
-        return
-    logger.info("Val-split residual analysis attached to run %s", primary_run_id)
+    return tags
 
 
 def fit_inputs(
@@ -207,53 +198,6 @@ def fit_inputs(
 def wrap_transformed(model: Any, scaler: PriceScaler | None) -> Any:
     """The model that predicts raw prices (wrapped when a scaler is used)."""
     return model if scaler is None else TargetTransformedModel(model, scaler)
-
-
-def _attach_val_diagnostics(cfg: PipelineConfig, outcome: TrainOutcome) -> None:
-    """Val-split diagnostics (``diag_val_*``) on the primary run.
-
-    Gated like the val residual analysis (``run_analysis_after_train``); a
-    failure is a WARNING, never a failed training run.
-    """
-    if not cfg.evaluation.run_analysis_after_train or outcome.val_predictions is None:
-        return
-    diagnostics = diagnose_split(
-        cfg, outcome.val_predictions, outcome.baseline.history, "val"
-    )
-    if diagnostics is None:
-        return
-    try:
-        log_evaluation_results(
-            cfg,
-            diagnostics.metrics,
-            diagnostics.artifact_paths,
-            run_id=outcome.run_id,
-        )
-    except Exception as exc:  # noqa: BLE001 - a train-time hook never fails training
-        logger.warning("Could not attach val diagnostics: %s", exc)
-
-
-def _monitor_after_train(cfg: PipelineConfig, run_id: str) -> None:
-    """Log a drift report on the run just trained (``monitoring.run_after_train``).
-
-    The report compares the run's training rows with the newest superset
-    days. Logging only: a monitoring error or a drift failure is a WARNING,
-    never a failed training run.
-    """
-    if not cfg.monitoring.run_after_train:
-        return
-    try:
-        result = monitor(cfg, run_id=run_id, log_to_run=True)
-    except Exception as exc:  # noqa: BLE001 - a train-time hook never fails training
-        logger.warning("Could not attach the drift report to run %s: %s", run_id, exc)
-        return
-    if result.failed:
-        logger.warning(
-            "Input drift: %s is %.0f%% out of range (monitoring.oor_share_fail %.0f%%)",
-            result.oor_family,
-            100 * result.oor_share_max,
-            100 * cfg.monitoring.oor_share_fail,
-        )
 
 
 def _require_finite(predictions: np.ndarray, model_type: str, what: str) -> None:
@@ -295,7 +239,7 @@ def _refuse_sequence_model(model: Any, cfg: PipelineConfig) -> None:
 
 
 def _run_single_step(
-    cfg: PipelineConfig, loaded: Any, naive_period: int
+    cfg: PipelineConfig, loaded: Any, naive_period: int, tracker: Tracker
 ) -> TrainOutcome:
     """Fit one model over every target period and score it on the val split."""
     if isinstance(loaded, HorizonBundle):
@@ -347,33 +291,38 @@ def _run_single_step(
     )
 
     logger.info("Logging %s to MLflow", cfg.model.model_type)
-    primary_run_id = log_to_mlflow(
-        model,
-        metrics,
+    primary_run_id = log_training_run(
+        tracker,
         cfg,
-        registered_model_name=str(cfg.model.model_type),
-        feature_names=feature_names,
-        feature_schema=subset_schema,
-        run_name=_run_name(cfg),
-        promote_to_production=True,
-        row_counts=row_counts,
-        best_iteration=fit.best_iteration,
-        best_score=fit.best_score,
-        naive_period_resolved=naive_period,
-        predictions=predictions_val,
-        learning_curve=fit.learning_curve,
-        training_history=fit.training_history,
-        model_tags=_model_tags(model),
-    )
-
-    _attach_val_analysis(
-        cfg, model, df_val, feature_names, primary_run_id, naive_period=row_lag
+        RunRecord(
+            model=model,
+            metrics=metrics,
+            registered_model_name=str(cfg.model.model_type),
+            run_name=_run_name(cfg),
+            candidate=True,
+            feature_names=feature_names,
+            feature_schema=subset_schema,
+            row_counts=row_counts,
+            best_iteration=fit.best_iteration,
+            best_score=fit.best_score,
+            naive_period_resolved=naive_period,
+            predictions=predictions_val,
+            learning_curve=fit.learning_curve,
+            training_history=fit.training_history,
+            model_tags=_model_tags(model),
+        ),
     )
 
     return TrainOutcome(
         run_id=primary_run_id,
         metrics=metrics,
         summary_metric=cfg.evaluation.primary_metric,
+        val_analysis=ValAnalysisInputs(
+            model=model,
+            frame=df_val,
+            feature_names=feature_names,
+            options={"naive_period": row_lag},
+        ),
         val_predictions=predictions_val,
         # Each row is its own origin: lead 0, its own date and slot.
         baseline=BaselineInputs(
@@ -399,17 +348,18 @@ def _single_step_predictions(
     """Single-step predictions artifact: target period keys, truth, forecast."""
     return pd.DataFrame(
         {
-            "timestamp": np.asarray(df["timestamp"]),
+            TIMESTAMP_COL: np.asarray(df[TIMESTAMP_COL]),
             DELIVERY_DATE_COL: np.asarray(df[DELIVERY_DATE_COL]),
             SLOT_COL: np.asarray(df[SLOT_COL]),
-            "y_true": np.asarray(y_true, dtype=float),
-            "y_pred": np.asarray(y_pred, dtype=float),
+            Y_TRUE_COL: np.asarray(y_true, dtype=float),
+            Y_PRED_COL: np.asarray(y_pred, dtype=float),
         }
     )
 
 
 def _finish_multi_step(
     cfg: PipelineConfig,
+    tracker: Tracker,
     bundle: HorizonBundle,
     model: Any,
     Y_pred_val: np.ndarray,
@@ -421,7 +371,7 @@ def _finish_multi_step(
     learning_curve: dict | None = None,
     multi_output: bool = True,
 ) -> TrainOutcome:
-    """Score, log and analyse a multi-step model (shared by the 3 runners).
+    """Score and log a multi-step model (shared by the 3 runners).
 
     ``multi_output`` tags the version with ``output_horizon`` (it emits H
     values per input row: direct, native). A shared model emits one value
@@ -452,45 +402,49 @@ def _finish_multi_step(
     )
 
     predictions_val = long_predictions(val, bundle.layout, Y_pred_val)
-    primary_run_id = log_to_mlflow(
-        model,
-        metrics,
+    primary_run_id = log_training_run(
+        tracker,
         cfg,
-        registered_model_name=str(cfg.model.model_type),
-        feature_names=feature_names,
-        feature_schema=schema,
-        run_name=_run_name(cfg),
-        promote_to_production=True,
-        row_counts=bundle.row_counts,
-        best_iteration=fit.best_iteration,
-        best_score=fit.best_score,
-        naive_period_resolved=naive_period,
-        predictions=predictions_val,
-        learning_curve=learning_curve if learning_curve is not None
-        else fit.learning_curve,
-        training_history=fit.training_history,
-        model_tags=_model_tags(
-            model, output_horizon=bundle.horizon if multi_output else None
+        RunRecord(
+            model=model,
+            metrics=metrics,
+            registered_model_name=str(cfg.model.model_type),
+            run_name=_run_name(cfg),
+            candidate=True,
+            feature_names=feature_names,
+            feature_schema=schema,
+            row_counts=bundle.row_counts,
+            best_iteration=fit.best_iteration,
+            best_score=fit.best_score,
+            naive_period_resolved=naive_period,
+            predictions=predictions_val,
+            learning_curve=learning_curve
+            if learning_curve is not None
+            else fit.learning_curve,
+            training_history=fit.training_history,
+            model_tags=_model_tags(
+                model, output_horizon=bundle.horizon if multi_output else None
+            ),
         ),
     )
 
     # The origins' own periods: superset rows the analysis can break down.
     df_val, y_pred_rows = lead0_view(bundle, 1, Y_pred_val)
-    _attach_val_analysis(
-        cfg,
-        model,
-        df_val,
-        bundle.feature_cols,
-        primary_run_id,
-        naive_period=row_naive_lag(cfg.temporal.resolution, naive_period),
-        y_pred=y_pred_rows,
-    )
     layout = bundle.layout
     return TrainOutcome(
         run_id=primary_run_id,
         metrics=metrics,
         summary_metric=f"{primary}_h_mean",
         val_predictions=predictions_val,
+        val_analysis=ValAnalysisInputs(
+            model=model,
+            frame=df_val,
+            feature_names=bundle.feature_cols,
+            options={
+                "naive_period": row_naive_lag(cfg.temporal.resolution, naive_period),
+                "y_pred": y_pred_rows,
+            },
+        ),
         baseline=BaselineInputs(
             target_dates=val.target_dates,
             slots=layout.slot,
@@ -506,7 +460,9 @@ def _finish_multi_step(
     )
 
 
-def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOutcome:
+def _run_direct(
+    cfg: PipelineConfig, loaded: Any, naive_period: int, tracker: Tracker
+) -> TrainOutcome:
     """One model per step h (fit on ``y_h``), wrapped in a DirectEnsemble.
 
     With ``model.target_transform`` every step model is fitted on the
@@ -548,6 +504,7 @@ def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     }
     return _finish_multi_step(
         cfg,
+        tracker,
         bundle,
         ensemble,
         ensemble.predict_steps(bundle.parts[1].X_steps),
@@ -560,7 +517,9 @@ def _run_direct(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     )
 
 
-def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOutcome:
+def _run_shared(
+    cfg: PipelineConfig, loaded: Any, naive_period: int, tracker: Tracker
+) -> TrainOutcome:
     """One model on the stacked ``(origin, step)`` dataset (``horizon_step``)."""
     bundle = _require_bundle(loaded, "shared")
     train, val = bundle.parts[0], bundle.parts[1]
@@ -587,6 +546,7 @@ def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     Y_pred = unstack_shared(model.predict(X_va), len(val), bundle.horizon)
     return _finish_multi_step(
         cfg,
+        tracker,
         bundle,
         model,
         Y_pred,
@@ -598,11 +558,13 @@ def _run_shared(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     )
 
 
-def _run_native(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOutcome:
+def _run_native(
+    cfg: PipelineConfig, loaded: Any, naive_period: int, tracker: Tracker
+) -> TrainOutcome:
     """A natively multi-horizon sequence model decodes all H steps itself.
 
     Every origin becomes one sample: the superset rows before it (encoder)
-    and its H steps as known at the origin (decoder) — ``training.sequence``.
+    and its H steps as known at the origin (decoder) — ``modeling.sequence``.
 
     Raises:
         ValueError: If the configured model is not natively multi-horizon.
@@ -641,6 +603,7 @@ def _run_native(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     )
     return _finish_multi_step(
         cfg,
+        tracker,
         bundle,
         model,
         model.predict(val),
@@ -651,7 +614,9 @@ def _run_native(cfg: PipelineConfig, loaded: Any, naive_period: int) -> TrainOut
     )
 
 
-_STRATEGY_RUNNERS: dict[str, Callable[[PipelineConfig, Any, int], TrainOutcome]] = {
+_STRATEGY_RUNNERS: dict[
+    str, Callable[[PipelineConfig, Any, int, Tracker], TrainOutcome]
+] = {
     "single_step": _run_single_step,
     "direct": _run_direct,
     "shared": _run_shared,
@@ -665,7 +630,7 @@ _STRATEGY_RUNNERS: dict[str, Callable[[PipelineConfig, Any, int], TrainOutcome]]
 
 
 def _train_baselines(
-    cfg: PipelineConfig, inputs: BaselineInputs, naive_period: int
+    cfg: PipelineConfig, tracker: Tracker, inputs: BaselineInputs, naive_period: int
 ) -> dict[str, dict[str, float]]:
     """Forecast, score and log both baselines (registered, never promoted).
 
@@ -704,40 +669,43 @@ def _train_baselines(
         )
         for name, value in metrics.items():
             logger.debug("%s baseline validation %s: %.4f", label, name, value)
-        log_to_mlflow(
-            baseline_model,
-            metrics,
+        log_training_run(
+            tracker,
             cfg,
-            registered_model_name=registered,
-            run_name=run_name,
-            row_counts=inputs.row_counts,
-            is_baseline=True,
-            naive_period_resolved=naive_period,
-            predictions=inputs.predictions(Y_pred),
+            RunRecord(
+                model=baseline_model,
+                metrics=metrics,
+                registered_model_name=registered,
+                run_name=run_name,
+                is_baseline=True,
+                row_counts=inputs.row_counts,
+                naive_period_resolved=naive_period,
+                predictions=inputs.predictions(Y_pred),
+            ),
         )
         results[label] = metrics
     return results
 
 
-def main() -> str:
-    """Train the configured model + baselines and log them to MLflow.
+def run(cfg: PipelineConfig, tracker: Tracker) -> TrainOutcome:
+    """Train the configured model and both baselines and register them.
+
+    Args:
+        cfg: The validated config with a concrete split (a rolling split
+            resolved by ``common.selection.resolve_superset_split``): every
+            consumer — masks, grids, logged params — reads the same split.
+        tracker: Where the runs are logged and the models registered.
 
     Returns:
-        The MLflow run id of the primary model —
-        ``scripts/run_experiment.py`` chains it into ``evaluate``.
+        The primary model's outcome (its run id, metrics and the inputs of
+        the post-train hooks).
 
     Raises:
-        ValueError: If ``temporal.strategy`` is unknown or the model does not
-            fit the strategy (e.g. a sequence model with ``direct``).
+        ValueError: If the split is unresolved, ``temporal.strategy`` is
+            unknown or the model does not fit the strategy (e.g. a sequence
+            model with ``direct``).
     """
-    cfg = load_config()
-    # The whole ``src`` logger tree: every package this stage calls logs
-    # with the same handlers and level.
-    setup_logging(cfg.logging)
-    logger.info("Stage: training")
-    # One split for the whole run: a rolling split is resolved here against
-    # the superset, and every consumer (masks, grids, MLflow params) gets it.
-    cfg = resolve_superset_split(cfg)
+    split_params(cfg.data)  # an unresolved rolling split fails before fitting
     # Seasonal-naive season in origin periods, resolved once and threaded to
     # the model's validation metrics and both baselines.
     naive_period = resolve_naive_period(
@@ -756,11 +724,8 @@ def main() -> str:
             f"{sorted(_STRATEGY_RUNNERS)}"
         )
     logger.info("Loading features from the superset (strategy=%s)", strategy)
-    outcome = runner(cfg, load_superset_features(cfg), naive_period)
-
-    baselines = _train_baselines(cfg, outcome.baseline, naive_period)
-    _attach_val_diagnostics(cfg, outcome)
-    _monitor_after_train(cfg, outcome.run_id)
+    outcome = runner(cfg, load_superset_features(cfg), naive_period, tracker)
+    baselines = _train_baselines(cfg, tracker, outcome.baseline, naive_period)
 
     key = outcome.summary_metric
     logger.info(
@@ -772,5 +737,4 @@ def main() -> str:
         baselines["persistence"][key],
         baselines["seasonal_naive"][key],
     )
-    logger.info("Training complete")
-    return outcome.run_id
+    return outcome

@@ -1,7 +1,7 @@
 """Unit tests for the training package.
 
-Covers model loading, feature loading, git hash, MLflow logging, params hash,
-and feature importances.
+Covers model loading, feature loading, git hash, training-run logging, params
+hash and feature importances.
 """
 
 import json
@@ -19,13 +19,14 @@ from src.common.selection import (
     resolve_superset_split,
 )
 from src.config.models import ModelConfig, SplitConfig
-from src.training.loader import (
-    get_git_commit_hash,
-    load_model,
-    load_superset_features,
-    resolve_naive_period,
+from src.modeling.bundle import resolve_naive_period
+from src.tracking.training_runs import (
+    RunRecord,
+    log_feature_importances,
+    log_training_run,
 )
-from src.training.registry import log_feature_importances, log_to_mlflow
+from src.training.loader import get_git_commit_hash, load_model, load_superset_features
+from tests.fakes.tracker import FakeRun, FakeTracker
 
 
 class TestLoadModel:
@@ -278,110 +279,87 @@ class TestComputeParamsHash:
         assert compute_params_hash(str(a)) != compute_params_hash(str(c))
 
 
+def _log(cfg, tracker: FakeTracker | None = None, **fields) -> FakeRun:
+    """Log one ``xgboost`` run of a stand-in model to an in-memory tracker."""
+    tracker = tracker or FakeTracker()
+    fields.setdefault("metrics", {"rmse": 1.0})
+    fields.setdefault("registered_model_name", "xgboost")
+    log_training_run(tracker, cfg, RunRecord(model=mock.MagicMock(), **fields))
+    return tracker.run
+
+
 class TestLogFeatureImportances:
-    @mock.patch("src.training.registry.mlflow")
-    def test_logs_json_artifact(self, mock_mlflow):
+    @staticmethod
+    def _logged(model, names) -> dict:
+        tracker = FakeTracker()
+        with tracker.start_run():
+            log_feature_importances(tracker, model, names)
+        return tracker.run.artifacts
+
+    def test_logs_json_artifact(self):
         """Positive: logs feature importances as JSON artifact."""
         model = mock.MagicMock()
-        model.feature_importances_ = np.array([0.7, 0.2, 0.1])
-        log_feature_importances(model, ["f1", "f2", "f3"])
+        model.feature_importances_ = np.array([0.1, 0.7, 0.2])
+        artifacts = self._logged(model, ["f1", "f2", "f3"])
 
-        mock_mlflow.log_dict.assert_called_once()
-        payload, name = mock_mlflow.log_dict.call_args[0]
-        assert name == "feature_importances/feature_importances.json"
-        assert list(payload) == ["f1", "f2", "f3"]  # sorted by importance
+        payload = artifacts["feature_importances/feature_importances.json"]
+        assert list(payload) == ["f2", "f3", "f1"]  # sorted by importance
+        assert payload["f2"] == pytest.approx(0.7)
 
-    @mock.patch("src.training.registry.mlflow")
-    def test_handles_no_importances(self, mock_mlflow):
+    def test_handles_no_importances(self):
         """Negative: model without feature importances is handled gracefully."""
 
         class NoImportancesModel:
             def __init__(self):
                 pass
 
-        model = NoImportancesModel()
-        log_feature_importances(model, ["f1", "f2"])
-        mock_mlflow.log_dict.assert_not_called()
+        assert self._logged(NoImportancesModel(), ["f1", "f2"]) == {}
 
-    @mock.patch("src.training.registry.mlflow")
-    def test_empty_importances_skipped(self, mock_mlflow):
+    def test_empty_importances_skipped(self):
         """Negative: empty importances array is not logged."""
         model = mock.MagicMock()
         model.feature_importances_ = np.array([])
-        log_feature_importances(model, ["f1", "f2"])
-        assert mock_mlflow.log_dict.call_count == 0
+        assert self._logged(model, ["f1", "f2"]) == {}
 
-
-class TestLogToMlflow:
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_returns_run_id(self, mock_mlflow, mock_log_model, sample_config):
-        """Positive: returns run_id from started run."""
-        mock_run = mock.MagicMock()
-        mock_run.info.run_id = "test-run-id"
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-        mock_mlflow.MlflowClient.return_value = mock.MagicMock()
-        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
-
+    def test_length_mismatch_skipped(self):
+        """Negative: importances that do not match the names are not logged."""
         model = mock.MagicMock()
-        run_id = log_to_mlflow(
-            model,
-            {"rmse": 1.0},
-            sample_config,
-            registered_model_name="xgboost",
-        )
-        assert run_id == "test-run-id"
+        model.feature_importances_ = np.array([0.5, 0.5])
+        assert self._logged(model, ["f1", "f2", "f3"]) == {}
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_logs_params_and_metrics(self, mock_mlflow, mock_log_model, sample_config):
+
+class TestLogTrainingRun:
+    def test_returns_run_id(self, sample_config):
+        """Positive: returns the id of the run it logged."""
+        tracker = FakeTracker()
+        run_id = log_training_run(
+            tracker,
+            sample_config,
+            RunRecord(
+                model=mock.MagicMock(),
+                metrics={"rmse": 1.0},
+                registered_model_name="xgboost",
+                run_name="xgboost-single_step",
+            ),
+        )
+        assert run_id == tracker.run.run_id
+        assert tracker.run.run_name == "xgboost-single_step"
+
+    def test_logs_params_and_metrics(self, sample_config):
         """Positive: logs model params, metrics, and tags."""
-        mock_run = mock.MagicMock()
-        mock_run.info.run_id = "run-1"
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-        mock_mlflow.MlflowClient.return_value = mock.MagicMock()
-        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        run = _log(sample_config, metrics={"rmse": 1.0, "mae": 0.5})
 
-        model = mock.MagicMock()
-        log_to_mlflow(
-            model,
-            {"rmse": 1.0, "mae": 0.5},
-            sample_config,
-            registered_model_name="xgboost",
-        )
+        assert run.params["model.params.strategy"] == "mean"
+        assert run.metrics == {"rmse": 1.0, "mae": 0.5}
+        assert run.tags["stage"] == "5"
 
-        mock_mlflow.log_param.assert_any_call("model.params.strategy", "mean")
-        mock_mlflow.log_metric.assert_any_call("rmse", 1.0)
-        mock_mlflow.log_metric.assert_any_call("mae", 0.5)
-        mock_mlflow.set_tag.assert_any_call("stage", "5")
-
-    @mock.patch("src.training.registry.compute_params_hash", return_value="abc123")
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_logs_params_hash(
-        self, mock_mlflow, mock_log_model, mock_params_hash, sample_config
-    ):
+    @mock.patch("src.tracking.training_runs.compute_params_hash", return_value="abc123")
+    def test_logs_params_hash(self, mock_params_hash, sample_config):
         """Positive: params_hash tag is logged."""
-        mock_run = mock.MagicMock()
-        mock_run.info.run_id = "run-2"
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-        mock_mlflow.MlflowClient.return_value = mock.MagicMock()
-        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+        assert _log(sample_config).tags["params_hash"] == "abc123"
 
-        log_to_mlflow(
-            mock.MagicMock(),
-            {"rmse": 1.0},
-            sample_config,
-            registered_model_name="xgboost",
-        )
-        mock_mlflow.set_tag.assert_any_call("params_hash", "abc123")
-
-    @mock.patch("src.training.registry.get_active_config_path")
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_logs_params_yaml_artifact(
-        self, mock_mlflow, mock_log_model, mock_config_path, sample_config, tmp_path
-    ):
+    @mock.patch("src.tracking.training_runs.get_active_config_path")
+    def test_logs_params_yaml_artifact(self, mock_config_path, sample_config, tmp_path):
         """Positive: the active config is logged as config/params.yaml.
 
         The file is named differently on purpose: whatever ``--config``
@@ -390,275 +368,132 @@ class TestLogToMlflow:
         config_file = tmp_path / "experiment.yaml"
         config_file.write_text("seed: 42\n", encoding="utf-8")
         mock_config_path.return_value = str(config_file)
-        mock_run = mock.MagicMock()
-        mock_run.info.run_id = "run-3"
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-        mock_mlflow.MlflowClient.return_value = mock.MagicMock()
-        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
 
-        log_to_mlflow(
-            mock.MagicMock(),
-            {"rmse": 1.0},
-            sample_config,
-            registered_model_name="xgboost",
-        )
-        mock_mlflow.log_text.assert_any_call("seed: 42\n", "config/params.yaml")
+        assert _log(sample_config).artifacts["config/params.yaml"] == "seed: 42\n"
+
+    def test_model_logged_with_the_run(self, sample_config):
+        """Positive: the registered version points at the run and its model."""
+        tracker = FakeTracker()
+        run = _log(sample_config, tracker)
+        (version,) = tracker.versions["xgboost"]
+        assert version.run_id == run.run_id and version.model is run.model
 
 
-class TestLogToMlflowPromotion:
-    """Aliases: only the primary model becomes challenger (and champion)."""
+class TestLogTrainingRunPromotion:
+    """Aliases: only a candidate becomes challenger (and champion)."""
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_promotes_when_flag_set(self, mock_mlflow, mock_log_model, sample_config):
-        """Positive: primary version gets the challenger and champion aliases."""
+    def test_promotes_when_flag_set(self, sample_config):
+        """Positive: the candidate gets the challenger and champion aliases."""
         sample_config.mlflow.promote_to_production = True
-        mock_run = mock.MagicMock()
-        mock_run.info.run_id = "run-promote"
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-        mock_log_model.return_value = mock.MagicMock(registered_model_version="3")
+        tracker = FakeTracker()
+        tracker.add_version("xgboost", "run-old", aliases=("champion",))
 
-        log_to_mlflow(
-            mock.MagicMock(),
-            {"rmse": 1.0},
-            sample_config,
-            registered_model_name="xgboost",
-            promote_to_production=True,
-        )
+        _log(sample_config, tracker, candidate=True)
 
-        client = mock_mlflow.MlflowClient.return_value
-        assert client.set_registered_model_alias.call_args_list == [
-            mock.call(name="xgboost", alias="challenger", version="3"),
-            mock.call(name="xgboost", alias="champion", version="3"),
-        ]
-        client.set_model_version_tag.assert_any_call("xgboost", "3", "promoted", "true")
+        assert tracker.aliases == {
+            ("xgboost", "champion"): "2",
+            ("xgboost", "challenger"): "2",
+        }
+        assert tracker.version("xgboost", "2").tags["promoted"] == "true"
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_baseline_not_promoted(self, mock_mlflow, mock_log_model, sample_config):
-        """Negative: default (no flag) never sets the alias, even when registered."""
-        mock_run = mock.MagicMock()
-        mock_run.info.run_id = "run-baseline"
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-        mock_log_model.return_value = mock.MagicMock(registered_model_version="4")
+    def test_non_candidate_not_promoted(self, sample_config):
+        """Negative: a non-candidate never gets an alias, even when registered."""
+        sample_config.mlflow.promote_to_production = True
+        tracker = FakeTracker()
 
-        log_to_mlflow(
-            mock.MagicMock(),
-            {"rmse": 1.0},
-            sample_config,
-            registered_model_name="xgboost",
-        )
+        _log(sample_config, tracker)
 
-        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_not_called()
+        assert len(tracker.versions["xgboost"]) == 1
+        assert tracker.aliases == {}
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_config_gate_disables_promotion(
-        self, mock_mlflow, mock_log_model, sample_config
-    ):
+    def test_config_gate_disables_promotion(self, sample_config):
         """Negative: config gate off sets only the challenger alias."""
-        cfg = sample_config
-        cfg.mlflow.promote_to_production = False
-        mock_run = mock.MagicMock()
-        mock_run.info.run_id = "run-gated"
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-        mock_log_model.return_value = mock.MagicMock(registered_model_version="5")
+        sample_config.mlflow.promote_to_production = False
+        tracker = FakeTracker()
+        tracker.add_version("xgboost", "run-old", aliases=("champion",))
 
-        log_to_mlflow(
-            mock.MagicMock(),
-            {"rmse": 1.0},
-            cfg,
-            registered_model_name="xgboost",
-            promote_to_production=True,
-        )
+        _log(sample_config, tracker, candidate=True)
 
-        client = mock_mlflow.MlflowClient.return_value
-        client.set_registered_model_alias.assert_called_once_with(
-            name="xgboost", alias="challenger", version="5"
-        )
-        client.set_model_version_tag.assert_any_call(
-            "xgboost", "5", "promoted", "false"
-        )
+        assert tracker.aliases == {
+            ("xgboost", "champion"): "1",
+            ("xgboost", "challenger"): "2",
+        }
+        assert tracker.version("xgboost", "2").tags["promoted"] == "false"
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_unregistered_model_skips_transition(
-        self, mock_mlflow, mock_log_model, sample_config
-    ):
-        """Negative: unregistered model (version None) skips alias assignment."""
-        mock_run = mock.MagicMock()
-        mock_run.info.run_id = "run-unregistered"
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
+    def test_unregistered_model_skips_aliases(self, sample_config):
+        """Negative: no registered version, no alias assignment."""
+        sample_config.mlflow.promote_to_production = True
+        tracker = FakeTracker(register_models=False)
 
-        log_to_mlflow(
-            mock.MagicMock(),
-            {"rmse": 1.0},
-            sample_config,
-            registered_model_name="xgboost",
-            promote_to_production=True,
-        )
+        _log(sample_config, tracker, candidate=True)
 
-        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_not_called()
+        assert tracker.aliases == {}
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_custom_alias_from_config(self, mock_mlflow, mock_log_model, sample_config):
-        """Positive: alias name is taken from mlflow.champion_alias."""
-        cfg = sample_config
-        cfg.mlflow.champion_alias = "prod"
-        cfg.mlflow.promote_to_production = True
-        mock_run = mock.MagicMock()
-        mock_run.info.run_id = "run-alias"
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-        mock_log_model.return_value = mock.MagicMock(registered_model_version="7")
+    def test_custom_alias_from_config(self, sample_config):
+        """Positive: alias names come from mlflow.champion_alias / challenger_alias."""
+        sample_config.mlflow.champion_alias = "prod"
+        sample_config.mlflow.challenger_alias = "next"
+        sample_config.mlflow.promote_to_production = True
+        tracker = FakeTracker()
 
-        log_to_mlflow(
-            mock.MagicMock(),
-            {"rmse": 1.0},
-            cfg,
-            registered_model_name="xgboost",
-            promote_to_production=True,
-        )
+        _log(sample_config, tracker, candidate=True)
 
-        mock_mlflow.MlflowClient.return_value.set_registered_model_alias.assert_any_call(
-            name="xgboost",
-            alias="prod",
-            version="7",
-        )
+        assert tracker.aliases == {("xgboost", "next"): "1", ("xgboost", "prod"): "1"}
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_promotion_logged(self, mock_mlflow, mock_log_model, sample_config, caplog):
+    def test_promotion_logged(self, sample_config, caplog):
         """Positive: promotion emits an INFO log record."""
         sample_config.mlflow.promote_to_production = True
-        mock_run = mock.MagicMock()
-        mock_run.info.run_id = "run-log"
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-        mock_log_model.return_value = mock.MagicMock(registered_model_version="8")
 
-        with caplog.at_level("INFO", logger="src.training.registry"):
-            log_to_mlflow(
-                mock.MagicMock(),
-                {"rmse": 1.0},
-                sample_config,
-                registered_model_name="xgboost",
-                promote_to_production=True,
-            )
+        with caplog.at_level("INFO", logger="src.tracking.training_runs"):
+            _log(sample_config, candidate=True)
 
         assert any(
             "set as 'champion' alias" in record.message for record in caplog.records
         )
 
 
-class TestLogToMlflowProvenance:
+class TestLogTrainingRunProvenance:
     """Every run links to an exact raw-data snapshot.
 
-    Pins ``log_to_mlflow`` to:
+    Pins ``log_training_run`` to:
     - log ``data/raw/manifest.json`` as a ``config/`` artifact, and
     - set a ``manifest_sha256`` tag from the manifest's own ``sha256`` field,
     with graceful handling when the manifest is absent or malformed.
-    Reuses the mocking pattern of ``TestLogToMlflowPromotion``.
     """
 
     FAKE_SHA = "f" * 64
 
-    def _wire_up(self, mock_mlflow, mock_log_model, sample_config, tmp_path):
-        """Configure run/launcher mocks and point raw_path at the temp dir."""
-        sample_config.data.raw_path = str(tmp_path)
-        mock_run = mock.MagicMock()
-        mock_run.info.run_id = "run-provenance"
-        mock_mlflow.start_run.return_value.__enter__.return_value = mock_run
-        mock_mlflow.MlflowClient.return_value = mock.MagicMock()
-        mock_log_model.return_value = mock.MagicMock(registered_model_version=None)
-
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_logs_manifest_artifact(
-        self, mock_mlflow, mock_log_model, sample_config, tmp_path
-    ):
+    def test_logs_manifest_artifact(self, sample_config, tmp_path):
         """Positive: manifest.json is logged as a config artifact."""
-        self._wire_up(mock_mlflow, mock_log_model, sample_config, tmp_path)
-        manifest = tmp_path / "manifest.json"
-        manifest.write_text(json.dumps({"sha256": self.FAKE_SHA, "row_count": 1}))
+        sample_config.data.raw_path = str(tmp_path)
+        text = json.dumps({"sha256": self.FAKE_SHA, "row_count": 1})
+        (tmp_path / "manifest.json").write_text(text)
 
-        log_to_mlflow(
-            mock.MagicMock(),
-            {"rmse": 1.0},
-            sample_config,
-            registered_model_name="xgboost",
-        )
+        assert _log(sample_config).artifacts["config/manifest.json"] == text
 
-        mock_mlflow.log_artifact.assert_any_call(str(manifest), artifact_path="config")
-
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_manifest_sha256_tag(
-        self, mock_mlflow, mock_log_model, sample_config, tmp_path
-    ):
+    def test_manifest_sha256_tag(self, sample_config, tmp_path):
         """Positive: the manifest's sha256 is recorded as a run tag."""
-        self._wire_up(mock_mlflow, mock_log_model, sample_config, tmp_path)
-        manifest = tmp_path / "manifest.json"
-        manifest.write_text(json.dumps({"sha256": self.FAKE_SHA}))
+        sample_config.data.raw_path = str(tmp_path)
+        (tmp_path / "manifest.json").write_text(json.dumps({"sha256": self.FAKE_SHA}))
 
-        log_to_mlflow(
-            mock.MagicMock(),
-            {"rmse": 1.0},
-            sample_config,
-            registered_model_name="xgboost",
-        )
+        assert _log(sample_config).tags["manifest_sha256"] == self.FAKE_SHA
 
-        mock_mlflow.set_tag.assert_any_call("manifest_sha256", self.FAKE_SHA)
-
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_omits_manifest_tag_when_absent(
-        self, mock_mlflow, mock_log_model, sample_config, tmp_path
-    ):
+    def test_omits_manifest_tag_when_absent(self, sample_config, tmp_path):
         """Negative: no manifest on disk -> no manifest artifact or tag."""
-        self._wire_up(mock_mlflow, mock_log_model, sample_config, tmp_path)
+        sample_config.data.raw_path = str(tmp_path)
 
-        log_to_mlflow(
-            mock.MagicMock(),
-            {"rmse": 1.0},
-            sample_config,
-            registered_model_name="xgboost",
-        )
+        run = _log(sample_config)
 
-        set_tag_names = [call[0][0] for call in mock_mlflow.set_tag.call_args_list]
-        assert "manifest_sha256" not in set_tag_names
-        config_artifacts = [
-            c
-            for c in mock_mlflow.log_artifact.call_args_list
-            if c.kwargs.get("artifact_path") == "config"
-        ]
-        assert not config_artifacts
+        assert "manifest_sha256" not in run.tags
+        assert "config/manifest.json" not in run.artifacts
 
-    @mock.patch("src.training.registry.log_model")
-    @mock.patch("src.training.registry.mlflow")
-    def test_malformed_manifest_skipped(
-        self, mock_mlflow, mock_log_model, sample_config, tmp_path, caplog
-    ):
+    def test_malformed_manifest_skipped(self, sample_config, tmp_path, caplog):
         """Negative: malformed manifest.json is skipped with a warning, no crash."""
-        self._wire_up(mock_mlflow, mock_log_model, sample_config, tmp_path)
+        sample_config.data.raw_path = str(tmp_path)
         (tmp_path / "manifest.json").write_text("{not valid json")
 
-        with caplog.at_level("WARNING", logger="src.training.registry"):
-            log_to_mlflow(
-            mock.MagicMock(),
-            {"rmse": 1.0},
-            sample_config,
-            registered_model_name="xgboost",
-        )
+        with caplog.at_level("WARNING", logger="src.tracking.training_runs"):
+            run = _log(sample_config)
 
-        set_tag_names = [call[0][0] for call in mock_mlflow.set_tag.call_args_list]
-        assert "manifest_sha256" not in set_tag_names
+        assert "manifest_sha256" not in run.tags
         assert "Could not read" in caplog.text
-
-
-
-
-
-
-
-

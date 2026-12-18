@@ -125,10 +125,9 @@ def select_runs(
     Raises:
         ValueError: If no run matches.
     """
-    import mlflow
+    from src.tracking.client import connect
 
-    mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
-    client = mlflow.MlflowClient()
+    client = connect(cfg.mlflow)
     selected: dict[str, str] = {}
     ref_id = cfg.evaluation.dm_reference_run_id
     if add_reference and ref_id:
@@ -169,15 +168,16 @@ def load_errors(
         ``(errors, superset, schema)``.
     """
     from src.common.selection import open_superset
-    from src.training.baselines import target_lookup
-    from src.training.comparison import load_predictions
-    from src.training.loader import resolve_naive_period, target_publication_lag
+    from src.modeling.baselines import target_lookup
+    from src.modeling.bundle import resolve_naive_period, target_publication_lag
+    from src.modeling.comparison import load_predictions
+    from src.tracking.runs import read_predictions
 
     predictions: dict[str, pd.DataFrame] = {}
     for label, run_id in runs.items():
         parts = []
         for split in ("val", "test"):
-            part = load_predictions(cfg, run_id, split)
+            part = load_predictions(read_predictions, run_id, split)
             part[drift.SPLIT_COL] = split
             parts.append(part)
         predictions[label] = pd.concat(parts, ignore_index=True)

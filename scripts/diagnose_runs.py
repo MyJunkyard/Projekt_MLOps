@@ -108,7 +108,7 @@ def diagnose_run(cfg, run, history, splits: Sequence[str], dry_run: bool) -> int
     import pandas as pd
 
     from src.evaluation.diagnose import diagnose_split
-    from src.evaluation.reporting import log_evaluation_results
+    from src.tracking.runs import log_evaluation_results
 
     run_id = run.info.run_id
     label = _label(run.data.tags, run_id)
@@ -171,15 +171,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     previous = os.environ.get(CONFIG_ENV_VAR)
     try:
-        import mlflow
-
         from src.common.selection import open_superset
-        from src.training.baselines import target_lookup
+        from src.modeling.baselines import target_lookup
+        from src.tracking.client import connect
 
         os.environ[CONFIG_ENV_VAR] = str(args.config)
         cfg = load_config()
-        mlflow.set_tracking_uri(cfg.mlflow.tracking_uri)
-        client = mlflow.MlflowClient()
+        client = connect(cfg.mlflow)
         experiment = client.get_experiment_by_name(cfg.mlflow.experiment_name)
         if experiment is None:
             raise ValueError(
