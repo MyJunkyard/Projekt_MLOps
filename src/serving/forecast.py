@@ -14,7 +14,7 @@
    its delay (the bounded stale shift: the features are computed at its last
    known hour, nothing is invented); anything later raises
    ``MissingInputsError``. A sequence model also needs a snapshot window that
-   reaches back over its encoder (``serving.inputs.snapshot_start``).
+   reaches back over its encoder (``serving.coverage.snapshot_start``).
 3. **Features** — :func:`forecast_day` appends the (unknown) hours of ``D``
    and rebuilds the features with ``features.build.build_features`` and the
    **run's logged config**, then assembles the single origin ``D`` with
@@ -72,19 +72,17 @@ from src.features.build import build_features
 from src.modeling.bundle import target_publication_lag
 from src.modeling.horizon import StepLayout, assemble_grid, predict_origins, step_layout
 from src.modeling.sequence import origin_samples
-from src.serving.inputs import (
+from src.serving.coverage import (
     WEATHER_LEAF,
     Coverage,
-    InputSnapshot,
     MissingInputsError,
-    build_archive_snapshot,
-    build_live_snapshot,
     check_coverage,
     required_series,
-    save_snapshot,
     snapshot_start,
 )
+from src.serving.inputs import build_archive_snapshot, build_live_snapshot
 from src.serving.registry import ServedModel, load_served_model
+from src.serving.snapshots import InputSnapshot, save_snapshot
 from src.store import InformationStore
 from src.store.fetch import fetch_groups, run_fetch
 
@@ -170,8 +168,8 @@ def stale_config(
 
     Args:
         run_cfg: The run's config.
-        stale_hours: ``{leaf: hours}`` (``serving.inputs.Coverage``): external
-            leaves by name, the weather as ``serving.inputs.WEATHER_LEAF``.
+        stale_hours: ``{leaf: hours}`` (``serving.coverage.Coverage``): external
+            leaves by name, the weather as ``serving.coverage.WEATHER_LEAF``.
 
     Returns:
         The adjusted config (unchanged without stale leaves).

@@ -24,7 +24,7 @@ from src.ingestion.entsoe_client import (
     _request_failed,
 )
 from src.ingestion.weather.openmeteo import OpenMeteoError, is_transient_request_error
-from src.serving.inputs import MissingInputsError
+from src.serving.coverage import MissingInputsError
 from src.serving.registry import ModelDependencyError
 from src.tracking.errors import is_not_found, unavailable
 

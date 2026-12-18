@@ -12,7 +12,7 @@ from src.ingestion.entsoe_client import (
     InvalidBiddingZoneError,
     MissingApiKeyError,
 )
-from src.serving.inputs import MissingInputsError
+from src.serving.coverage import MissingInputsError
 
 
 class TestGlobalConfigFlag:

@@ -52,13 +52,13 @@ from src.common.logsetup import setup_logging
 from src.common.retry import retry_call
 from src.config import load_config
 from src.config.models import PipelineConfig
+from src.serving.coverage import MissingInputsError
 from src.serving.forecast import (
     UnservableModelError,
     check_servable,
     forecast_snapshot,
     tomorrow,
 )
-from src.serving.inputs import InputSnapshot, MissingInputsError, load_snapshot
 from src.serving.registry import ModelDependencyError, ServedModel, load_served_model
 from src.serving.schemas import (
     ForecastInputs,
@@ -68,6 +68,7 @@ from src.serving.schemas import (
     PredictRequest,
     PredictResponse,
 )
+from src.serving.snapshots import InputSnapshot, load_snapshot
 from src.serving.validation import PredictionInputError, validate_feature_rows
 from src.tracking.client import connect
 from src.tracking.runs import RunConfigError

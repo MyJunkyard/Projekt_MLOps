@@ -1,4 +1,4 @@
-"""Unit tests for serving/inputs.py — the input snapshot of one forecast.
+"""Unit tests for the serving input snapshot (inputs, coverage, snapshots).
 
 A synthetic raw store (prices, load, one weather location) is written to
 ``tmp_path``; the information store is filled directly. The key property is
@@ -17,18 +17,19 @@ from src.features import lookback
 from src.features.build import build_features
 from src.ingestion.manifest import SOURCE_ENTSOE
 from src.ingestion.weather.forecast import SOURCE_OPEN_METEO_FORECAST
-from src.serving import inputs as inputs_module
-from src.serving.inputs import (
+from src.serving import coverage as coverage_module
+from src.serving.coverage import (
     MissingInputsError,
-    build_archive_snapshot,
-    build_live_snapshot,
     check_coverage,
-    fill_short_gaps,
-    load_snapshot,
     required_series,
-    save_snapshot,
     series_cutoffs,
 )
+from src.serving.inputs import (
+    build_archive_snapshot,
+    build_live_snapshot,
+    fill_short_gaps,
+)
+from src.serving.snapshots import load_snapshot, save_snapshot
 from src.store import KIND_ACTUAL, KIND_FORECAST, InformationStore, to_records
 from tests.unit.serving._synthetic import (
     END,
@@ -122,7 +123,7 @@ class TestArchiveSnapshot:
         cfg = _config(tmp_path)
         needed = lookback.required_history_hours(cfg.features, cfg.temporal, 6)
         monkeypatch.setattr(
-            inputs_module,
+            coverage_module,
             "required_history_hours",
             lambda *_: needed - lookback.MARGIN_HOURS - 24,
         )
