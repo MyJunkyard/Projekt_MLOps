@@ -16,7 +16,7 @@ from src.common.errors import (
     PipelineError,
     SyntheticDataRefusedError,
 )
-from src.ingestion.entsoe import (
+from src.ingestion.entsoe_client import (
     ApiKeyConfigError,
     EntsoeRequestError,
     InvalidBiddingZoneError,

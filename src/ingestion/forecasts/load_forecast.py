@@ -29,7 +29,7 @@ def download_load_forecast_history(
     """The day-ahead load forecast over ``[start, end]``, hourly.
 
     Downloaded per calendar year; transient ENTSO-E errors are retried by the
-    chunk query (``entsoe.query_in_year_chunks``), not here. Hours are
+    chunk query (``entsoe_client.query_in_year_chunks``), not here. Hours are
     complete-hour means (``entsoe_frames.complete_hour_means``, judged per
     hour, so the switch from hourly to quarter-hourly values in 2024 keeps both
     parts), the rule the information store applies to the live vintages.

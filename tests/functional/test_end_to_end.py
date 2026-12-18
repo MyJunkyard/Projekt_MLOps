@@ -13,8 +13,8 @@ from src.common.superset import build_manifest, superset_paths, write_manifest
 from src.features.build import build_features
 from src.features.main import save_reference_data
 from src.features.raw import load_raw_data
-from src.ingestion.entsoe import generate_synthetic_data
 from src.ingestion.manifest import save_raw_data
+from src.ingestion.synthetic import generate_synthetic_data
 from src.ingestion.validation import validate_schema
 from src.training.loader import load_model, load_superset_features
 

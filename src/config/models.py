@@ -177,7 +177,7 @@ class EntsoeConfig(_Strict):
         Only a structural guard lives here: require a string, strip
         whitespace, uppercase, require non-empty. Authoritative Area-code
         validation lives in
-        ``src.ingestion.entsoe._resolve_bidding_zone`` (offline, against
+        ``src.ingestion.entsoe_client.resolve_bidding_zone`` (offline, against
         the bundled ``entsoe.mappings.Area`` enum) so this leaf model
         stays free of third-party imports and cannot drift from the
         installed ``entsoe-py`` version.

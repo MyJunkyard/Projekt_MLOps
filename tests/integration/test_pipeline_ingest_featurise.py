@@ -16,8 +16,9 @@ from src.features.calendar import (
 )
 from src.features.main import save_reference_data, train_split
 from src.features.raw import load_raw_data
-from src.ingestion.entsoe import download_entsoe_data, generate_synthetic_data
+from src.ingestion.entsoe import download_entsoe_data
 from src.ingestion.manifest import save_raw_data
+from src.ingestion.synthetic import generate_synthetic_data
 from src.ingestion.validation import validate_schema
 
 #: Market timezone of the PL bidding zone.
@@ -77,7 +78,7 @@ class TestIngestToFeaturise:
 
 class TestEntsoeToFeaturise:
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_full_entsoe_featurise_flow(
         self, mock_client_class, tmp_path, sample_config_stage2
     ):

@@ -45,7 +45,7 @@ from src.config.loader import CONFIG_ENV_VAR
 from src.evaluation.main import main as evaluate_main
 from src.evaluation.report import main as report_main
 from src.features.main import main as featurise_main
-from src.ingestion.entsoe import redact_api_key
+from src.ingestion.entsoe_client import redact_api_key
 from src.ingestion.main import main as ingest_main
 from src.monitoring.main import main as monitor_main
 from src.promotion.main import main as promote_main

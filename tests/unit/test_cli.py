@@ -7,7 +7,7 @@ import pytest
 from src import cli
 from src.common.errors import DataUnavailableError, SyntheticDataRefusedError
 from src.config.loader import CONFIG_ENV_VAR
-from src.ingestion.entsoe import (
+from src.ingestion.entsoe_client import (
     ApiKeyConfigError,
     InvalidBiddingZoneError,
     MissingApiKeyError,

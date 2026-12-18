@@ -16,19 +16,19 @@ import pandas as pd
 import pytest
 
 from src.config.models import DataConfig, EntsoeConfig, PipelineConfig
-from src.ingestion.entsoe import (
+from src.ingestion.entsoe import download_entsoe_data
+from src.ingestion.entsoe_client import (
     ApiKeyConfigError,
     InvalidBiddingZoneError,
     MissingApiKeyError,
     _read_api_key,
-    _resolve_bidding_zone,
-    download_entsoe_data,
-    generate_synthetic_data,
     query_in_year_chunks,
+    resolve_bidding_zone,
 )
 from src.ingestion.entsoe_frames import hourly_frame
 from src.ingestion.main import main
 from src.ingestion.manifest import save_raw_data, write_manifest
+from src.ingestion.synthetic import generate_synthetic_data
 from src.ingestion.validation import (
     fill_gaps,
     forward_fill_gaps,
@@ -274,7 +274,7 @@ class TestQueryChunks:
             self._calls("2024-01-01", "2024-02-01", months_per_chunk=5)
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_prices_are_queried_per_month(
         self, mock_client_class, sample_config_stage2
     ):
@@ -308,7 +308,7 @@ class TestQueryChunks:
 
 class TestDownloadEntsoeData:
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_download_returns_dataframe(self, mock_client_class, sample_config_stage2):
         """Positive: returns a DataFrame with expected columns."""
         mock_client = mock.MagicMock()
@@ -332,7 +332,7 @@ class TestDownloadEntsoeData:
         assert df["load_mw"].notna().all()
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_download_load_disabled_skips_query(
         self, mock_client_class, sample_config_stage2
     ):
@@ -353,7 +353,7 @@ class TestDownloadEntsoeData:
         assert len(df) == 24
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_download_normalizes_dataframe_load_return(
         self, mock_client_class, sample_config_stage2
     ):
@@ -379,7 +379,7 @@ class TestDownloadEntsoeData:
         assert df["load_mw"].notna().all()
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_download_normalizes_area_tz_to_utc(self, mock_client_class):
         """Regression: area-tz client returns become UTC timestamps.
 
@@ -414,7 +414,7 @@ class TestDownloadEntsoeData:
         )
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_download_uses_bidding_zone_from_config(
         self, mock_client_class, sample_config_stage2
     ):
@@ -454,8 +454,8 @@ class TestDownloadEntsoeData:
         )
         with (
             mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}),
-            mock.patch("src.ingestion.entsoe.EntsoeClient") as mock_client_class,
-            caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe"),
+            mock.patch("src.ingestion.entsoe_client.EntsoeClient") as mock_client_class,
+            caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe_client"),
             pytest.raises(InvalidBiddingZoneError, match="bidding_zone.*PSE"),
         ):
             download_entsoe_data(entsoe)
@@ -475,7 +475,7 @@ class TestDownloadEntsoeData:
 
     def test_resolve_bidding_zone_normalizes_input(self):
         """Positive: the ingestion gate normalizes like the config validator."""
-        assert _resolve_bidding_zone(" pl ") == "PL"
+        assert resolve_bidding_zone(" pl ") == "PL"
 
     def test_missing_api_key_raises_missing_api_key_error(self, sample_config_stage2):
         """Negative: no key raises MissingApiKeyError (a ValueError)."""
@@ -485,7 +485,7 @@ class TestDownloadEntsoeData:
         ):
             download_entsoe_data(sample_config_stage2.data.entsoe)
 
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_query_failure_is_not_a_missing_key(self, mock_client_class, caplog):
         """Negative: query errors stay plain ValueError — never MissingApiKeyError.
 
@@ -501,7 +501,7 @@ class TestDownloadEntsoeData:
             {"bidding_zone": "PL", "start_date": "2024-01-01"}
         )
         with mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}):
-            with caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe"):
+            with caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe_client"):
                 with pytest.raises(
                     ValueError, match="day-ahead price query failed.*PL"
                 ) as exc_info:
@@ -519,7 +519,7 @@ class TestDownloadEntsoeData:
         }
         with (
             mock.patch.dict("os.environ", env, clear=False),
-            caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe"),
+            caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe_client"),
             pytest.raises(ApiKeyConfigError, match="exactly one"),
         ):
             _read_api_key()
@@ -546,7 +546,7 @@ class TestDownloadEntsoeData:
         assert not isinstance(info.value, MissingApiKeyError)
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_query_failure_logs_and_reraises(self, mock_client_class, caplog):
         """Negative: client-side ValueError is logged with context and reraised."""
         mock_client = mock.MagicMock()
@@ -558,7 +558,7 @@ class TestDownloadEntsoeData:
             {"bidding_zone": "PL", "start_date": "2024-01-01"}
         )
         with (
-            caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe"),
+            caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe_client"),
             pytest.raises(ValueError, match="day-ahead price query failed.*PL"),
         ):
             download_entsoe_data(entsoe)
@@ -568,7 +568,7 @@ class TestDownloadEntsoeData:
     def test_missing_api_key_logs_error(self, sample_config_stage2, caplog):
         """Negative: missing key emits an ERROR line before raising."""
         with (
-            caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe"),
+            caplog.at_level(logging.ERROR, logger="src.ingestion.entsoe_client"),
             pytest.raises(MissingApiKeyError, match="No ENTSO-E API key"),
         ):
             download_entsoe_data(sample_config_stage2.data.entsoe)

@@ -13,18 +13,19 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.common.clock import market_tz
 from src.config.models import EntsoeConfig, ExternalGenerationConfig
-from src.ingestion.entsoe import (
+from src.ingestion.entsoe import download_generation_mix, ingest_generation_mix
+from src.ingestion.entsoe_client import (
     InvalidBiddingZoneError,
     MissingApiKeyError,
     _as_utc_index,
-    _entsoe_query_bounds,
-    _resolve_area_tz,
-    download_generation_mix,
+    entsoe_query_bounds,
+    query_bounds_for,
+)
+from src.ingestion.synthetic import (
     generate_synthetic_data,
     generate_synthetic_generation,
-    ingest_generation_mix,
-    query_bounds_for,
 )
 
 _SOURCES = ["wind", "solar", "coal", "gas", "nuclear", "hydro"]
@@ -61,11 +62,11 @@ class TestDownloadGenerationMix:
         bound tzinfo objects, so mixed UTC/fixed-offset bounds raise. The
         same instant converts back to the UTC input exactly.
         """
-        area_tz = _resolve_area_tz("PL")
+        area_tz = market_tz("PL")
         assert area_tz == "Europe/Warsaw"
         utc_start = pd.Timestamp("2026-01-01", tz="UTC")
         utc_end = pd.Timestamp("2026-10-02 17:30", tz="UTC")
-        start, end = _entsoe_query_bounds(utc_start, utc_end, area_tz)
+        start, end = entsoe_query_bounds(utc_start, utc_end, area_tz)
         assert str(start.tzinfo) == area_tz
         assert str(end.tzinfo) == area_tz
         assert start.tz_convert("UTC") == utc_start
@@ -73,7 +74,7 @@ class TestDownloadGenerationMix:
 
     def test_query_bounds_defaults_and_naive_assumed_utc(self):
         """None bounds come from the ingest window; naive inputs are UTC."""
-        area_tz = _resolve_area_tz("pl ")
+        area_tz = market_tz("pl ")
         entsoe = EntsoeConfig.model_validate(
             {"start_date": "2024-01-01", "end_date": "2024-01-31"}
         )
@@ -84,7 +85,7 @@ class TestDownloadGenerationMix:
         assert end.tz_convert("UTC") == pd.Timestamp("2024-01-31 22:00", tz="UTC")
         naive_start = pd.Timestamp("2024-03-01 00:00")
         naive_end = pd.Timestamp("2024-03-02 00:00")
-        start2, end2 = _entsoe_query_bounds(naive_start, naive_end, area_tz)
+        start2, end2 = entsoe_query_bounds(naive_start, naive_end, area_tz)
         assert start2.tz_convert("UTC") == pd.Timestamp("2024-03-01 00:00", tz="UTC")
         assert end2.tz_convert("UTC") == pd.Timestamp("2024-03-02 00:00", tz="UTC")
 
@@ -107,7 +108,7 @@ class TestDownloadGenerationMix:
             "2026-01-01", periods=24 * 300, freq="h", tz="Europe/Warsaw"
         )
         df = pd.DataFrame({"a": range(len(idx))}, index=idx)
-        start, end = _entsoe_query_bounds(
+        start, end = entsoe_query_bounds(
             pd.Timestamp("2026-01-01", tz="UTC"),
             pd.Timestamp("2026-10-02 17:30", tz="UTC"),
             "Europe/Warsaw",
@@ -117,7 +118,7 @@ class TestDownloadGenerationMix:
         assert len(out) > 0
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_download_passes_area_tz_bounds_returns_utc(
         self, mock_client_class
     ):
@@ -145,7 +146,7 @@ class TestDownloadGenerationMix:
         assert str(df["timestamp"].dt.tz) == "UTC"
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_year_chunking_queries_per_year(self, mock_client_class):
         """Positive: a range spanning two calendar years issues 2 chunk queries."""
         mock_client = mock.MagicMock()
@@ -167,7 +168,7 @@ class TestDownloadGenerationMix:
         assert df["timestamp"].is_monotonic_increasing
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_uses_bidding_zone_from_config(self, mock_client_class):
         mock_client = mock.MagicMock()
         mock_client_class.return_value = mock_client
@@ -183,7 +184,7 @@ class TestDownloadGenerationMix:
             download_generation_mix(_entsoe_cfg(), _SOURCES)
 
     @mock.patch.dict("os.environ", {"ENTSOE_API_KEY": "test-key"}, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_generation_query_failure_is_not_a_missing_key(
         self, mock_client_class
     ):

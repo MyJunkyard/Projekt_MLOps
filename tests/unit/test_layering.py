@@ -46,14 +46,7 @@ KNOWN_LAYER_VIOLATIONS: frozenset[tuple[str, str]] = frozenset()
 
 #: ``_private`` names imported from another module today:
 #: ``(importing module, imported module.name)``.
-KNOWN_PRIVATE_IMPORTS: frozenset[tuple[str, str]] = frozenset(
-    {
-        # TODO: Stage 5 - public when ingestion.entsoe splits into a client
-        # and the ingests.
-        ("src.ingestion.cross_border", "src.ingestion.entsoe._resolve_area_tz"),
-        ("src.ingestion.cross_border", "src.ingestion.entsoe._resolve_bidding_zone"),
-    }
-)
+KNOWN_PRIVATE_IMPORTS: frozenset[tuple[str, str]] = frozenset()
 
 #: Byte-order mark that some editors put at the start of a UTF-8 file.
 _BOM = b"\xef\xbb\xbf"

@@ -118,7 +118,7 @@ class TestIngestPrices:
         ):
             ingest_prices(_entsoe(), tmp_path, WINDOW, include_load=True)
         day_one = IngestWindow(WINDOW.start, pd.Timestamp("2024-01-01 23:00", tz="UTC"))
-        with mock.patch("src.ingestion.entsoe.EntsoeClient") as client:
+        with mock.patch("src.ingestion.entsoe_client.EntsoeClient") as client:
             df, source = ingest_prices(_entsoe(), tmp_path, day_one, include_load=True)
         client.assert_not_called()
         assert source == "entsoe"
@@ -196,7 +196,7 @@ class TestIngestPrices:
 
 class TestDownloadClippedToWindow:
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_quarter_hours_of_last_hour_kept_and_nothing_after(self, client_class):
         """Positive: the end hour arrives complete (15-minute MTU), no more."""
         from src.ingestion.entsoe import download_entsoe_data

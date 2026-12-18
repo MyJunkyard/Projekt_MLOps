@@ -59,12 +59,14 @@ from src.features.lookback import required_history_hours, weather_history_hours
 from src.ingestion.cross_border import download_flow_direction
 from src.ingestion.entsoe import (
     PRICE_COLUMN,
-    ApiKeyConfigError,
-    MissingApiKeyError,
     download_entsoe_data,
     download_generation_psr,
     download_load_forecast,
     download_wind_solar_forecast,
+)
+from src.ingestion.entsoe_client import (
+    ApiKeyConfigError,
+    MissingApiKeyError,
     redact_api_key,
 )
 from src.ingestion.entsoe_frames import complete_hours, map_generation_sources

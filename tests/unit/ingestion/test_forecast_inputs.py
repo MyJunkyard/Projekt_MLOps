@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from src.config.models import PipelineConfig
-from src.ingestion.entsoe import MissingApiKeyError
+from src.ingestion.entsoe_client import MissingApiKeyError
 from src.ingestion.forecasts import cache as forecast_cache
 from src.ingestion.forecasts import load_forecast, previous_runs
 from src.ingestion.forecasts.cache import ingest_forecast_inputs, load_forecast_inputs

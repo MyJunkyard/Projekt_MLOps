@@ -11,7 +11,7 @@ import pandas as pd
 import pytest
 
 from src.config.models import PipelineConfig
-from src.ingestion.entsoe import ApiKeyConfigError, MissingApiKeyError
+from src.ingestion.entsoe_client import ApiKeyConfigError, MissingApiKeyError
 from src.ingestion.entsoe_frames import psr_frame
 from src.store import KIND_ACTUAL, KIND_FORECAST, InformationStore
 from src.store import fetch as store_fetch

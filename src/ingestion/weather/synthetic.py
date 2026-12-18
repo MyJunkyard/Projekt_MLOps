@@ -117,7 +117,7 @@ def generate_synthetic_weather(
 
     Smooth sine-based values per variable with diurnal and annual cycles,
     bounded to plausible physical ranges — same discipline as the ENTSO-E
-    synthetic generator in ``ingestion.entsoe``.
+    synthetic generator in ``ingestion.synthetic``.
 
     Args:
         start: Range start (floored to the hour).

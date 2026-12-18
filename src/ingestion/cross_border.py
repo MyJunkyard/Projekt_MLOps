@@ -33,6 +33,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from src.common.clock import market_tz
 from src.common.columns import TIMESTAMP_COL
 from src.common.errors import SyntheticDataRefusedError
 from src.config.models import EntsoeConfig, ExternalCrossBorderConfig, flow_column
@@ -43,16 +44,15 @@ from src.ingestion.cache import (
     clip_to_window,
     log_plan,
 )
-from src.ingestion.entsoe import (
-    REQUEST_TIMEOUT_SECONDS,
+from src.ingestion.entsoe_client import (
     EntsoeClient,
     InvalidBiddingZoneError,
     MissingApiKeyError,
-    _resolve_area_tz,
-    _resolve_bidding_zone,
+    entsoe_client,
     query_bounds_for,
     query_in_year_chunks,
     require_api_key,
+    resolve_bidding_zone,
 )
 from src.ingestion.entsoe_frames import complete_hour_means
 from src.ingestion.manifest import SOURCE_ENTSOE, SOURCE_SYNTHETIC
@@ -122,11 +122,11 @@ def download_flow_direction(
         MissingApiKeyError: If no key is configured.
         ValueError: If a query fails.
     """
-    bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
-    origin = _resolve_bidding_zone(origin)
-    target = _resolve_bidding_zone(target)
-    client = EntsoeClient(api_key=require_api_key(), timeout=REQUEST_TIMEOUT_SECONDS)
-    area_tz = _resolve_area_tz(bidding_zone)
+    bidding_zone = resolve_bidding_zone(entsoe.bidding_zone)
+    origin = resolve_bidding_zone(origin)
+    target = resolve_bidding_zone(target)
+    client = entsoe_client(require_api_key())
+    area_tz = market_tz(bidding_zone)
     start, end = query_bounds_for(entsoe, start, end, area_tz)
     return query_in_year_chunks(
         _flow_query(client, origin, target),
@@ -167,11 +167,11 @@ def download_cross_border_flows(
             in the window — such a column would be all-NaN and
             ``drop_long_gaps`` would delete every row at ingest.
     """
-    bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
+    bidding_zone = resolve_bidding_zone(entsoe.bidding_zone)
     for zone in neighbours:
-        _resolve_bidding_zone(zone)
-    client = EntsoeClient(api_key=require_api_key(), timeout=REQUEST_TIMEOUT_SECONDS)
-    area_tz = _resolve_area_tz(bidding_zone)
+        resolve_bidding_zone(zone)
+    client = entsoe_client(require_api_key())
+    area_tz = market_tz(bidding_zone)
     start, end = query_bounds_for(entsoe, start, end, area_tz)
     logger.info(
         "Downloading ENTSO-E cross-border flows %s <-> %s from %s to %s",
@@ -291,7 +291,7 @@ def ingest_cross_border_flows(
             allowed, or a synthetic cache exists while it is not allowed.
         ValueError: If a query fails or a neighbour has no data.
     """
-    bidding_zone = _resolve_bidding_zone(entsoe.bidding_zone)
+    bidding_zone = resolve_bidding_zone(entsoe.bidding_zone)
     neighbours = list(cross_border.neighbours)
     wanted = [flow_column(zone) for zone in neighbours]
     cache = _cross_border_cache(raw_dir)

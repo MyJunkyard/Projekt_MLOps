@@ -47,7 +47,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from src.common.weather_names import validate_location  # noqa: E402
 from src.config import load_config  # noqa: E402
 from src.config.models import PipelineConfig  # noqa: E402
-from src.ingestion.entsoe import (  # noqa: E402
+from src.ingestion.entsoe_client import (  # noqa: E402
     entsoe_client,
     redact_api_key,
     require_api_key,

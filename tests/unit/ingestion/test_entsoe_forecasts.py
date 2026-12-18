@@ -12,10 +12,10 @@ from entsoe.exceptions import NoMatchingDataError
 
 from src.config.models import EntsoeConfig
 from src.ingestion.entsoe import (
-    MissingApiKeyError,
     download_load_forecast,
     download_wind_solar_forecast,
 )
+from src.ingestion.entsoe_client import MissingApiKeyError
 
 START = pd.Timestamp("2026-12-08 23:00", tz="UTC")
 END = pd.Timestamp("2026-12-10 22:00", tz="UTC")
@@ -31,7 +31,7 @@ def _local_index(periods: int, freq: str = "h") -> pd.DatetimeIndex:
 
 
 @mock.patch.dict("os.environ", KEY, clear=False)
-@mock.patch("src.ingestion.entsoe.EntsoeClient")
+@mock.patch("src.ingestion.entsoe_client.EntsoeClient")
 class TestDownloadLoadForecast:
     def test_forecast_column_in_utc(self, client_class):
         """Positive: entsoe-py's 'Forecasted Load' frame becomes UTC ``load_mw``."""
@@ -58,7 +58,7 @@ class TestDownloadLoadForecast:
 
 
 @mock.patch.dict("os.environ", KEY, clear=False)
-@mock.patch("src.ingestion.entsoe.EntsoeClient")
+@mock.patch("src.ingestion.entsoe_client.EntsoeClient")
 class TestDownloadWindSolarForecast:
     def test_per_production_type_in_utc(self, client_class):
         """Positive: canonical (type, flow) columns, unmapped, indexed in UTC."""
@@ -105,8 +105,8 @@ class TestChunkRetry:
         return HTTPError(f"{status} Server Error", response=response)
 
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.entsoe._sleep")
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client._sleep")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_transient_5xx_is_retried(self, client_class, sleep):
         """Positive: a 599 then an answer -> the chunk arrives."""
         client = client_class.return_value
@@ -119,8 +119,8 @@ class TestChunkRetry:
         assert sleep.call_count == 1
 
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.entsoe._sleep")
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client._sleep")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_client_error_is_not_retried(self, client_class, sleep):
         """Negative: a 4xx (bad request, auth) fails at once."""
         client_class.return_value.query_load_forecast.side_effect = self._http_error(
@@ -131,8 +131,8 @@ class TestChunkRetry:
         sleep.assert_not_called()
 
     @mock.patch.dict("os.environ", KEY, clear=False)
-    @mock.patch("src.ingestion.entsoe._sleep")
-    @mock.patch("src.ingestion.entsoe.EntsoeClient")
+    @mock.patch("src.ingestion.entsoe_client._sleep")
+    @mock.patch("src.ingestion.entsoe_client.EntsoeClient")
     def test_persistent_5xx_gives_up(self, client_class, sleep):
         """Negative: after the last attempt the redacted error propagates."""
         client_class.return_value.query_load_forecast.side_effect = self._http_error(
